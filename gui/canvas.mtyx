@@ -1,0 +1,142 @@
+# ---------------------------------------------------------------------
+#  GUI - canvas.mtyx: a pixel surface on the `window` module
+# ---------------------------------------------------------------------
+#  The toolkit draws *pixels into a real window*, not characters into a
+#  terminal.  `window.open` creates the window; the primitives below are the
+#  only drawing calls a widget needs, and `present` shows the frame.
+#
+#  Colours are numbers: `rgb(10, 132, 255)` is the accent blue, and a colour is
+#  just a number, so it can be stored, compared and passed around cheaply.
+#  Sizes are pixels and font weights are 400 (regular) or 600 (semibold).
+#
+#  Text metrics come from the runtime (`window.text_width`), which measures
+#  with Segoe UI in both modes, so a centred label lands on the same pixel in a
+#  managed run and in a native build.
+# ---------------------------------------------------------------------
+
+include math
+include window
+
+#: Pack three channels into one colour number.
+task rgb(red: Number, green: Number, blue: Number) -> Number {
+    return red * 65536 + green * 256 + blue
+}
+
+structure Canvas {
+    width: Number
+    height: Number
+    mouse_x: Number
+    mouse_y: Number
+    frame: Number
+}
+
+task canvas_open(title: Text, width: Number, height: Number) -> Canvas {
+    window.open(title, width, height)
+    return Canvas(width, height, 0, 0, 0)
+}
+
+#: Refresh the pointer position: hover states are drawn from it every frame.
+#: An app calls it again when a click arrives, because the pointer can move
+#: between the frame's latch and the event and a hit test must use the
+#: click's own position.
+task canvas_begin(canvas: Canvas) {
+    canvas.mouse_x = window.mouse_x()
+    canvas.mouse_y = window.mouse_y()
+    return
+}
+
+task canvas_present(canvas: Canvas) {
+    window.present()
+    canvas.frame = canvas.frame + 1
+    return
+}
+
+# -- primitives ---------------------------------------------------------
+
+task fill_rect(x: Number, y: Number, width: Number, height: Number, colour: Number) {
+    window.fill(x, y, width, height, colour)
+    return
+}
+
+task round_rect(
+    x: Number, y: Number, width: Number, height: Number, radius: Number,
+    colour: Number
+) {
+    window.round(x, y, width, height, radius, colour)
+    return
+}
+
+task outline_round(
+    x: Number, y: Number, width: Number, height: Number, radius: Number,
+    colour: Number
+) {
+    window.ring(x, y, width, height, radius, colour)
+    return
+}
+
+task draw_line(x1: Number, y1: Number, x2: Number, y2: Number, colour: Number) {
+    window.line(x1, y1, x2, y2, colour)
+    return
+}
+
+#: Text with its top-left corner at (x, y).
+task draw_text(
+    x: Number, y: Number, value: Text, size: Number, weight: Number,
+    colour: Number
+) {
+    window.text(x, y, value, size, weight, colour)
+    return
+}
+
+task text_width(value: Text, size: Number, weight: Number) -> Number {
+    return window.text_width(value, size, weight)
+}
+
+task text_height(size: Number, weight: Number) -> Number {
+    return window.text_height(size, weight)
+}
+
+#: The y that centres text vertically in a box of *height* starting at *top*.
+task text_baseline(top: Number, height: Number, size: Number, weight: Number) -> Number {
+    entity offset = math.floor((height - text_height(size, weight)) / 2)
+    when offset < 0 {
+        offset = 0
+    }
+    return top + offset
+}
+
+task draw_text_centred(
+    x: Number, y: Number, width: Number, value: Text, size: Number,
+    weight: Number, colour: Number
+) {
+    entity offset = math.floor((width - text_width(value, size, weight)) / 2)
+    when offset < 0 {
+        offset = 0
+    }
+    draw_text(x + offset, y, value, size, weight, colour)
+    return
+}
+
+task draw_text_right(
+    x: Number, y: Number, width: Number, value: Text, size: Number,
+    weight: Number, colour: Number
+) {
+    entity offset = width - text_width(value, size, weight)
+    when offset < 0 {
+        offset = 0
+    }
+    draw_text(x + offset, y, value, size, weight, colour)
+    return
+}
+
+#: Horizontally and vertically centred: the label inside a button.
+task draw_text_middle(
+    x: Number, y: Number, width: Number, height: Number, value: Text,
+    size: Number, weight: Number, colour: Number
+) {
+    draw_text_centred(
+        x, text_baseline(y, height, size, weight), width, value, size, weight,
+        colour
+    )
+    return
+}

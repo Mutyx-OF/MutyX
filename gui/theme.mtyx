@@ -1,0 +1,177 @@
+# ---------------------------------------------------------------------
+#  GUI - theme.mtyx: one palette, one place
+# ---------------------------------------------------------------------
+#  A dark desktop palette in the spirit of macOS dark mode and WinUI dark:
+#  a near-black page, a lighter card, hairlines instead of heavy frames, one
+#  accent blue and muted secondary text.
+#
+#  Everything a widget needs to know about the look is here: colours are
+#  numbers, metrics are pixels.  Changing the theme is changing this file.
+# ---------------------------------------------------------------------
+
+include "canvas.mtyx"
+
+# -- surfaces ----------------------------------------------------------
+
+task theme_page() -> Number {
+    return rgb(16, 16, 19)
+}
+
+task theme_shadow() -> Number {
+    return rgb(8, 8, 10)
+}
+
+task theme_card() -> Number {
+    return rgb(28, 28, 33)
+}
+
+task theme_card_edge() -> Number {
+    return rgb(52, 52, 60)
+}
+
+#: The title band of a glass card: a shade lighter than the body, the
+#: way a translucent bar picks up the light behind it.
+task theme_card_top() -> Number {
+    return rgb(38, 38, 45)
+}
+
+#: The rim of light one pixel inside the card edge.
+task theme_card_sheen() -> Number {
+    return rgb(74, 74, 86)
+}
+
+# -- text --------------------------------------------------------------
+
+task theme_text() -> Number {
+    return rgb(242, 242, 247)
+}
+
+task theme_muted() -> Number {
+    return rgb(142, 142, 150)
+}
+
+task theme_title_text() -> Number {
+    return rgb(226, 226, 232)
+}
+
+# -- accent and controls -----------------------------------------------
+
+task theme_accent() -> Number {
+    return rgb(10, 132, 255)
+}
+
+task theme_accent_hover() -> Number {
+    return rgb(64, 156, 255)
+}
+
+task theme_on_accent() -> Number {
+    return rgb(255, 255, 255)
+}
+
+task theme_button() -> Number {
+    return rgb(60, 60, 67)
+}
+
+task theme_button_hover() -> Number {
+    return rgb(78, 78, 86)
+}
+
+task theme_operator() -> Number {
+    return rgb(255, 159, 10)
+}
+
+task theme_operator_hover() -> Number {
+    return rgb(255, 179, 64)
+}
+
+task theme_field() -> Number {
+    return rgb(20, 20, 24)
+}
+
+task theme_field_edge() -> Number {
+    return rgb(56, 56, 64)
+}
+
+task theme_track() -> Number {
+    return rgb(44, 44, 51)
+}
+
+# -- window dots and status --------------------------------------------
+
+task theme_close() -> Number {
+    return rgb(255, 95, 87)
+}
+
+task theme_minimise() -> Number {
+    return rgb(254, 188, 46)
+}
+
+task theme_zoom() -> Number {
+    return rgb(40, 200, 64)
+}
+
+task theme_success() -> Number {
+    return rgb(48, 209, 88)
+}
+
+task theme_warning() -> Number {
+    return rgb(255, 159, 10)
+}
+
+task theme_hint() -> Number {
+    return rgb(110, 110, 119)
+}
+
+# -- metrics -----------------------------------------------------------
+
+task metric_title_height() -> Number {
+    return 46
+}
+
+task metric_radius_card() -> Number {
+    return 14
+}
+
+task metric_radius_control() -> Number {
+    return 9
+}
+
+task metric_radius_field() -> Number {
+    return 8
+}
+
+task metric_button_height() -> Number {
+    return 36
+}
+
+task metric_field_height() -> Number {
+    return 36
+}
+
+task metric_label_size() -> Number {
+    return 11
+}
+
+task metric_text_size() -> Number {
+    return 13
+}
+
+task metric_title_size() -> Number {
+    return 13
+}
+
+task metric_status_size() -> Number {
+    return 12
+}
+
+task metric_regular() -> Number {
+    return 400
+}
+
+task metric_semibold() -> Number {
+    return 600
+}
+
+task metric_gap() -> Number {
+    return 14
+}

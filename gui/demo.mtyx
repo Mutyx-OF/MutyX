@@ -1,0 +1,187 @@
+# ---------------------------------------------------------------------
+#  GUI - demo.mtyx: a settings window, in a real window
+# ---------------------------------------------------------------------
+#      python mutyx.py run gui/demo.mtyx
+#      python mutyx.py llvm build gui/demo.mtyx -o build/gui.exe --gui
+#
+#  This is a desktop application: `window.open` creates a window and every
+#  frame is drawn with pixels and a real font.  Mouse and keyboard both work.
+#
+#  Controls:  click a control, or Tab / arrows to move and Enter to press
+#             type a name into NAME        Backspace  delete
+#             Escape or QUIT               close
+#
+#  Headless: MUTYX_WINDOW_FRAMES=n draws n frames and exits;
+#  MUTYX_WINDOW_KEYS="s,a,v,e,enter" feeds events instead of the keyboard
+#  (that also turns recording on, so no window is created).
+# ---------------------------------------------------------------------
+
+include collections
+include core
+include math
+include system
+include text
+include time
+include window
+
+include "widgets.mtyx"
+
+structure Settings {
+    saved: Text
+}
+
+#: One label/value pair in the summary panel.
+task summary_row(x: Number, y: Number, label: Text, value: Text) {
+    draw_text(x, y, label, 11, 600, theme_muted())
+    draw_text(x, y + 16, value, 13, 400, theme_text())
+    return
+}
+
+#: The panel on the right: live state, so the window shows more than a form.
+task draw_summary(form: Form, name_value: Text) {
+    entity x = 372
+    entity y = 92
+    entity width = 292
+    entity height = 262
+    round_rect(x, y, width, height, 12, theme_field())
+    outline_round(x, y, width, height, 12, theme_field_edge())
+    draw_text(x + 20, y + 18, "SUMMARY", 11, 600, theme_muted())
+    draw_line(x + 20, y + 40, x + width - 20, y + 40, theme_field_edge())
+
+    entity shown = name_value
+    when shown == "" {
+        shown = "EMPTY"
+    }
+    summary_row(x + 20, y + 56, "NAME", shown)
+    summary_row(x + 20, y + 104, "MODE", form.items[form.selected])
+    summary_row(x + 20, y + 152, "LOAD", core.to_text(form.progress) + "%")
+
+    entity status = form.status
+    when status == "" {
+        status = "READY"
+    }
+    draw_text(x + 20, y + 200, "STATUS", 11, 600, theme_muted())
+    entity status_colour = theme_success()
+    when text.starts_with(status, "ERROR") {
+        status_colour = theme_warning()
+    }
+    draw_text(x + 20, y + 216, status, 13, 400, status_colour)
+    return
+}
+
+entity canvas = canvas_open("MUTYX SETTINGS", 720, 516)
+
+entity form = form_new("MUTYX SETTINGS")
+entity name_index = add_field(form, "NAME", "")
+add_list(form, "MODE", ["RAYCASTER", "TEXT", "SNAKE"])
+add_progress(form, "LOAD", 0)
+entity save_index = add_primary_button(form, "SAVE")
+entity quit_index = add_button(form, "QUIT")
+
+# The widgets are placed by hand: two columns, buttons pinned to the bottom of
+# the card.  `layout` is for forms that are a simple stack.
+entity widgets = form.widgets
+widgets[name_index].x = 56
+widgets[name_index].y = 92
+widgets[name_index].w = 280
+widgets[name_index].h = 56
+
+widgets[1].x = 56
+widgets[1].y = 166
+widgets[1].w = 280
+widgets[1].h = 132
+
+widgets[2].x = 56
+widgets[2].y = 314
+widgets[2].w = 280
+widgets[2].h = 40
+
+widgets[save_index].x = 444
+widgets[save_index].y = 384
+widgets[save_index].w = 132
+widgets[save_index].h = 36
+
+widgets[quit_index].x = 588
+widgets[quit_index].y = 384
+widgets[quit_index].w = 76
+widgets[quit_index].h = 36
+
+focus_set(form, name_index)
+
+entity frame_budget = 1
+when window.visible() {
+    frame_budget = 1000000
+}
+entity frames_env = system.env("MUTYX_WINDOW_FRAMES")
+when frames_env != "" {
+    frame_budget = core.to_number(frames_env)
+}
+
+entity frames = 0
+entity running = true
+
+loop {
+    when not running {
+        break
+    }
+    when frames >= frame_budget {
+        break
+    }
+    when window.closed() {
+        break
+    }
+
+    canvas_begin(canvas)
+    form.progress = (frames * 7) % 101
+    hover_set(form, canvas.mouse_x, canvas.mouse_y)
+
+    fill_rect(0, 0, canvas.width, canvas.height, theme_page())
+    draw_window(form, canvas, 28, 28, 664, 452)
+    draw_summary(form, widgets[name_index].value)
+    draw_controls(form, canvas)
+    draw_hint(32, 490, "CLICK A CONTROL   TAB MOVES   ESC QUITS")
+    canvas_present(canvas)
+
+    entity event = window.event()
+    when event == "click" {
+        # The pointer can move between this frame's latch and the click.
+        canvas_begin(canvas)
+        event = press_at(form, canvas.mouse_x, canvas.mouse_y)
+    } elsewhen event != "" {
+        event = handle(form, event)
+    }
+    when event != "" {
+        when event == "quit" {
+            running = false
+        } elsewhen event == "press:SAVE" {
+            entity saved = widgets[name_index].value
+            when text.length(saved) == 0 {
+                form.status = "ERROR NAME IS REQUIRED"
+            } else {
+                form.status = "SAVED NAME: " + saved
+            }
+        } elsewhen event == "press:QUIT" {
+            running = false
+        } elsewhen text.starts_with(event, "open:") {
+            form.status = "OPENED " + text.slice(event, 5, text.length(event))
+        } elsewhen event == "change" {
+            form.status = "EDITING"
+        } elsewhen event == "focus" {
+            form.status = ""
+        }
+    }
+
+    when window.visible() {
+        time.sleep(16)
+    }
+    frames = frames + 1
+}
+
+window.close()
+
+display ""
+display "NAME=" + widgets[name_index].value
+display "SELECTED=" + core.to_text(form.items[form.selected])
+display "PROGRESS=" + core.to_text(form.progress)
+display "STATUS=" + form.status
+display "FRAMES=" + core.to_text(frames)

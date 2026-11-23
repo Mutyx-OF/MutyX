@@ -1,0 +1,628 @@
+# ---------------------------------------------------------------------
+#  GUI - widgets.mtyx: a window, and the controls inside it
+# ---------------------------------------------------------------------
+#  A form owns its widgets, their pixel layout and the focus.  Nothing here
+#  reads the keyboard or opens the window: `layout` places, `draw_window` and
+#  `draw_controls` paint, `pick` hit-tests the mouse and `handle` turns one key
+#  name into one event name.  That split is what makes a GUI testable.
+#
+#      entity canvas = canvas_open("MY TOOL", 640, 420)
+#      entity form = form_new("SETTINGS")
+#      add_field(form, "NAME", "")
+#      add_primary_button(form, "SAVE")
+#      layout(form, 56, 92, 280)
+#      loop {
+#          canvas_begin(canvas)
+#          fill_rect(0, 0, 640, 420, theme_page())
+#          draw_window(form, canvas, 28, 28, 584, 364)
+#          draw_controls(form, canvas)
+#          canvas_present(canvas)
+#          entity event = window.event()
+#          ...
+#      }
+#
+#  Events: "press:<label>", "open:<item>", "change", "focus", "quit", "".
+#
+#  Heights: a label is 18, a field 56 (label above a 36-pixel box), a button as
+#  tall as the caller says (36 is the desktop default), progress 40 and a list
+#  18 + 34 per item + 12.
+# ---------------------------------------------------------------------
+
+include collections
+include core
+include math
+include text
+include window
+
+include "theme.mtyx"
+
+task widget_label() -> Number { return 0 }
+task widget_button() -> Number { return 1 }
+task widget_field() -> Number { return 2 }
+task widget_progress() -> Number { return 3 }
+task widget_list() -> Number { return 4 }
+
+#: Button variants: a secondary control, the one accent action, or an
+#: operator key in amber (the calculator's arithmetic column).
+task variant_secondary() -> Number { return 0 }
+task variant_primary() -> Number { return 1 }
+task variant_operator() -> Number { return 2 }
+
+structure Widget {
+    kind: Number
+    x: Number
+    y: Number
+    w: Number
+    h: Number
+    label: Text
+    value: Text
+    variant: Number
+}
+
+structure Form {
+    title: Text
+    widgets: Widget[]
+    focus: Number
+    status: Text
+    items: Text[]
+    selected: Number
+    progress: Number
+    hover: Number
+}
+
+task form_new(title: Text) -> Form {
+    return Form(title, [], 0, "", [], 0, 0, -1)
+}
+
+# -- building -----------------------------------------------------------
+
+task add_widget(form: Form, kind: Number, label: Text, value: Text, variant: Number) -> Number {
+    collections.push(form.widgets, Widget(kind, 0, 0, 0, 0, label, value, variant))
+    return collections.length(form.widgets) - 1
+}
+
+task add_label(form: Form, caption: Text) -> Number {
+    return add_widget(form, widget_label(), caption, "", variant_secondary())
+}
+
+task add_button(form: Form, caption: Text) -> Number {
+    return add_widget(form, widget_button(), caption, "", variant_secondary())
+}
+
+#: The one button on a form that carries the accent colour.
+task add_primary_button(form: Form, caption: Text) -> Number {
+    return add_widget(form, widget_button(), caption, "", variant_primary())
+}
+
+task add_operator_button(form: Form, caption: Text) -> Number {
+    return add_widget(form, widget_button(), caption, "", variant_operator())
+}
+
+task add_field(form: Form, label: Text, value: Text) -> Number {
+    return add_widget(form, widget_field(), label, value, variant_secondary())
+}
+
+task add_progress(form: Form, label: Text, value: Number) -> Number {
+    form.progress = value
+    return add_widget(form, widget_progress(), label, "", variant_secondary())
+}
+
+#: One list widget per form; the items live in the form, not the widget.
+task add_list(form: Form, label: Text, items: Text[]) -> Number {
+    entity index = 0
+    loop collections.length(items) {
+        collections.push(form.items, items[index])
+        index = index + 1
+    }
+    return add_widget(form, widget_list(), label, "", variant_secondary())
+}
+
+# -- geometry -----------------------------------------------------------
+
+task widget_height(kind: Number, item_count: Number) -> Number {
+    when kind == widget_label() {
+        return 18
+    }
+    when kind == widget_field() {
+        return 56
+    }
+    when kind == widget_progress() {
+        return 40
+    }
+    when kind == widget_list() {
+        return 18 + item_count * 34 + 12
+    }
+    return metric_button_height()
+}
+
+#: Stacks the widgets from (x, y) and returns the y after the last one.
+task layout(form: Form, x: Number, y: Number, width: Number) -> Number {
+    entity widgets = form.widgets
+    entity items = collections.length(form.items)
+    entity cursor = y
+    entity index = 0
+    loop collections.length(widgets) {
+        entity height = widget_height(widgets[index].kind, items)
+        widgets[index].x = x
+        widgets[index].y = cursor
+        widgets[index].w = width
+        widgets[index].h = height
+        cursor = cursor + height + 12
+        index = index + 1
+    }
+    return cursor
+}
+
+#: What `layout` advances by: every widget height plus the gap after it,
+#: without the starting y.  The last gap is included, which is why
+#: `layout(form, x, y, w) - y == form_height(form)`.
+task form_height(form: Form) -> Number {
+    entity widgets = form.widgets
+    entity items = collections.length(form.items)
+    entity total = 0
+    entity index = 0
+    loop collections.length(widgets) {
+        total = total + widget_height(widgets[index].kind, items) + 12
+        index = index + 1
+    }
+    return total
+}
+
+# -- focus and editing --------------------------------------------------
+
+task focusable(widgets: Widget[], index: Number) -> Boolean {
+    when index < 0 or index >= collections.length(widgets) {
+        return false
+    }
+    entity kind = widgets[index].kind
+    return kind == widget_button() or kind == widget_field() or kind == widget_list()
+}
+
+task move_focus(form: Form, delta: Number) {
+    entity count = collections.length(form.widgets)
+    entity next = form.focus
+    loop count {
+        next = next + delta
+        when next < 0 {
+            next = count - 1
+        }
+        when next >= count {
+            next = 0
+        }
+        when focusable(form.widgets, next) {
+            form.focus = next
+            return
+        }
+    }
+    return
+}
+
+#: Move the focus to a specific widget: a grid or a click needs to jump.
+task focus_set(form: Form, index: Number) {
+    when focusable(form.widgets, index) {
+        form.focus = index
+    }
+    return
+}
+
+task focused_index(form: Form) -> Number {
+    when focusable(form.widgets, form.focus) {
+        return form.focus
+    }
+    entity index = 0
+    loop collections.length(form.widgets) {
+        when focusable(form.widgets, index) {
+            return index
+        }
+        index = index + 1
+    }
+    return -1
+}
+
+task focused_field(form: Form) -> Number {
+    entity index = focused_index(form)
+    when index < 0 {
+        return -1
+    }
+    when form.widgets[index].kind != widget_field() {
+        return -1
+    }
+    return index
+}
+
+task append_to_field(form: Form, piece: Text) {
+    entity index = focused_field(form)
+    when index < 0 {
+        return
+    }
+    form.widgets[index].value = form.widgets[index].value + piece
+    return
+}
+
+task backspace_field(form: Form) {
+    entity index = focused_field(form)
+    when index < 0 {
+        return
+    }
+    entity value = form.widgets[index].value
+    entity length = text.length(value)
+    when length > 0 {
+        form.widgets[index].value = text.slice(value, 0, length - 1)
+    }
+    return
+}
+
+task is_word_key(key: Text) -> Boolean {
+    when text.length(key) != 1 {
+        return false
+    }
+    entity code = text.code_at(key, 0)
+    return (code >= 97 and code <= 122) or (code >= 48 and code <= 57)
+}
+
+#: One key in, one event out.  The caller decides what an event means.
+task handle(form: Form, key: Text) -> Text {
+    when key == "" {
+        return ""
+    }
+    when key == "tab" or key == "down" or key == "j" {
+        move_focus(form, 1)
+        return "focus"
+    }
+    when key == "up" or key == "k" {
+        move_focus(form, -1)
+        return "focus"
+    }
+    when key == "escape" {
+        return "quit"
+    }
+
+    entity index = focused_index(form)
+    when index < 0 {
+        return ""
+    }
+    entity widget = form.widgets[index]
+
+    when key == "enter" {
+        return activate(form, index)
+    }
+
+    when widget.kind == widget_list() {
+        entity count = collections.length(form.items)
+        when key == "left" and count > 0 {
+            form.selected = form.selected - 1
+            when form.selected < 0 {
+                form.selected = count - 1
+            }
+            return "change"
+        }
+        when key == "right" and count > 0 {
+            form.selected = form.selected + 1
+            when form.selected >= count {
+                form.selected = 0
+            }
+            return "change"
+        }
+        return ""
+    }
+
+    when widget.kind == widget_field() {
+        when key == "space" {
+            append_to_field(form, " ")
+            return "change"
+        }
+        when key == "backspace" {
+            backspace_field(form)
+            return "change"
+        }
+        when is_word_key(key) {
+            append_to_field(form, key)
+            return "change"
+        }
+    }
+    return ""
+}
+
+#: The event for pressing the focused widget, without a key.
+task activate(form: Form, index: Number) -> Text {
+    when index < 0 or index >= collections.length(form.widgets) {
+        return ""
+    }
+    focus_set(form, index)
+    entity widget = form.widgets[index]
+    when widget.kind == widget_button() {
+        return "press:" + widget.label
+    }
+    when widget.kind == widget_list() and collections.length(form.items) > 0 {
+        return "open:" + core.to_text(form.items[form.selected])
+    }
+    return "focus"
+}
+
+# -- mouse --------------------------------------------------------------
+
+#: The widget under (x, y), or -1.  A field's label is not clickable.
+task pick(form: Form, x: Number, y: Number) -> Number {
+    entity widgets = form.widgets
+    entity index = 0
+    loop collections.length(widgets) {
+        entity widget = widgets[index]
+        entity top = widget.y
+        entity height = widget.h
+        when widget.kind == widget_field() {
+            top = widget.y + 18
+            height = 36
+        }
+        when x >= widget.x and x < widget.x + widget.w and y >= top and y < top + height {
+            when focusable(widgets, index) {
+                return index
+            }
+        }
+        index = index + 1
+    }
+    return -1
+}
+
+#: Remember what the pointer is over, for hover states.
+task hover_set(form: Form, x: Number, y: Number) {
+    form.hover = pick(form, x, y)
+    return
+}
+
+#: The list row a y coordinate falls on, clamped to the items.
+task pick_row(form: Form, index: Number, y: Number) -> Number {
+    entity widget = form.widgets[index]
+    entity count = collections.length(form.items)
+    when count <= 0 {
+        return 0
+    }
+    entity top = widget.y + 18 + 6
+    entity row = math.floor((y - top) / 34)
+    when row < 0 {
+        row = 0
+    }
+    when row >= count {
+        row = count - 1
+    }
+    return row
+}
+
+#: A click at (x, y): focus, select or press.  Returns an event name.
+task press_at(form: Form, x: Number, y: Number) -> Text {
+    entity index = pick(form, x, y)
+    when index < 0 {
+        return ""
+    }
+    focus_set(form, index)
+    entity widget = form.widgets[index]
+    when widget.kind == widget_list() and collections.length(form.items) > 0 {
+        form.selected = pick_row(form, index, y)
+        return "change"
+    }
+    when widget.kind == widget_button() {
+        return "press:" + widget.label
+    }
+    return "focus"
+}
+
+# -- drawing ------------------------------------------------------------
+
+#: The window itself: a soft shadow, a rounded card, the title bar with the
+#: three window dots, a hairline under it and the status strip at the bottom.
+task draw_window(
+    form: Form, canvas: Canvas, x: Number, y: Number, width: Number,
+    height: Number
+) {
+    round_rect(x + 3, y + 8, width, height, 18, theme_shadow())
+    draw_panel(form, canvas, x, y, width, height)
+    return
+}
+
+#: The same chrome without the drop shadow, for a borderless window: the
+#: card *is* the window, so there is no page and no room for a shadow.
+task draw_panel(
+    form: Form, canvas: Canvas, x: Number, y: Number, width: Number,
+    height: Number
+) {
+    # Glass: the card, a lighter title band behind the dots, a rim of
+    # light one pixel inside the edge and dark hairline outside it.
+    # The window itself is translucent (`window.opacity`), so the
+    # desktop tints all of it.
+    round_rect(x, y, width, height, 14, theme_card())
+    round_rect(x, y, width, 46, 14, theme_card_top())
+    fill_rect(x, y + 30, width, 16, theme_card_top())
+    outline_round(x + 1, y + 1, width - 2, height - 2, 13, theme_card_sheen())
+    outline_round(x, y, width, height, 14, theme_card_edge())
+
+    round_rect(x + 18, y + 17, 12, 12, 6, theme_close())
+    round_rect(x + 36, y + 17, 12, 12, 6, theme_minimise())
+    round_rect(x + 54, y + 17, 12, 12, 6, theme_zoom())
+    draw_text_centred(
+        x, text_baseline(y, metric_title_height(), 13, 600), width,
+        form.title, 13, 600, theme_title_text()
+    )
+    draw_line(x + 1, y + 45, x + width - 1, y + 45, theme_card_edge())
+    draw_status(form, x + 26, y + height - 40)
+    return
+}
+
+task draw_status(form: Form, x: Number, y: Number) {
+    entity colour = theme_success()
+    entity message = form.status
+    when message == "" {
+        message = "READY"
+        colour = theme_muted()
+    }
+    when text.starts_with(message, "ERROR") {
+        colour = theme_warning()
+    }
+    round_rect(x, y + 2, 8, 8, 4, colour)
+    draw_text(x + 16, y, message, 12, 400, colour)
+    return
+}
+
+task draw_label(widget: Widget) {
+    draw_text(widget.x, widget.y, widget.label, 11, 600, theme_muted())
+    return
+}
+
+#: A settings row: a small label above a rounded input, an accent ring and a
+#: caret when it has the focus, a placeholder when it is empty.
+task draw_field(widget: Widget, active: Boolean, hovered: Boolean) {
+    draw_text(widget.x, widget.y, widget.label, 11, 600, theme_muted())
+    entity top = widget.y + 18
+    entity edge = theme_field_edge()
+    when hovered {
+        edge = theme_muted()
+    }
+    when active {
+        edge = theme_accent()
+    }
+    round_rect(widget.x, top, widget.w, 36, 8, theme_field())
+    outline_round(widget.x, top, widget.w, 36, 8, edge)
+
+    entity text_y = text_baseline(top, 36, 13, 400)
+    when widget.value == "" {
+        draw_text(widget.x + 12, text_y, "TYPE HERE", 13, 400, theme_hint())
+    } elsewhen widget.value != "" {
+        draw_text(widget.x + 12, text_y, widget.value, 13, 400, theme_text())
+    }
+    when active {
+        entity caret = widget.x + 12 + text_width(widget.value, 13, 400) + 2
+        fill_rect(caret, top + 10, 2, 16, theme_accent())
+    }
+    return
+}
+
+task button_fill(variant: Number, hovered: Boolean) -> Number {
+    when variant == variant_primary() {
+        when hovered {
+            return theme_accent_hover()
+        }
+        return theme_accent()
+    }
+    when variant == variant_operator() {
+        when hovered {
+            return theme_operator_hover()
+        }
+        return theme_operator()
+    }
+    when hovered {
+        return theme_button_hover()
+    }
+    return theme_button()
+}
+
+task button_ink(variant: Number) -> Number {
+    when variant == variant_primary() or variant == variant_operator() {
+        return theme_on_accent()
+    }
+    return theme_text()
+}
+
+#: A rounded control; the accent variant is the one action a window wants you
+#: to take, and the focused secondary control gets an accent ring.
+task draw_button(widget: Widget, active: Boolean, hovered: Boolean) {
+    round_rect(
+        widget.x, widget.y, widget.w, widget.h, 12,
+        button_fill(widget.variant, hovered)
+    )
+    when active and widget.variant == variant_secondary() {
+        outline_round(widget.x, widget.y, widget.w, widget.h, 12, theme_accent())
+    }
+    draw_text_middle(
+        widget.x, widget.y, widget.w, widget.h, widget.label, 13, 600,
+        button_ink(widget.variant)
+    )
+    return
+}
+
+task draw_progress(widget: Widget, value: Number, active: Boolean) {
+    entity percent = value
+    when percent < 0 {
+        percent = 0
+    }
+    when percent > 100 {
+        percent = 100
+    }
+    entity label_colour = theme_muted()
+    when active {
+        label_colour = theme_text()
+    }
+    draw_text(widget.x, widget.y, widget.label, 11, 600, label_colour)
+    entity caption = core.to_text(percent) + "%"
+    draw_text_right(
+        widget.x, widget.y, widget.w, caption, 11, 600, theme_muted()
+    )
+    entity top = widget.y + 20
+    round_rect(widget.x, top, widget.w, 8, 4, theme_track())
+    entity full = math.floor(widget.w * percent / 100)
+    when full > 0 {
+        round_rect(widget.x, top, full, 8, 4, theme_accent())
+    }
+    return
+}
+
+#: A rounded list with a full-width accent band on the selection.
+task draw_list(widget: Widget, items: Text[], selected: Number, active: Boolean) {
+    draw_text(widget.x, widget.y, widget.label, 11, 600, theme_muted())
+    entity top = widget.y + 18
+    entity height = widget.h - 18
+    entity edge = theme_field_edge()
+    when active {
+        edge = theme_accent()
+    }
+    round_rect(widget.x, top, widget.w, height, 10, theme_field())
+    outline_round(widget.x, top, widget.w, height, 10, edge)
+
+    entity index = 0
+    loop collections.length(items) {
+        entity row = top + 6 + index * 34
+        entity colour = theme_text()
+        when index == selected {
+            round_rect(widget.x + 6, row, widget.w - 12, 30, 7, theme_accent())
+            colour = theme_on_accent()
+        }
+        draw_text(
+            widget.x + 18, text_baseline(row, 30, 13, 400), items[index], 13, 400,
+            colour
+        )
+        index = index + 1
+    }
+    return
+}
+
+task draw_widget(form: Form, canvas: Canvas, index: Number) {
+    entity widget = form.widgets[index]
+    entity active = index == focused_index(form)
+    entity hovered = index == form.hover
+    when widget.kind == widget_label() {
+        draw_label(widget)
+    } elsewhen widget.kind == widget_field() {
+        draw_field(widget, active, hovered)
+    } elsewhen widget.kind == widget_button() {
+        draw_button(widget, active, hovered)
+    } elsewhen widget.kind == widget_progress() {
+        draw_progress(widget, form.progress, active)
+    } elsewhen widget.kind == widget_list() {
+        draw_list(widget, form.items, form.selected, active)
+    }
+    return
+}
+
+#: Every control, in order.  The window chrome is `draw_window`.
+task draw_controls(form: Form, canvas: Canvas) {
+    entity index = 0
+    loop collections.length(form.widgets) {
+        draw_widget(form, canvas, index)
+        index = index + 1
+    }
+    return
+}
+
+#: A one-line key hint for the page, outside the window.
+task draw_hint(x: Number, y: Number, value: Text) {
+    round_rect(x, y + 4, 4, 4, 2, theme_hint())
+    draw_text(x + 12, y, value, 11, 400, theme_hint())
+    return
+}

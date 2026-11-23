@@ -1,0 +1,403 @@
+# ---------------------------------------------------------------------
+#  GUI - desk.mtyx: the model of the MutyX desktop
+# ---------------------------------------------------------------------
+#  `desktop.mtyx` is the shell you see; this file is what it knows.  One
+#  structure per floating window, a rank for the stacking order, a hit test
+#  and the palette.  Nothing here opens a window or reads an event, so the
+#  whole model runs under a test with no screen at all.
+#
+#  The palette is its own: the desktop is not a settings form.  It is an ink
+#  background with contour haloes, one periwinkle accent, a mint secondary and
+#  a rose alarm — the colours of the toolkit's theme would read as "a card on
+#  a page", and a desktop should read as atmosphere.
+# ---------------------------------------------------------------------
+
+include collections
+include core
+include math
+include text
+
+include "canvas.mtyx"
+
+# -- palette ------------------------------------------------------------
+
+task desk_void() -> Number { return rgb(9, 11, 20) }
+task desk_plate() -> Number { return rgb(15, 18, 30) }
+task desk_panel() -> Number { return rgb(23, 27, 43) }
+task desk_panel_top() -> Number { return rgb(33, 39, 60) }
+task desk_edge() -> Number { return rgb(50, 58, 86) }
+task desk_ink() -> Number { return rgb(234, 238, 252) }
+task desk_dim() -> Number { return rgb(140, 151, 182) }
+task desk_accent() -> Number { return rgb(126, 166, 255) }
+task desk_mint() -> Number { return rgb(94, 234, 212) }
+task desk_rose() -> Number { return rgb(246, 122, 186) }
+task desk_amber() -> Number { return rgb(255, 198, 122) }
+task desk_shadow() -> Number { return rgb(4, 5, 10) }
+task desk_selected() -> Number { return rgb(44, 55, 88) }
+
+#: The modern shell is glass: `desk_night` is the far end of the backdrop
+#: wash, `hair` is the one-pixel edge that catches the light, and the three
+#: `*_glass` colours are panels mixed towards the backdrop rather than
+#: opaque plates, so the wash and the glow read through them.
+task desk_night() -> Number { return rgb(21, 24, 46) }
+task desk_hair() -> Number { return rgb(96, 108, 148) }
+task desk_shade() -> Number { return rgb(4, 6, 12) }
+task desk_glass() -> Number { return desk_mix(desk_void(), desk_panel(), 90) }
+task desk_glass_top() -> Number { return desk_mix(desk_void(), desk_panel_top(), 92) }
+task desk_bar_glass() -> Number { return desk_mix(desk_void(), desk_plate(), 74) }
+task desk_dock_glass() -> Number { return desk_mix(desk_void(), desk_plate(), 62) }
+
+# -- colour maths -------------------------------------------------------
+
+#: One channel of a packed colour: 65536 red, 256 green, 1 blue.
+task desk_channel(colour: Number, divisor: Number) -> Number {
+    return math.floor(colour / divisor) % 256
+}
+
+task desk_lerp(from: Number, to: Number, percent: Number) -> Number {
+    return from + math.floor((to - from) * percent / 100)
+}
+
+#: `percent` of the way from `a` to `b`; 0 is `a`, 100 is `b`.
+task desk_mix(a: Number, b: Number, percent: Number) -> Number {
+    entity p = percent
+    when p < 0 {
+        p = 0
+    }
+    when p > 100 {
+        p = 100
+    }
+    return rgb(
+        desk_lerp(desk_channel(a, 65536), desk_channel(b, 65536), p),
+        desk_lerp(desk_channel(a, 256), desk_channel(b, 256), p),
+        desk_lerp(desk_channel(a, 1), desk_channel(b, 1), p)
+    )
+}
+
+# -- the clock ----------------------------------------------------------
+
+task desk_two_digits(value: Number) -> Text {
+    when value < 10 {
+        return "0" + core.to_text(value)
+    }
+    when value > 99 {
+        return core.to_text(value % 100)
+    }
+    return core.to_text(value)
+}
+
+#: UTC, from a millisecond clock: both back ends read `time.millis`, and the
+#: desktop labels the zone rather than guessing the machine's offset.
+task desk_clock(millis: Number) -> Text {
+    entity seconds = math.floor(millis / 1000)
+    entity hours = math.floor(seconds % 86400 / 3600)
+    entity minutes = math.floor(seconds % 3600 / 60)
+    return desk_two_digits(hours) + ":" + desk_two_digits(minutes)
+}
+
+# -- apps ---------------------------------------------------------------
+
+task desk_app_files() -> Number { return 0 }
+task desk_app_notes() -> Number { return 1 }
+task desk_app_monitor() -> Number { return 2 }
+task desk_app_power() -> Number { return 3 }
+
+task desk_app_count() -> Number { return 3 }
+
+task desk_app_name(kind: Number) -> Text {
+    when kind == desk_app_notes() {
+        return "NOTES"
+    }
+    when kind == desk_app_monitor() {
+        return "MONITOR"
+    }
+    return "FILES"
+}
+
+#: Each app owns one colour, so a window is recognisable by its header.
+task desk_app_colour(kind: Number) -> Number {
+    when kind == desk_app_notes() {
+        return desk_mint()
+    }
+    when kind == desk_app_monitor() {
+        return desk_rose()
+    }
+    return desk_accent()
+}
+
+# -- windows ------------------------------------------------------------
+
+structure DeskWindow {
+    kind: Number
+    x: Number
+    y: Number
+    w: Number
+    h: Number
+    z: Number
+    open: Boolean
+    body: Text
+    row: Number
+    maxed: Boolean
+    fx: Number
+    fy: Number
+    fw: Number
+    fh: Number
+}
+
+#: A floating window; `fx`/`fy`/`fw`/`fh` are where it returns from a zoom.
+task desk_window(
+    kind: Number, x: Number, y: Number, w: Number, h: Number, z: Number
+) -> DeskWindow {
+    return DeskWindow(kind, x, y, w, h, z, true, "", 0, false, x, y, w, h)
+}
+
+#: The index of a window by app kind, open or closed, or -1.
+task desk_window_index(windows: DeskWindow[], kind: Number) -> Number {
+    entity index = 0
+    loop collections.length(windows) {
+        when windows[index].kind == kind {
+            return index
+        }
+        index = index + 1
+    }
+    return -1
+}
+
+#: The topmost *open* window — the one with focus — or -1.
+task desk_top(windows: DeskWindow[]) -> Number {
+    entity best = -1
+    entity best_rank = -1
+    entity index = 0
+    loop collections.length(windows) {
+        entity win = windows[index]
+        when win.open and win.z > best_rank {
+            best = index
+            best_rank = win.z
+        }
+        index = index + 1
+    }
+    return best
+}
+
+#: Move a window to the top of the stack.  The ranks are a permutation of
+#: 0..n-1, so bringing one forward moves the ones above it down by one.
+task desk_raise(windows: DeskWindow[], index: Number) {
+    entity count = collections.length(windows)
+    entity rank = windows[index].z
+    when rank == count - 1 {
+        return
+    }
+    entity at = 0
+    loop count {
+        when at != index and windows[at].z > rank {
+            windows[at].z = windows[at].z - 1
+        }
+        at = at + 1
+    }
+    windows[index].z = count - 1
+    return
+}
+
+#: The topmost window under a point, or -1 — which is how a click lands on
+#: the window a user can actually see.
+task desk_at(windows: DeskWindow[], x: Number, y: Number) -> Number {
+    entity count = collections.length(windows)
+    entity rank = count - 1
+    loop count {
+        entity at = 0
+        loop count {
+            entity win = windows[at]
+            when win.open and win.z == rank {
+                when x >= win.x and x < win.x + win.w {
+                    when y >= win.y and y < win.y + win.h {
+                        return at
+                    }
+                }
+            }
+            at = at + 1
+        }
+        rank = rank - 1
+    }
+    return -1
+}
+
+task desk_clamp(value: Number, low: Number, high: Number) -> Number {
+    entity result = value
+    when high < low {
+        high = low
+    }
+    when result < low {
+        result = low
+    }
+    when result > high {
+        result = high
+    }
+    return result
+}
+
+#: A window dragged by its title bar: follow the pointer, stay on the desk.
+task desk_drag_to(
+    windows: DeskWindow[], index: Number, screen_x: Number, screen_y: Number,
+    offset_x: Number, offset_y: Number, left: Number, top: Number,
+    right: Number, bottom: Number
+) {
+    entity win = windows[index]
+    windows[index].x = desk_clamp(
+        screen_x - offset_x, left, right - win.w
+    )
+    windows[index].y = desk_clamp(
+        screen_y - offset_y, top, bottom - win.h
+    )
+    return
+}
+
+#: Zoom fills the desk area and remembers the floating rectangle it covered.
+task desk_zoom(
+    windows: DeskWindow[], index: Number, left: Number, top: Number,
+    right: Number, bottom: Number
+) {
+    entity win = windows[index]
+    when win.maxed {
+        windows[index].x = win.fx
+        windows[index].y = win.fy
+        windows[index].w = win.fw
+        windows[index].h = win.fh
+        windows[index].maxed = false
+        return
+    }
+    windows[index].fx = win.x
+    windows[index].fy = win.y
+    windows[index].fw = win.w
+    windows[index].fh = win.h
+    windows[index].x = left
+    windows[index].y = top
+    windows[index].w = right - left
+    windows[index].h = bottom - top
+    windows[index].maxed = true
+    return
+}
+
+#: Tab: the next open window, wrapping, or the one we started on.
+task desk_cycle(windows: DeskWindow[], from: Number, step: Number) -> Number {
+    entity count = collections.length(windows)
+    entity next = from
+    loop count {
+        next = next + step
+        when next < 0 {
+            next = count - 1
+        }
+        when next >= count {
+            next = 0
+        }
+        when windows[next].open {
+            return next
+        }
+    }
+    return from
+}
+
+#: Opening an app from the dock: a closed window opens in a cascade slot, an
+#: open one just comes forward.
+task desk_launch(
+    windows: DeskWindow[], kind: Number, slot: Number, left: Number,
+    top: Number, right: Number, bottom: Number
+) -> Number {
+    entity index = desk_window_index(windows, kind)
+    when index < 0 {
+        return -1
+    }
+    when not windows[index].open {
+        windows[index].open = true
+        windows[index].maxed = false
+        windows[index].body = ""
+        windows[index].row = 0
+        # A zoomed window returns to the size it floated at.
+        when windows[index].maxed {
+            windows[index].w = windows[index].fw
+            windows[index].h = windows[index].fh
+        }
+        entity width = windows[index].w
+        entity height = windows[index].h
+        windows[index].x = desk_clamp(
+            left + 44 + slot * 34, left, right - width
+        )
+        windows[index].y = desk_clamp(
+            top + 30 + slot * 28, top, bottom - height
+        )
+    }
+    desk_raise(windows, index)
+    return index
+}
+
+# -- app content --------------------------------------------------------
+
+task desk_file_count() -> Number { return 5 }
+
+task desk_file_name(row: Number) -> Text {
+    when row == 0 {
+        return "readme.mdx"
+    }
+    when row == 1 {
+        return "compiler.mtyx"
+    }
+    when row == 2 {
+        return "runtime_c.py"
+    }
+    when row == 3 {
+        return "calculator.mtyx"
+    }
+    return "notes.txt"
+}
+
+task desk_file_size(row: Number) -> Text {
+    when row == 0 {
+        return "4 KB"
+    }
+    when row == 1 {
+        return "38 KB"
+    }
+    when row == 2 {
+        return "72 KB"
+    }
+    when row == 3 {
+        return "6 KB"
+    }
+    return "1 KB"
+}
+
+#: Keep one line of notes inside the window: 30 characters at 13 pixels.
+task desk_typed(body: Text, key: Text) -> Text {
+    when text.length(key) != 1 {
+        return body
+    }
+    entity code = text.code_at(key, 0)
+    when code < 32 or code > 126 {
+        return body
+    }
+    when text.length(body) >= 30 {
+        return body
+    }
+    return body + key
+}
+
+task desk_backspace(body: Text) -> Text {
+    entity length = text.length(body)
+    when length == 0 {
+        return body
+    }
+    return text.slice(body, 0, length - 1)
+}
+
+#: The monitor's sparkline is real: the frame time the shell just took.
+task desk_shift(samples: Number[], value: Number) {
+    entity last = collections.length(samples) - 1
+    entity index = 0
+    loop last {
+        samples[index] = samples[index + 1]
+        index = index + 1
+    }
+    when last >= 0 {
+        samples[last] = value
+    }
+    return
+}

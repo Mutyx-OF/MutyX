@@ -1,0 +1,666 @@
+# ---------------------------------------------------------------------
+#  GUI - desktop.mtyx: a modern desktop, in MutyX
+# ---------------------------------------------------------------------
+#      python mutyx.py run gui/desktop.mtyx
+#      python mutyx.py llvm build gui/desktop.mtyx -o build/desktop.exe --gui
+#
+#  A shell, not a settings form: a glass desk — the window itself is
+#  translucent, so the host desktop shows through it — with a soft gradient
+#  backdrop, a slim top bar, a dock across the bottom and floating cards that
+#  stack, drag, zoom and close.  Everything inside the window is mixed against
+#  the backdrop too, so panels read as frosted glass rather than flat plates.
+#  The model — windows, z-order, hit tests, clock — lives in `desk.mtyx` and
+#  is tested without a screen; this file is the picture and the event loop.
+#
+#  Frame rate: the loop targets 240 Hz (one frame every 4 ms) and reports the
+#  rate it actually reaches.  Windows cannot sleep for 4 ms — its timer tick
+#  is 15.6 ms — so the wait spins on the millisecond clock instead of sleeping.
+#  That is what it takes to reach 240 fps; the cost is one busy core while the
+#  window is visible, and not a millisecond of it when recording headless.
+#
+#  Controls:  click a dock tile        open or focus an app
+#             drag a title bar         move its card
+#             click a red dot          close its card
+#             click an amber dot       zoom / restore
+#             Tab                      next window
+#             arrows                   move the FILES selection
+#             letters, space, backspace  type into NOTES
+#             Escape                   quit (or drop a drag)
+#
+#  Headless: MUTYX_WINDOW_FRAMES=n draws n frames and exits;
+#  MUTYX_WINDOW_KEYS feeds events, which also turns recording on, so no
+#  window is created.  MUTYX_WINDOW_MOUSE steps a scripted pointer, so the
+#  click paths run with no screen either.
+#
+#  MUTYX_DESK_ALPHA=92 (10..100) sets how much of the host desktop shows
+#  through the shell; the default is 92 percent.
+# ---------------------------------------------------------------------
+
+include collections
+include core
+include math
+include system
+include text
+include time
+include window
+
+include "desk.mtyx"
+
+# -- the desk -----------------------------------------------------------
+
+task desk_left() -> Number { return 24 }
+task desk_top_edge() -> Number { return 56 }
+task desk_right() -> Number { return 936 }
+task desk_bottom() -> Number { return 500 }
+
+entity shell_alpha = 92
+entity alpha_env = system.env("MUTYX_DESK_ALPHA")
+when alpha_env != "" {
+    entity wanted = core.to_number(alpha_env)
+    when wanted >= 10 and wanted <= 100 {
+        shell_alpha = wanted
+    }
+}
+
+window.frameless(0, desk_void())
+window.opacity(shell_alpha)
+entity canvas = canvas_open("MUTYX DESK", 960, 600)
+
+entity windows = [
+    desk_window(desk_app_files(), 156, 96, 320, 240, 0),
+    desk_window(desk_app_notes(), 492, 156, 300, 216, 1),
+    desk_window(desk_app_monitor(), 300, 300, 340, 180, 2)
+]
+windows[2].open = false
+
+entity focused = desk_top(windows)
+entity dragging = -1
+entity grab_x = 0
+entity grab_y = 0
+entity samples = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+]
+entity last_ms = time.millis()
+entity fps = 240
+
+# -- the frame clock ----------------------------------------------------
+
+#: One frame every four milliseconds is 250 a second, which holds 240 Hz
+#: with a little headroom for the work in between.
+task desk_frame_goal() -> Number { return 4 }
+
+#: The rate the last frames actually ran at. A single delta is noisy — one
+#: late frame reads as 90 fps and the next as 400 — so the counter averages
+#: the 24 samples the MONITOR card plots, which is the same window of time.
+task desk_rate(samples: Number[]) -> Number {
+    entity total = 0
+    entity count = 0
+    entity index = 0
+    loop collections.length(samples) {
+        when samples[index] > 0 {
+            total = total + samples[index]
+            count = count + 1
+        }
+        index = index + 1
+    }
+    when count == 0 or total <= 0 {
+        return 0
+    }
+    return desk_clamp(math.floor(count * 1000 / total), 1, 999)
+}
+
+#: Hold a slot open until `deadline`, without sleeping: `time.sleep(1)` on
+#: Windows returns after the 15.6 ms tick, which is 64 fps at best.  The
+#: clock read is a millisecond counter, so this waits the 3 ms the work did
+#: not use and no more.
+task desk_wait_until(deadline: Number) {
+    loop {
+        when time.millis() >= deadline {
+            break
+        }
+    }
+    return
+}
+
+# -- pieces of the picture ---------------------------------------------
+
+#: A slow triangle wave, so the glows breathe instead of sitting still.
+task desk_sway(frames: Number) -> Number {
+    entity phase = frames % 360
+    when phase < 0 {
+        phase = 0
+    }
+    when phase > 180 {
+        phase = 360 - phase
+    }
+    return math.floor(phase / 6) - 15
+}
+
+#: Two hairline contours, not a blur: the toolkit has no filter, and a stack
+#: of filled discs bands visibly on a dark wash.  A ring is one pixel wide, so
+#: it reads as a soft edge at any size and costs almost nothing.
+task desk_ring(cx: Number, cy: Number, radius: Number, colour: Number, strength: Number) {
+    entity step = 0
+    loop 3 {
+        entity size = radius - step * math.floor(radius / 5)
+        outline_round(
+            cx - size, cy - size, size * 2, size * 2, size,
+            desk_mix(desk_night(), colour, strength - step * 2)
+        )
+        step = step + 1
+    }
+    return
+}
+task draw_grid() {
+    entity column = 0
+    loop 16 {
+        entity row = 0
+        loop 9 {
+            fill_rect(
+                36 + column * 60, 76 + row * 52, 2, 2,
+                desk_mix(desk_night(), desk_dim(), 14)
+            )
+            row = row + 1
+        }
+        column = column + 1
+    }
+    return
+}
+#: The backdrop is two smooth gradients: a vertical wash from midnight to a
+#: faint indigo, and a light from the top edge tinted with the accent.  Forty
+#: and twenty-six pixel bands with a sub-one-unit colour step are seamless,
+#: which a dozen concentric discs are not.
+task draw_wallpaper(canvas: Canvas, frames: Number) {
+    entity band = 0
+    loop 15 {
+        # Two linear ramps of the same 15 bands: the wash darkens downwards
+        # while the accent tint fades out, so there is no seam where a second
+        # layer of bands would have ended.
+        entity wash = desk_mix(desk_void(), desk_night(), math.floor(band * 100 / 14))
+        fill_rect(
+            0, band * 40, canvas.width, 40,
+            desk_mix(wash, desk_accent(), 7 - math.floor(band * 7 / 14))
+        )
+        band = band + 1
+    }
+    entity sway = desk_sway(frames)
+    desk_ring(770 + sway, 96, 210, desk_accent(), 9)
+    desk_ring(180 - sway, 500, 230, desk_mint(), 7)
+    draw_grid()
+    # The desk's own signature, dim enough to stay behind everything.
+    draw_text(686, 448, "MUTYX", 48, 600, desk_mix(desk_night(), desk_dim(), 24))
+    draw_text(690, 508, "A DESKTOP IN THE LANGUAGE ITSELF", 10, 600, desk_mix(desk_night(), desk_dim(), 32))
+    return
+}
+task draw_logo() {
+    fill_rect(20, 15, 8, 8, desk_accent())
+    fill_rect(30, 15, 8, 8, desk_mint())
+    fill_rect(20, 25, 8, 8, desk_rose())
+    fill_rect(30, 25, 8, 8, desk_amber())
+    return
+}
+
+#: A pill: the toolkit's rounded rect with a hairline, used for the frame
+#: rate and the clock so the bar reads as a strip of controls.
+task draw_pill(x: Number, y: Number, w: Number, h: Number, fill: Number) {
+    round_rect(x, y, w, h, math.floor(h / 2), fill)
+    outline_round(x, y, w, h, math.floor(h / 2), desk_hair())
+    return
+}
+
+task draw_bar(canvas: Canvas, fps_value: Number) {
+    # A translucent strip: the backdrop's own colour mixed towards the bar
+    # plate, so the gradient is still faintly visible through it.
+
+    fill_rect(0, 0, canvas.width, 44, desk_bar_glass())
+    draw_line(0, 44, canvas.width, 44, desk_hair())
+    draw_logo()
+    draw_text(50, 14, "MUTYX DESK", 14, 600, desk_ink())
+    draw_text(170, 18, "GLASS SHELL / 02", 10, 600, desk_dim())
+    entity badge = desk_mix(desk_bar_glass(), desk_mint(), 14)
+    draw_pill(canvas.width - 214, 11, 78, 22, badge)
+    draw_text_centred(canvas.width - 214, 17, 78, "FPS " + core.to_text(fps_value), 11, 600, desk_mint())
+    draw_pill(canvas.width - 128, 11, 108, 22, desk_mix(desk_bar_glass(), desk_accent(), 12))
+    draw_text_centred(canvas.width - 128, 17, 108, desk_clock(time.millis()), 13, 600, desk_ink())
+    return
+}
+
+#: One glyph per app, drawn from the primitives the toolkit has.
+task draw_icon(kind: Number, x: Number, y: Number, colour: Number, plate: Number) {
+    when kind == desk_app_files() {
+        round_rect(x + 2, y + 7, 20, 14, 4, colour)
+        round_rect(x + 2, y + 2, 10, 9, 3, colour)
+    } elsewhen kind == desk_app_notes() {
+        round_rect(x + 3, y + 2, 18, 21, 4, colour)
+        fill_rect(x + 7, y + 8, 10, 1, plate)
+        fill_rect(x + 7, y + 12, 10, 1, plate)
+        fill_rect(x + 7, y + 16, 7, 1, plate)
+    } elsewhen kind == desk_app_monitor() {
+        fill_rect(x + 3, y + 14, 4, 8, colour)
+        fill_rect(x + 10, y + 9, 4, 13, colour)
+        fill_rect(x + 17, y + 4, 4, 18, colour)
+    } else {
+        outline_round(x + 4, y + 3, 16, 16, 8, colour)
+        fill_rect(x + 11, y + 2, 2, 8, plate)
+        fill_rect(x + 11, y + 6, 2, 12, colour)
+    }
+    return
+}
+
+#: A dock tile: a rounded square that grows under the pointer, with a dot
+#: beneath it when its app has a card on the desk.
+task draw_dock_tile(kind: Number, left: Number, active: Boolean, hovered: Boolean) {
+    entity size = 48
+    entity top = 528
+    when hovered {
+        size = 56
+        top = 521
+    }
+    entity x = left - math.floor((size - 48) / 2)
+    entity fill = desk_mix(desk_dock_glass(), desk_plate(), 55)
+    entity ink = desk_dim()
+    when hovered {
+        fill = desk_mix(desk_dock_glass(), desk_selected(), 70)
+        ink = desk_ink()
+    }
+    when active {
+        ink = desk_ink()
+        fill = desk_mix(desk_dock_glass(), desk_app_colour(kind), 18)
+    }
+    entity radius = 15
+    when hovered {
+        radius = 18
+    }
+    round_rect(x, top, size, size, radius, fill)
+    outline_round(x, top, size, size, radius, desk_hair())
+    when active {
+        outline_round(
+            x, top, size, size, radius,
+            desk_mix(desk_hair(), desk_app_colour(kind), 55)
+        )
+    }
+    entity inset = math.floor((size - 24) / 2)
+    draw_icon(kind, x + inset, top + inset, ink, fill)
+    return
+}
+
+#: The dock: a glass plate across the bottom, one tile per app, a divider
+#: and the power tile.  A dot under a tile is a card that is open.
+task draw_dock(windows: DeskWindow[], focused: Number, canvas: Canvas) {
+    round_rect(344, 520, 310, 64, 24, desk_dock_glass())
+    outline_round(344, 520, 310, 64, 24, desk_hair())
+    entity kind = 0
+    loop desk_app_count() {
+        entity left = 358 + kind * 56
+        entity hovered = canvas.mouse_y >= 520 and canvas.mouse_y < 584
+        hovered = hovered and canvas.mouse_x >= left
+        hovered = hovered and canvas.mouse_x < left + 48
+        entity active = false
+        when focused >= 0 {
+            active = windows[focused].open and windows[focused].kind == kind
+        }
+        draw_dock_tile(kind, left, active, hovered)
+        when windows[desk_window_index(windows, kind)].open {
+            round_rect(left + 22, 578, 4, 4, 2, desk_app_colour(kind))
+        }
+        when hovered {
+            draw_text_centred(left - 20, 496, 88, desk_app_name(kind), 10, 600, desk_ink())
+        }
+        kind = kind + 1
+    }
+    draw_line(582, 530, 582, 574, desk_hair())
+    draw_dock_tile(
+        desk_app_power(), 592, false,
+        canvas.mouse_x >= 592 and canvas.mouse_x < 640 and
+        canvas.mouse_y >= 520 and canvas.mouse_y < 584
+    )
+    return
+}
+
+# -- card content ------------------------------------------------------
+
+task draw_files(win: DeskWindow) {
+    entity top = win.y + 52
+    entity index = 0
+    loop desk_file_count() {
+        entity row = top + index * 32
+        when index == win.row {
+            round_rect(win.x + 10, row, win.w - 20, 28, 9, desk_selected())
+        }
+        entity ink = desk_dim()
+        when index == win.row {
+            ink = desk_ink()
+        }
+        draw_text(win.x + 24, row + 8, desk_file_name(index), 12, 600, ink)
+        draw_text_right(win.x + 12, row + 9, win.w - 28, desk_file_size(index), 10, 600, desk_dim())
+        index = index + 1
+    }
+    draw_line(win.x + 1, win.y + win.h - 32, win.x + win.w - 1, win.y + win.h - 32, desk_hair())
+    draw_text(win.x + 22, win.y + win.h - 23, "HOME / PROJECT MUTYX", 10, 600, desk_dim())
+    return
+}
+
+task draw_notes(win: DeskWindow, focused: Boolean) {
+    entity shown = win.body
+    entity ink = desk_ink()
+    when shown == "" {
+        shown = "TYPE HERE"
+        ink = desk_dim()
+    }
+    draw_text(win.x + 22, win.y + 62, shown, 14, 400, ink)
+    when focused and win.body != "" {
+        entity caret = win.x + 24 + text_width(win.body, 14, 400)
+        fill_rect(caret, win.y + 60, 1, 16, desk_mint())
+    }
+    draw_line(win.x + 1, win.y + win.h - 32, win.x + win.w - 1, win.y + win.h - 32, desk_hair())
+    draw_text(
+        win.x + 22, win.y + win.h - 23,
+        core.to_text(text.length(win.body)) + "/30 CHARACTERS", 10, 600, desk_dim()
+    )
+    return
+}
+
+task draw_meter(win: DeskWindow, y: Number, label: Text, percent: Number, colour: Number) {
+    draw_text(win.x + 22, y, label, 10, 600, desk_dim())
+    entity width = win.w - 44
+    entity top = y + 15
+    round_rect(win.x + 22, top, width, 6, 3, desk_mix(desk_glass_top(), desk_hair(), 60))
+    entity full = math.floor(width * desk_clamp(percent, 0, 100) / 100)
+    when full > 0 {
+        round_rect(win.x + 22, top, full, 6, 3, colour)
+    }
+    return
+}
+
+task draw_spark(win: DeskWindow, samples: Number[]) {
+    entity index = 0
+    loop collections.length(samples) {
+        entity value = desk_clamp(samples[index], 0, 16)
+        entity height = 2 + math.floor(value * 22 / 16)
+        round_rect(
+            win.x + 22 + index * 12, win.y + win.h - 34 - height, 8, height, 3,
+            desk_mix(desk_rose(), desk_panel(), 45)
+        )
+        index = index + 1
+    }
+    return
+}
+
+task draw_monitor(win: DeskWindow, samples: Number[], fps_value: Number) {
+    entity last = 0
+    when collections.length(samples) > 0 {
+        last = samples[collections.length(samples) - 1]
+    }
+    draw_meter(win, win.y + 56, "FRAME MS", math.floor(last * 100 / 16), desk_mint())
+    draw_meter(win, win.y + 92, "FPS", math.floor(fps_value * 100 / 240), desk_accent())
+    draw_spark(win, samples)
+    draw_text(win.x + 22, win.y + 126, "FRAME TIME / 24 SAMPLES", 10, 600, desk_dim())
+    return
+}
+
+task draw_content(win: DeskWindow, focused: Boolean, samples: Number[], fps_value: Number) {
+    when win.kind == desk_app_files() {
+        draw_files(win)
+    } elsewhen win.kind == desk_app_notes() {
+        draw_notes(win, focused)
+    } else {
+        draw_monitor(win, samples, fps_value)
+    }
+    return
+}
+
+#: A card: soft shadow, glass body, a title strip in the app's colour and a
+#: hairline edge that brightens when the card has focus.
+task draw_card(win: DeskWindow, focused: Boolean, samples: Number[], fps_value: Number) {
+    round_rect(win.x - 5, win.y + 2, win.w + 10, win.h + 11, 24, desk_mix(desk_void(), desk_shade(), 16))
+    round_rect(win.x - 3, win.y + 4, win.w + 6, win.h + 9, 23, desk_mix(desk_void(), desk_shade(), 22))
+    round_rect(win.x - 1, win.y + 6, win.w + 2, win.h + 6, 22, desk_mix(desk_void(), desk_shade(), 28))
+    round_rect(win.x, win.y + 7, win.w, win.h + 4, 21, desk_mix(desk_void(), desk_shade(), 34))
+    round_rect(win.x, win.y + 6, win.w, win.h, 21, desk_shade())
+    round_rect(win.x, win.y, win.w, win.h, 20, desk_glass())
+    round_rect(win.x, win.y, win.w, 44, 20, desk_glass_top())
+    fill_rect(win.x, win.y + 28, win.w, 16, desk_glass_top())
+    entity edge = desk_hair()
+    when focused {
+        edge = desk_mix(desk_hair(), desk_app_colour(win.kind), 55)
+    }
+    outline_round(win.x, win.y, win.w, win.h, 20, edge)
+    round_rect(win.x + 16, win.y + 16, 11, 11, 5, desk_rose())
+    round_rect(win.x + 35, win.y + 16, 11, 11, 5, desk_amber())
+    entity chip = desk_mix(desk_glass_top(), desk_app_colour(win.kind), 30)
+    entity chip_x = win.x + 58
+    round_rect(chip_x, win.y + 11, 24, 24, 8, chip)
+    draw_icon(win.kind, chip_x + 1, win.y + 12, desk_ink(), chip)
+    draw_text(win.x + 92, win.y + 16, desk_app_name(win.kind), 12, 600, desk_ink())
+    when win.maxed {
+        draw_text_right(win.x + 12, win.y + 18, win.w - 46, "ZOOMED", 10, 600, desk_dim())
+    }
+    draw_line(win.x + 1, win.y + 44, win.x + win.w - 1, win.y + 44, desk_hair())
+    draw_content(win, focused, samples, fps_value)
+    return
+}
+
+task draw_windows(windows: DeskWindow[], focused: Number, samples: Number[], fps_value: Number) {
+    entity count = collections.length(windows)
+    entity rank = 0
+    loop count {
+        entity at = 0
+        loop count {
+            when windows[at].open and windows[at].z == rank {
+                draw_card(windows[at], at == focused, samples, fps_value)
+            }
+            at = at + 1
+        }
+        rank = rank + 1
+    }
+    return
+}
+
+task draw_hint(canvas: Canvas) {
+    draw_text_right(
+        0, canvas.height - 26, canvas.width - 22,
+        "CLICK THE DOCK   TAB CYCLES   ESC QUITS", 10, 600,
+        desk_mix(desk_void(), desk_dim(), 62)
+    )
+    return
+}
+
+# -- report helpers ----------------------------------------------------
+
+task geom(win: DeskWindow) -> Text {
+    return core.to_text(win.x) + "," + core.to_text(win.y) + "," +
+           core.to_text(win.w) + "," + core.to_text(win.h)
+}
+
+task zoomed_count(windows: DeskWindow[]) -> Number {
+    entity total = 0
+    entity index = 0
+    loop collections.length(windows) {
+        when windows[index].maxed {
+            total = total + 1
+        }
+        index = index + 1
+    }
+    return total
+}
+
+task open_count(windows: DeskWindow[]) -> Number {
+    entity total = 0
+    entity index = 0
+    loop collections.length(windows) {
+        when windows[index].open {
+            total = total + 1
+        }
+        index = index + 1
+    }
+    return total
+}
+
+# -- the loop ----------------------------------------------------------
+
+entity frame_budget = 1
+when window.visible() {
+    frame_budget = 1000000
+}
+entity frames_env = system.env("MUTYX_WINDOW_FRAMES")
+when frames_env != "" {
+    frame_budget = core.to_number(frames_env)
+}
+
+entity frames = 0
+entity running = true
+
+loop {
+    when not running {
+        break
+    }
+    when frames >= frame_budget {
+        break
+    }
+    when window.closed() {
+        break
+    }
+
+    entity frame_start = time.millis()
+    canvas_begin(canvas)
+
+    entity delta = frame_start - last_ms
+    last_ms = frame_start
+    entity frame_ms = desk_clamp(delta, 0, 40)
+    desk_shift(samples, frame_ms)
+    entity rate = desk_rate(samples)
+    when rate > 0 {
+        fps = rate
+    }
+
+    when dragging >= 0 {
+        desk_drag_to(
+            windows, dragging, canvas.mouse_x, canvas.mouse_y, grab_x, grab_y,
+            desk_left(), desk_top_edge(), desk_right(), desk_bottom()
+        )
+    }
+
+    draw_wallpaper(canvas, frames)
+    draw_windows(windows, focused, samples, fps)
+    draw_bar(canvas, fps)
+    draw_dock(windows, focused, canvas)
+    draw_hint(canvas)
+    canvas_present(canvas)
+
+    entity event = window.event()
+    when event == "click" {
+        # The pointer can move between the frame's latch and the click.
+        canvas_begin(canvas)
+        entity mx = canvas.mouse_x
+        entity my = canvas.mouse_y
+        entity handled = false
+        when my >= 520 and my < 584 {
+            entity slot = math.floor((mx - 358) / 56)
+            entity within = mx - 358 - slot * 56
+            when mx >= 358 and mx < 574 and slot >= 0 {
+                when slot < desk_app_count() and within < 48 {
+                    focused = desk_launch(
+                        windows, slot, slot, desk_left(), desk_top_edge(),
+                        desk_right(), desk_bottom()
+                    )
+                    handled = true
+                }
+            }
+            when mx >= 592 and mx < 640 {
+                running = false
+                handled = true
+            }
+        }
+        when not handled and my >= desk_top_edge() {
+            entity index = desk_at(windows, mx, my)
+            when index >= 0 {
+                focused = index
+                desk_raise(windows, index)
+                entity win = windows[index]
+                when my < win.y + 44 {
+                    when mx < win.x + 30 {
+                        windows[index].open = false
+                        focused = desk_top(windows)
+                        dragging = -1
+                    } elsewhen mx < win.x + 50 {
+                        desk_zoom(windows, index, desk_left(), desk_top_edge(), desk_right(), desk_bottom())
+                    } else {
+                        dragging = index
+                        grab_x = mx - win.x
+                        grab_y = my - win.y
+                    }
+                } elsewhen win.kind == desk_app_files() {
+                    when my >= win.y + 52 and my < win.y + 52 + desk_file_count() * 32 {
+                        entity row = math.floor((my - (win.y + 52)) / 32)
+                        when row >= 0 and row < desk_file_count() {
+                            windows[index].row = row
+                        }
+                    }
+                }
+            }
+        }
+    } elsewhen event == "release" {
+        dragging = -1
+    } elsewhen event != "" {
+        when event == "escape" {
+            when dragging >= 0 {
+                dragging = -1
+            } else {
+                running = false
+            }
+        } elsewhen event == "tab" {
+            focused = desk_cycle(windows, focused, 1)
+        } elsewhen event == "down" or event == "up" {
+            when focused >= 0 and windows[focused].open {
+                when windows[focused].kind == desk_app_files() {
+                    entity row = windows[focused].row
+                    when event == "down" and row < desk_file_count() - 1 {
+                        windows[focused].row = row + 1
+                    }
+                    when event == "up" and row > 0 {
+                        windows[focused].row = row - 1
+                    }
+                }
+            }
+        } elsewhen event == "backspace" {
+            when focused >= 0 and windows[focused].kind == desk_app_notes() {
+                windows[focused].body = desk_backspace(windows[focused].body)
+            }
+        } else {
+            # The toolkit names the space bar, so a note types the space
+            # itself rather than the word.
+            entity key = event
+            when event == "space" {
+                key = " "
+            }
+            when focused >= 0 and windows[focused].kind == desk_app_notes() {
+                windows[focused].body = desk_typed(windows[focused].body, key)
+            }
+        }
+    }
+
+    when window.visible() {
+        desk_wait_until(frame_start + desk_frame_goal())
+    }
+    frames = frames + 1
+}
+
+window.close()
+
+entity focus_name = "DESK"
+when focused >= 0 {
+    focus_name = desk_app_name(windows[focused].kind)
+}
+
+display ""
+display "FOCUS=" + focus_name
+display "OPEN=" + core.to_text(open_count(windows))
+display "NOTES=" + windows[desk_window_index(windows, desk_app_notes())].body
+display "ROW=" + core.to_text(windows[desk_window_index(windows, desk_app_files())].row)
+display "FILES_BOX=" + geom(windows[desk_window_index(windows, desk_app_files())])
+display "NOTES_BOX=" + geom(windows[desk_window_index(windows, desk_app_notes())])
+display "ZOOMED=" + core.to_text(zoomed_count(windows))
+display "ALPHA=" + core.to_text(shell_alpha)
+display "FPS=" + core.to_text(fps)
+display "FRAMES=" + core.to_text(frames)

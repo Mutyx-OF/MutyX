@@ -1,0 +1,17 @@
+# Python
+__pycache__/
+*.py[cod]
+
+# Build output: binaries, WADs, frames, snapshots
+build/*
+!build/capture.py
+*.exe
+*.o
+*.obj
+*.bmp
+*.wad
+
+# Tool and editor state
+.freebuff/
+.cloud-attachments/
+.DS_Store

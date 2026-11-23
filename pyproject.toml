@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mutyx"
+version = "0.3.0"
+description = "MutyX — an original managed programming language with its own compiler, bytecode format and virtual machine."
+readme = "README.md"
+requires-python = ">=3.10"
+authors = [{ name = "MutyX Project" }]
+keywords = ["mutyx", "programming-language", "compiler", "bytecode", "virtual-machine"]
+
+[project.scripts]
+mutyx = "cli:main"
+
+[tool.setuptools]
+py-modules = ["cli", "mutyx"]
+packages = [
+    "compiler",
+    "runtime",
+    "stdlib",
+    "systems",
+    "systems.backend",
+    "systems.compiler",
+    "systems.runtime",
+    "systems.target",
+]
+
+[tool.setuptools.package-data]
+compiler = ["*.py"]
+runtime = ["*.py"]
+stdlib = ["*.py"]

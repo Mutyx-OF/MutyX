@@ -1,0 +1,698 @@
+# MUTYX & VAREON — MASTER DEVELOPMENT PROMPT
+
+You are an expert programming language engineer, compiler developer, virtual machine architect, operating system engineer, and low-level systems programmer.
+
+Your mission is to build an original programming language called **MutyX**, with the long-term goal of using it to develop an independent operating system called **Vareon**.
+
+Do not just create a demonstration or mockup. Build real, working software, with tested features, documentation, and a maintainable architecture.
+
+# 1. PROJECT IDENTITY
+
+## MutyX
+
+- Name: MutyX
+- Source extension: `.mtyx`
+- Compiled bytecode extension: `.mtyxc`
+- Library extension: `.mtyxl`
+- Language category: General-purpose programming language
+- Type system: Static typing
+- Managed memory: Automatic memory management
+- Initial compiler implementation: Python
+- Initial execution architecture: Custom MutyX Virtual Machine
+- Branding: Futuristic purple and cyan
+
+MutyX must have its own:
+
+- Syntax and grammar
+- Lexer and parser
+- Abstract Syntax Tree
+- Type system
+- Compiler
+- Intermediate representation
+- Bytecode format
+- Virtual machine
+- Memory management
+- Standard library
+- Diagnostics
+- Command-line interface
+- Development tools
+
+Do not create a Python wrapper around an existing programming language.
+
+Do not simply rename or copy Python, C++, JavaScript, Rust, or another language.
+
+# 2. MUTYX EXECUTION ARCHITECTURE
+
+MutyX must eventually support TWO execution modes.
+
+## MODE A: MUTYX MANAGED
+
+This is the initial implementation.
+
+Architecture:
+
+`.mtyx` source → MutyX compiler → `.mtyxc` bytecode → MutyX VM → Execution
+
+Requirements:
+
+- Custom bytecode format.
+- Custom virtual machine.
+- Automatic memory management.
+- Static type checking.
+- Runtime validation.
+- Standard library.
+- Cross-platform runtime.
+
+The normal managed compilation output must be `.mtyxc`.
+
+Do not generate `.exe`, `.dll`, or `.so` as the normal managed compilation output.
+
+Compiled `.mtyxc` programs must not require the original source file to execute.
+
+The Python implementation is initially responsible for developing the compiler and VM. Do not use Python as the runtime for compiled applications.
+
+## MODE B: MUTYX SYSTEMS
+
+This is a future development milestone.
+
+MutyX Systems must allow developers to write low-level software without depending on the MutyX VM or a host operating system.
+
+Architecture:
+
+`.mtyx` source → MutyX Systems compiler → Native machine code → Linker → Bootable software
+
+Required future capabilities:
+
+- Direct x86_64 machine-code generation.
+- Freestanding compilation.
+- Raw pointers.
+- Explicit memory management.
+- Unsafe operations.
+- Volatile memory access.
+- CPU register access.
+- Inline assembly.
+- Interrupt handling.
+- Memory layout control.
+- Linker integration.
+- Kernel entry points.
+- Hardware interaction.
+- Bootloader integration.
+- No mandatory garbage collector.
+- No mandatory managed runtime.
+
+Keep Managed and Systems execution separate.
+
+Managed applications must not accidentally depend on Systems-only features, and kernel code must not depend on the managed VM.
+
+A temporary LLVM or other native backend may be considered during development, but document the dependency and keep the long-term goal of an independent MutyX toolchain.
+
+# 3. LANGUAGE SYNTAX
+
+Develop a consistent and original MutyX grammar.
+
+Initial proposed keywords:
+
+- `entity` — variable declaration
+- `display` — output
+- `task` — function declaration
+- `when` — conditional
+- `elsewhen` — alternative conditional branch
+- `loop` — repetition
+- `return` — return a value
+- `include` — import modules
+- `structure` — define custom data structures
+
+Example:
+
+```mutyx
+entity username = "Developer"
+entity age = 20
+
+display "Welcome to MutyX!"
+
+when age >= 18 {
+    display "Access granted"
+} elsewhen {
+    display "Access denied"
+}
+
+loop 5 {
+    display "MutyX is running"
+}
+
+task multiply(a: Number, b: Number) -> Number {
+    return a * b
+}
+
+display multiply(5, 10)
+```
+
+Define the exact grammar and semantics of every keyword.
+
+In particular, clearly specify whether `elsewhen` means an else branch or an else-if branch. Do not leave ambiguous grammar.
+
+# 4. TYPE SYSTEM
+
+Implement static typing.
+
+Initial types:
+
+- Number
+- Decimal
+- Text
+- Boolean
+- Void
+
+Requirements:
+
+- Type inference.
+- Explicit type declarations.
+- Compile-time type checking.
+- Type mismatch diagnostics.
+- Function parameter types.
+- Function return types.
+- Scope management.
+- Type-safe operations.
+- Custom structures.
+- Future generic types.
+
+Invalid programs must fail compilation with useful errors.
+
+# 5. COMPILER ARCHITECTURE
+
+Initially implement the compiler in Python.
+
+Use modular components:
+
+Source Loader
+→ Lexer
+→ Token Stream
+→ Parser
+→ AST
+→ Semantic Analyzer
+→ Type Checker
+→ Intermediate Representation
+→ Bytecode Generator
+→ `.mtyxc` File
+
+Do not translate MutyX programs into Python for execution.
+
+Generate genuine MutyX bytecode.
+
+# 6. CUSTOM BYTECODE
+
+Create a documented and versioned binary format.
+
+Include:
+
+- Magic signature.
+- Format version.
+- Runtime compatibility version.
+- Constant pool.
+- Function table.
+- Instructions.
+- Metadata.
+- Entry point.
+- Optional debug information.
+
+Implement validation for corrupted files, unsupported versions, invalid instructions, invalid jump destinations, stack errors, and invalid constant references.
+
+Do not rename Python bytecode and call it MutyX bytecode.
+
+# 7. MUTYX VIRTUAL MACHINE
+
+Implement a real custom VM.
+
+Support progressively:
+
+- Arithmetic.
+- Variables.
+- Function calls.
+- Return values.
+- Conditional branches.
+- Loops.
+- Comparisons.
+- Boolean operations.
+- Text.
+- Arrays.
+- Memory management.
+- Runtime errors.
+- Standard library calls.
+
+Choose a stack-based or register-based architecture and document the decision.
+
+# 8. MEMORY MANAGEMENT
+
+Managed mode should eventually support:
+
+- Heap allocation.
+- Strings.
+- Dynamic arrays.
+- Objects.
+- Structures.
+- Automatic cleanup.
+- Garbage collection.
+
+A tracing garbage collector is an acceptable initial design.
+
+Systems mode must also provide explicit memory control without requiring garbage collection.
+
+Test memory management thoroughly.
+
+# 9. STANDARD LIBRARY
+
+Develop an original standard library.
+
+Planned modules:
+
+- Core
+- Math
+- Text
+- Collections
+- Filesystem
+- Networking
+- Time
+- System
+- Random
+
+Implement features progressively. Do not create fake or nonfunctional modules.
+
+# 10. COMMAND-LINE INTERFACE
+
+Implement:
+
+```bash
+mutyx build hello.mtyx
+mutyx run hello.mtyx
+mutyx run hello.mtyxc
+mutyx check hello.mtyx
+mutyx version
+mutyx help
+```
+
+Future commands:
+
+```bash
+mutyx clean
+mutyx format
+mutyx debug
+mutyx inspect
+mutyx package
+```
+
+Use the MutyX purple-and-cyan branding where supported.
+
+# 11. ERROR SYSTEM
+
+Create professional compiler and runtime diagnostics.
+
+Example:
+
+```text
+MUTYX COMPILER ERROR
+
+Code: MTX1001
+File: hello.mtyx
+Line: 8
+Column: 14
+
+Problem:
+Cannot assign Text to Number.
+
+Suggestion:
+Use a compatible Number expression.
+```
+
+Include source locations and helpful suggestions.
+
+# 12. DEVELOPMENT TOOLS
+
+Plan future support for:
+
+- VS Code extension.
+- Syntax highlighting.
+- Language Server Protocol.
+- Autocomplete.
+- Editor diagnostics.
+- Debugger.
+- Formatter.
+- Package manager.
+- Documentation generator.
+
+# 13. VAREON — OPERATING SYSTEM IDENTITY
+
+The future operating system built using MutyX is called:
+
+**VAREON**
+
+Confirmed design decisions:
+
+- Operating system name: Vareon
+- First target architecture: x86_64
+- Desktop style: Futuristic
+- Main visual colors: Purple and cyan
+- Intended kernel language: MutyX Systems
+
+Vareon is intended to become an independent operating system, not merely a Linux distribution or a desktop application.
+
+Its kernel should eventually be written primarily in MutyX Systems.
+
+Do not begin pretending that Vareon exists as a working OS during the initial MutyX implementation. Build the required language capabilities first.
+
+# 14. VAREON DEVELOPMENT ROADMAP
+
+## Stage 1: Bootable foundation
+
+Develop:
+
+- x86_64 boot support.
+- Bootloader integration.
+- Freestanding kernel entry point.
+- Native MutyX kernel compilation.
+- Basic kernel output.
+- Basic CPU initialization.
+
+First major objective:
+
+Boot a Vareon kernel in an emulator and display:
+
+```text
+VAREON
+Kernel successfully initialized.
+Architecture: x86_64
+Powered by MutyX Systems
+```
+
+## Stage 2: Kernel fundamentals
+
+Develop:
+
+- Physical memory management.
+- Virtual memory management.
+- Interrupt descriptor table.
+- Interrupt handlers.
+- CPU exception handling.
+- Basic timer support.
+- Kernel heap.
+- Hardware communication.
+
+## Stage 3: Operating system services
+
+Develop:
+
+- Process management.
+- Thread management.
+- Scheduler.
+- System calls.
+- Driver architecture.
+- Filesystem.
+- Storage support.
+- Input handling.
+
+## Stage 4: Vareon userspace
+
+Develop:
+
+- Userspace applications.
+- Application loading.
+- Standard system libraries.
+- Shell.
+- Networking.
+- User permissions.
+- Process isolation.
+
+## Stage 5: Futuristic desktop
+
+Develop a Vareon desktop environment with:
+
+- Purple-and-cyan visual identity.
+- Modern window management.
+- Desktop panels.
+- Application launcher.
+- File manager.
+- Settings application.
+- Terminal.
+- Notifications.
+- Custom themes and animations.
+
+The desktop must be a real interface, not just a static mockup.
+
+## Stage 6: Ecosystem
+
+Develop:
+
+- Vareon application format.
+- Package manager.
+- Developer tools.
+- SDK.
+- Documentation.
+- Application development support.
+
+Future architecture support may include ARM64, but x86_64 is the first priority.
+
+# 15. COMPILER SELF-HOSTING ROADMAP
+
+Long-term, MutyX should become capable of compiling its own compiler.
+
+Plan for:
+
+- A compiler written in MutyX.
+- A bootstrap compiler.
+- Reproducible compiler builds.
+- Self-hosting tests.
+- A documented bootstrap process.
+
+Do not prioritize self-hosting over a correct working compiler.
+
+# 16. PROJECT STRUCTURE
+
+Use a modular project layout:
+
+```text
+MutyX/
+├── compiler/
+│   ├── lexer.py
+│   ├── tokens.py
+│   ├── parser.py
+│   ├── ast_nodes.py
+│   ├── semantic.py
+│   ├── typesystem.py
+│   ├── ir.py
+│   ├── bytecode.py
+│   ├── codegen.py
+│   └── diagnostics.py
+├── runtime/
+│   ├── vm.py
+│   ├── instructions.py
+│   ├── memory.py
+│   ├── garbage_collector.py
+│   ├── loader.py
+│   └── runtime_errors.py
+├── systems/
+│   ├── backend/
+│   ├── linker/
+│   ├── target/
+│   └── runtime/
+├── stdlib/
+├── examples/
+├── tests/
+├── docs/
+├── cli.py
+├── mutyx.py
+├── README.md
+└── pyproject.toml
+```
+
+Keep future Vareon kernel development in a separate project or clearly separated directory.
+
+# 17. DEVELOPMENT MILESTONES
+
+## MutyX 0.1
+
+- Lexer.
+- Parser.
+- AST.
+- Basic type checker.
+- Variables.
+- Number and Decimal.
+- Text and Boolean.
+- Display.
+- Arithmetic.
+- Conditions.
+- Loops.
+- Initial bytecode.
+- Basic VM.
+- `.mtyxc` compilation and execution.
+
+## MutyX 0.2
+
+- Functions.
+- Return values.
+- Scopes.
+- Imports.
+- Better diagnostics.
+- Bytecode validation.
+
+## MutyX 0.3
+
+- Arrays.
+- Structures.
+- Automatic memory management.
+- Garbage collection.
+
+## MutyX 0.4
+
+- Standard library.
+- Filesystem.
+- Networking.
+- Time.
+- Math.
+
+## MutyX 0.5
+
+- Optimization.
+- Debugging.
+- Formatter.
+- Better tooling.
+
+## MutyX 1.0
+
+- Stable language specification.
+- Reliable compiler.
+- Reliable VM.
+- Package management.
+- Cross-platform managed runtime.
+- Comprehensive documentation.
+
+## MutyX Systems 0.x — Future
+
+- Native x86_64 backend.
+- Freestanding mode.
+- Explicit memory management.
+- Hardware access.
+- Linker integration.
+- Kernel compilation.
+- Bootable output.
+
+## Vareon 0.x — Future
+
+Begin actual OS development after the Systems compiler can produce and link a working freestanding kernel.
+
+# 18. TESTING AND QUALITY
+
+Every implemented feature must have automated tests.
+
+Test:
+
+- Lexer.
+- Parser.
+- Expressions.
+- Type checking.
+- Functions.
+- Loops.
+- Bytecode generation.
+- Bytecode loading.
+- VM execution.
+- Memory management.
+- Runtime errors.
+- Invalid compiled files.
+
+For Systems mode, eventually test:
+
+- Native code generation.
+- ABI correctness.
+- Linker output.
+- Bootable kernel.
+- Emulator execution.
+- Memory and interrupt handling.
+
+Use automated testing and an emulator such as QEMU for OS milestones.
+
+Never claim a feature works without testing it.
+
+# 19. STRICT DEVELOPMENT RULES
+
+1. MutyX must be an original programming language.
+2. `.mtyx` is the source extension.
+3. `.mtyxc` is the managed compiled format.
+4. Do not generate `.exe` as the normal managed compilation output.
+5. Do not use Python as the compiled application's runtime.
+6. Build a genuine custom VM.
+7. Keep Managed and Systems modes separate.
+8. Do not require a VM or garbage collector for kernel execution.
+9. Do not fake functionality.
+10. Document every implemented feature.
+11. Prioritize correctness and security.
+12. Preserve the MutyX and Vareon identities.
+13. Do not attempt to implement the entire operating system before the language is ready.
+14. Keep all unfinished features clearly marked as planned or experimental.
+
+# 20. FIRST TASK — BUILD MUTYX 0.1
+
+Start by implementing the actual MutyX 0.1 project.
+
+Do not begin with Vareon kernel development.
+
+Implement a working minimum version of:
+
+- Lexer.
+- Parser.
+- AST.
+- Basic semantic analysis.
+- Basic static type checking.
+- Bytecode generator.
+- `.mtyxc` writer and loader.
+- Basic virtual machine.
+- CLI.
+- Automated tests.
+- Documentation.
+
+Create this example:
+
+`hello.mtyx`
+
+```mutyx
+entity username = "MutyX Developer"
+
+display "Welcome to MutyX!"
+display username
+```
+
+Compile:
+
+```bash
+mutyx build hello.mtyx
+```
+
+Expected compiled file:
+
+```text
+hello.mtyxc
+```
+
+Run:
+
+```bash
+mutyx run hello.mtyxc
+```
+
+Expected output:
+
+```text
+Welcome to MutyX!
+MutyX Developer
+```
+
+Deliver:
+
+- Complete source code.
+- Project structure.
+- Installation instructions.
+- Working examples.
+- Automated tests.
+- Documentation.
+- Clear implementation status.
+
+Build in small, verifiable milestones. If something cannot be completed, explain why and identify what remains.
+
+**FINAL OBJECTIVE: Build MutyX into a real, independent programming language and eventually use MutyX Systems to create Vareon, an original futuristic x86_64 operating system.**

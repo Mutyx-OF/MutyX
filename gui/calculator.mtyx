@@ -1,0 +1,413 @@
+# ---------------------------------------------------------------------
+#  GUI - calculator.mtyx: a calculator in a real window
+# ---------------------------------------------------------------------
+#      python mutyx.py run gui/calculator.mtyx
+#      python mutyx.py llvm build gui/calculator.mtyx -o build/calc.exe --gui
+#
+#  A dark calculator: a large right-aligned display, a 4x4 keypad and a
+#  full-width "=".  Digits work from the keyboard and from clicking the keys;
+#  the arrow keys walk the keypad.
+#
+#  The window is borderless and translucent: the card *is* the window
+#  (288x452), it composites at 90% so the desktop tints the glass, its
+#  corners are cut out of the window itself, the title bar moves it on a
+#  drag and the red dot closes it.
+#
+#  Headless: MUTYX_WINDOW_FRAMES=n, and MUTYX_WINDOW_KEYS="7,*,8,enter" feeds
+#  events (key names or keypad labels) without a window.
+#
+#  Arithmetic is Decimal, rounded to six places for display, so managed and
+#  native builds print identical results (native Decimal output is six digits;
+#  the rounding makes that the same text in both).
+# ---------------------------------------------------------------------
+
+include collections
+include core
+include math
+include system
+include text
+include time
+include window
+
+include "widgets.mtyx"
+
+structure Calc {
+    entry: Text          # digits typed for the current operand
+    stored: Decimal      # the accumulated value
+    pending: Text        # operator waiting for its second operand
+    status: Text         # message shown in the display line
+    row: Number          # keypad cursor row (0..4; 4 is the "=" row)
+    column: Number
+    fresh: Boolean       # the next digit starts a new calculation
+}
+
+task is_digit(value: Text) -> Boolean {
+    when text.length(value) != 1 {
+        return false
+    }
+    entity code = text.code_at(value, 0)
+    return code >= 48 and code <= 57
+}
+
+#: Six places, so both back ends print the same text for a third.
+task format_value(value: Decimal) -> Text {
+    entity scaled = math.round(value * 1000000)
+    entity rounded = scaled / 1000000.0
+    entity whole = math.floor(rounded)
+    when rounded - whole == 0.0 {
+        return core.to_text(whole)
+    }
+    return core.to_text(rounded)
+}
+
+#: A Text operand as a Decimal; "" and a trailing "." both mean what they look
+#: like, so the calculator never depends on to_decimal's parsing of either.
+task operand(value: Text) -> Decimal {
+    when value == "" {
+        return 0.0
+    }
+    entity length = text.length(value)
+    entity cleaned = value
+    when text.code_at(value, length - 1) == 46 {
+        cleaned = text.slice(value, 0, length - 1)
+    }
+    when cleaned == "" or cleaned == "-" {
+        return 0.0
+    }
+    return core.to_decimal(cleaned)
+}
+
+task calc_new() -> Calc {
+    return Calc("", 0.0, "", "", 0, 0, true)
+}
+
+task calc_clear(calc: Calc) {
+    calc.entry = ""
+    calc.stored = 0.0
+    calc.pending = ""
+    calc.status = ""
+    calc.fresh = true
+}
+
+task enter_digit(calc: Calc, digit: Text) {
+    when calc.fresh {
+        calc_clear(calc)
+    }
+    when text.length(calc.entry) < 14 {
+        when calc.entry == "0" {
+            calc.entry = digit
+        } else {
+            calc.entry = calc.entry + digit
+        }
+    }
+    calc.status = ""
+    calc.fresh = false
+    return
+}
+
+task enter_dot(calc: Calc) {
+    when calc.fresh {
+        calc_clear(calc)
+        calc.entry = "0"
+    }
+    when text.index_of(calc.entry, ".") < 0 {
+        when calc.entry == "" {
+            calc.entry = "0"
+        }
+        calc.entry = calc.entry + "."
+    }
+    calc.fresh = false
+    return
+}
+
+#: Fold the pending operator into `stored`, using the typed operand.
+task calc_apply(calc: Calc) {
+    entity value = operand(calc.entry)
+    when calc.pending == "/" and value == 0.0 {
+        calc_clear(calc)
+        calc.status = "ERROR DIVIDE BY ZERO"
+        return
+    }
+    when calc.pending == "+" {
+        calc.stored = calc.stored + value
+    } elsewhen calc.pending == "-" {
+        calc.stored = calc.stored - value
+    } elsewhen calc.pending == "*" {
+        calc.stored = calc.stored * value
+    } elsewhen calc.pending == "/" {
+        calc.stored = calc.stored / value
+    } elsewhen calc.entry != "" {
+        calc.stored = value
+    }
+    calc.entry = ""
+    calc.status = ""
+    return
+}
+
+task choose_operator(calc: Calc, operator: Text) {
+    when calc.pending != "" and calc.entry != "" {
+        calc_apply(calc)
+    } elsewhen calc.entry != "" {
+        calc.stored = operand(calc.entry)
+        calc.entry = ""
+    }
+    calc.pending = operator
+    calc.status = ""
+    calc.fresh = false
+    return
+}
+
+task equals(calc: Calc) {
+    when calc.pending != "" {
+        calc_apply(calc)
+        calc.pending = ""
+        calc.fresh = true
+    } elsewhen calc.entry != "" {
+        calc.stored = operand(calc.entry)
+        calc.entry = ""
+        calc.fresh = true
+    }
+    return
+}
+
+task press(calc: Calc, label: Text) {
+    when label == "C" {
+        calc_clear(calc)
+        return
+    }
+    when label == "." {
+        enter_dot(calc)
+        return
+    }
+    when label == "=" {
+        equals(calc)
+        return
+    }
+    when label == "+" or label == "-" or label == "*" or label == "/" {
+        choose_operator(calc, label)
+        return
+    }
+    when is_digit(label) {
+        enter_digit(calc, label)
+    }
+    return
+}
+
+task calc_display(calc: Calc) -> Text {
+    when calc.status != "" {
+        return calc.status
+    }
+    when calc.entry != "" {
+        return calc.entry
+    }
+    entity shown = format_value(calc.stored)
+    when calc.pending != "" {
+        return shown + " " + calc.pending
+    }
+    return shown
+}
+
+task calc_index(calc: Calc) -> Number {
+    when calc.row >= 4 {
+        return 16
+    }
+    return calc.row * 4 + calc.column
+}
+
+task move_cursor(calc: Calc, direction: Text) {
+    when direction == "left" and calc.column > 0 {
+        calc.column = calc.column - 1
+    } elsewhen direction == "right" and calc.column < 3 {
+        calc.column = calc.column + 1
+    } elsewhen direction == "up" and calc.row > 0 {
+        calc.row = calc.row - 1
+    } elsewhen direction == "down" and calc.row < 4 {
+        calc.row = calc.row + 1
+    }
+    return
+}
+
+#: Keyboard characters that are also keypad labels: the digits and the four
+#: operators.  Enter is "=" and space presses the highlighted key.
+task key_label(key: Text) -> Text {
+    when is_digit(key) {
+        return key
+    }
+    when text.length(key) == 1 {
+        when key == "+" or key == "-" or key == "*" or key == "/" or key == "." {
+            return key
+        }
+    }
+    when key == "c" {
+        return "C"
+    }
+    return ""
+}
+
+# -- the window ---------------------------------------------------------
+
+window.opacity(90)
+window.frameless(14, theme_card())
+entity canvas = canvas_open("MUTYX CALCULATOR", 288, 452)
+
+entity form = form_new("CALCULATOR")
+entity calc = calc_new()
+
+# Keypad order: four rows of four keys, then the full-width "=".  Widget *i*
+# is keypad position *i*, so `calc_index` is the widget index and a click is
+# just the index the hit test returns.
+add_button(form, "7")
+add_button(form, "8")
+add_button(form, "9")
+add_operator_button(form, "/")
+add_button(form, "4")
+add_button(form, "5")
+add_button(form, "6")
+add_operator_button(form, "*")
+add_button(form, "1")
+add_button(form, "2")
+add_button(form, "3")
+add_operator_button(form, "-")
+add_button(form, "0")
+add_button(form, ".")
+add_button(form, "C")
+add_operator_button(form, "+")
+entity equals_index = add_primary_button(form, "=")
+
+entity widgets = form.widgets
+entity cell_width = 58
+entity cell_height = 44
+entity gap = 8
+entity grid_x = 16
+entity grid_y = 142
+
+entity key_index = 0
+loop 16 {
+    entity row = math.floor(key_index / 4)
+    entity column = key_index % 4
+    widgets[key_index].x = grid_x + column * (cell_width + gap)
+    widgets[key_index].y = grid_y + row * (cell_height + gap)
+    widgets[key_index].w = cell_width
+    widgets[key_index].h = cell_height
+    key_index = key_index + 1
+}
+
+widgets[equals_index].x = grid_x
+widgets[equals_index].y = grid_y + 4 * (cell_height + gap)
+widgets[equals_index].w = cell_width * 4 + gap * 3
+widgets[equals_index].h = cell_height
+
+focus_set(form, 0)
+
+entity frame_budget = 1
+when window.visible() {
+    frame_budget = 1000000
+}
+entity frames_env = system.env("MUTYX_WINDOW_FRAMES")
+when frames_env != "" {
+    frame_budget = core.to_number(frames_env)
+}
+
+entity frames = 0
+entity running = true
+
+loop {
+    when not running {
+        break
+    }
+    when frames >= frame_budget {
+        break
+    }
+    when window.closed() {
+        break
+    }
+
+    canvas_begin(canvas)
+    form.status = calc.status
+    hover_set(form, canvas.mouse_x, canvas.mouse_y)
+
+    draw_panel(form, canvas, 0, 0, canvas.width, canvas.height)
+
+    # The display: a rounded well, right-aligned so the digits do not jump
+    # around as they are typed, amber when the calculator reports an error.
+    round_rect(16, 62, 256, 64, 10, theme_field())
+    outline_round(16, 62, 256, 64, 10, theme_field_edge())
+    entity shown = calc_display(calc)
+    entity ink = theme_text()
+    entity size = 30
+    when calc.status != "" {
+        ink = theme_warning()
+        size = 15
+    }
+    draw_text_right(30, text_baseline(62, 64, size, 600), 228, shown, size, 600, ink)
+
+    draw_controls(form, canvas)
+    canvas_present(canvas)
+
+    entity event = window.event()
+    when event == "click" {
+        # The pointer can move between this frame's latch and the click, so
+        # read it again: the hit test uses where the click happened.
+        canvas_begin(canvas)
+        entity index = pick(form, canvas.mouse_x, canvas.mouse_y)
+        # The title bar: the red dot closes, anywhere else moves the
+        # borderless window.
+        entity on_dot = canvas.mouse_x >= 18 and canvas.mouse_x < 30
+        on_dot = on_dot and canvas.mouse_y >= 17
+        on_dot = on_dot and canvas.mouse_y < 29
+        when canvas.mouse_y < 45 {
+            when on_dot {
+                running = false
+            } else {
+                window.drag()
+            }
+            event = ""
+        } elsewhen index >= 0 {
+            entity pressed = widgets[index].label
+            focus_set(form, index)
+            press(calc, pressed)
+            # The cursor follows the clicked key, so the arrows continue from
+            # wherever the mouse left off.
+            calc.row = 4
+            calc.column = 0
+            when index < 16 {
+                calc.row = math.floor(index / 4)
+                calc.column = index % 4
+            }
+            event = ""
+        }
+    }
+    when event != "" {
+        when event == "escape" {
+            running = false
+        } elsewhen event == "up" or event == "down" or event == "left" or event == "right" {
+            move_cursor(calc, event)
+            focus_set(form, calc_index(calc))
+        } elsewhen event == "enter" {
+            press(calc, "=")
+        } elsewhen event == "space" {
+            press(calc, widgets[calc_index(calc)].label)
+        } elsewhen event == "backspace" {
+            press(calc, "C")
+        } else {
+            entity label = key_label(event)
+            when label != "" {
+                press(calc, label)
+            }
+        }
+    }
+
+    when window.visible() {
+        time.sleep(16)
+    }
+    frames = frames + 1
+}
+
+window.close()
+
+display ""
+display "DISPLAY=" + calc_display(calc)
+display "ENTRY=" + calc.entry
+display "STORED=" + format_value(calc.stored)
+display "STATUS=" + calc.status
+display "FRAMES=" + core.to_text(frames)
