@@ -241,7 +241,7 @@ task metadata_json(work: Work, file: Text, compiled_at: Text, functions: Functio
     entity nodes: JNode[] = []
     entity root = meta_object(nodes)
     meta_member(nodes, root, "language", meta_text(nodes, "MutyX"))
-    meta_member(nodes, root, "compiler", meta_text(nodes, "MutyX Compiler 0.3.0"))
+    meta_member(nodes, root, "compiler", meta_text(nodes, "MutyX Compiler 0.5.0"))
     meta_member(nodes, root, "compiled_at", meta_text(nodes, compiled_at))
     meta_member(nodes, root, "format", meta_text(nodes, "1.1"))
     meta_member(nodes, root, "source", meta_text(nodes, file))

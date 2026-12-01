@@ -123,7 +123,7 @@ against `cli.py`, colour on and off, and asserts no `.mtyxc` is written.
 ### Phase 4 - landed
 
 `bootstrap/cli.mtyx` ports `help` and `version` with cli.py's text exactly:
-the `MUTYX 0.3.0` banner (bold purple + bold cyan), the dim taglines, the
+the `MUTYX 0.5.0` banner (bold purple + bold cyan), the dim taglines, the
 purple `Usage`/`Commands`/`Build options`/`Global options`/`Examples`
 headings, the eight-row command table padded to the `{command:<48}` field
 width, and the 22 example lines.  No arguments now prints help and exits 0

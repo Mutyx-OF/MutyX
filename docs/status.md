@@ -1,6 +1,6 @@
 ﻿# MutyX Implementation Status
 
-**Version: MutyX 0.3.0** â€” managed compiler and CLI, LLVM native backend, and
+**Version: MutyX 0.5.0** â€” managed compiler and CLI, LLVM native backend, and
 Systems x86 backend. Last updated: 2026-12-01. Test counts and verified scope
 for this checkout are listed below and in [testing.md](testing.md).
 

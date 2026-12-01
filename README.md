@@ -5,7 +5,8 @@
 MutyX is an active language and toolchain project. Its managed compiler, VM, and CLI have MutyX implementations under `bootstrap/`; Python remains the development reference and host for parts of the standard library. The separate experimental Systems compiler targets low-level x86. MutyX is not yet 100% self-hosted.
 
 - Source: `.mtyx`
-- Project version: `0.3.0`
+- Project version: `0.5.0`
+- Language compatibility version: `0.3.0`
 - Python development requirement: `3.10+`
 
 ## Ready-to-run 3D pagoda

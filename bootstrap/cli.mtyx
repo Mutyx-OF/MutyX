@@ -132,9 +132,9 @@ task cli_dirname(path: Text) -> Text {
     return "."
 }
 
-#: ``_banner``: ``MUTYX`` and the language version, both styled.
+#: ``_banner``: ``MUTYX`` and the project version, both styled.
 task banner(color: Boolean) -> Text {
-    return paint("MUTYX", style_bold() + style_purple(), color) + " " + paint("0.3.0", style_bold() + style_cyan(), color)
+    return paint("MUTYX", style_bold() + style_purple(), color) + " " + paint("0.5.0", style_bold() + style_cyan(), color)
 }
 
 #: Appends a line to a text block; the first line has no separator.

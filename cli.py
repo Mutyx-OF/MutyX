@@ -61,6 +61,7 @@ from systems.runtime.bootstrap import BANNER, build_demo_image
 from systems.runtime.longmode import BANNER as LONGMODE_BANNER
 from systems.runtime.longmode import build_longmode_image
 
+MUTYX_VERSION = "0.5.0"
 LANGUAGE_VERSION = "0.3.0"
 RUNTIME_VERSION = "1.1.0"
 BYTECODE_FORMAT_VERSION = "1.1"
@@ -106,7 +107,7 @@ def _banner(color: bool) -> str:
     return (
         paint("MUTYX", BOLD, PURPLE, enabled=color)
         + " "
-        + paint(LANGUAGE_VERSION, BOLD, CYAN, enabled=color)
+        + paint(MUTYX_VERSION, BOLD, CYAN, enabled=color)
     )
 
 

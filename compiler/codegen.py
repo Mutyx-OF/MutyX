@@ -18,7 +18,7 @@ from .ir import IRBuildError, IRFunction
 from .semantic import AnalysisResult
 from .typesystem import DECIMAL, NUMBER, VOID, Type
 
-COMPILER_ID = "MutyX Compiler 0.3.0"
+COMPILER_ID = "MutyX Compiler 0.5.0"
 
 _BINARY_OPS = {
     "+": Op.ADD,

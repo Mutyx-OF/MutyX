@@ -201,7 +201,7 @@ Details and the supported subset: [`docs/llvm.md`](llvm.md).
 ### `mutyx version`
 
 ```
-MUTYX 0.3.0
+MUTYX 0.5.0
 Managed language - compiler, bytecode and virtual machine
 
 Language version : 0.3.0

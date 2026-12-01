@@ -86,7 +86,7 @@ Canonical JSON (`sort_keys=True`, compact separators). Keys written by the
 ```json
 {
   "language": "MutyX",
-  "compiler": "MutyX Compiler 0.3.0",
+  "compiler": "MutyX Compiler 0.5.0",
   "compiled_at": "2026-11-22T00:00:00+00:00",
   "format": "1.1",
   "source": "hello.mtyx",

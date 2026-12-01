@@ -130,7 +130,7 @@ task dump_file(path: Text) {
         function_index += 1
     }
 
-    display "M|language=MutyX|compiler=MutyX Compiler 0.3.0|format=1.1|modules=" + join_texts(analyzer.included, ",") + "|builtins=" + join_texts(work.builtins, ",") + "|structs=" + structures + "|functions=" + functions
+    display "M|language=MutyX|compiler=MutyX Compiler 0.5.0|format=1.1|modules=" + join_texts(analyzer.included, ",") + "|builtins=" + join_texts(work.builtins, ",") + "|structs=" + structures + "|functions=" + functions
 }
 
 entity files = text.split(system.env("MUTYX_CODEGEN_FILES"), "\n")

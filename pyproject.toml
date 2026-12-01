@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mutyx"
-version = "0.3.0"
+version = "0.5.0"
 description = "MutyX — an original managed programming language with its own compiler, bytecode format and virtual machine."
 readme = "README.md"
 requires-python = ">=3.10"

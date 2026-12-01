@@ -11,6 +11,6 @@ Pipeline (see docs/architecture.md):
 """
 
 COMPILER_NAME = "MutyX Compiler"
-COMPILER_VERSION = "0.3.0"
+COMPILER_VERSION = "0.5.0"
 
 __all__ = ["COMPILER_NAME", "COMPILER_VERSION"]
