@@ -1,0 +1,17 @@
+include text
+
+# 500 rounds of upper/lower/trim/replace over a 12 000-character Text.
+entity s = ""
+loop 1000 {
+    s = s + "abc def ghi "
+}
+entity total = 0
+loop 500 {
+    entity up = text.upper(s)
+    entity low = text.lower(up)
+    entity trimmed = text.trim(low)
+    entity replaced = text.replace(trimmed, "abc", "X")
+    total += text.length(replaced)
+}
+display total
+display text.replace("a-b-a", "a", "xy")

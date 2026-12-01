@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import os
 
-from compiler.diagnostics import MTX_RUNTIME_IO_ERROR
+from compiler.diagnostics import MTX_ARGUMENT_ERROR, MTX_RUNTIME_IO_ERROR
 from runtime.limits import READ_BYTES_LIMIT
 from .registry import StdlibError, builtin
 
@@ -90,6 +90,30 @@ def _write_text(vm, args):
     return None
 
 
+@builtin("filesystem", "write_bytes", ["Text", "Number[]"], "Void")
+def _write_bytes(vm, args):
+    """Write bytes to a file; each element is a Number in 0..255."""
+    path, data = args
+    payload = bytearray()
+    for value in getattr(data, "items", data):
+        if value < 0 or value > 255:
+            raise StdlibError(
+                MTX_ARGUMENT_ERROR,
+                f"filesystem.write_bytes needs a byte value in 0..255, "
+                f"but got {value}.",
+            )
+        payload.append(int(value))
+    target = _resolve(path)
+    try:
+        with open(target, "wb") as handle:
+            handle.write(bytes(payload))
+    except OSError as exc:
+        raise StdlibError(
+            MTX_RUNTIME_IO_ERROR, f"Cannot write {path!r}: {exc.strerror or exc}."
+        ) from None
+    return None
+
+
 @builtin("filesystem", "exists", ["Text"], "Boolean")
 def _exists(vm, args):
     return os.path.exists(_resolve(args[0]))
@@ -98,6 +122,29 @@ def _exists(vm, args):
 @builtin("filesystem", "is_directory", ["Text"], "Boolean")
 def _is_directory(vm, args):
     return os.path.isdir(_resolve(args[0]))
+
+
+@builtin("filesystem", "file_size", ["Text"], "Number")
+def _file_size(vm, args):
+    path = _resolve(args[0])
+    try:
+        return os.path.getsize(path)
+    except OSError as exc:
+        raise StdlibError(
+            MTX_RUNTIME_IO_ERROR, f"Cannot inspect {args[0]!r}: {exc.strerror or exc}."
+        ) from None
+
+
+@builtin("filesystem", "remove_file", ["Text"], "Void")
+def _remove_file(vm, args):
+    path = _resolve(args[0])
+    try:
+        os.remove(path)
+    except OSError as exc:
+        raise StdlibError(
+            MTX_RUNTIME_IO_ERROR, f"Cannot remove {args[0]!r}: {exc.strerror or exc}."
+        ) from None
+    return None
 
 
 @builtin("filesystem", "join", ["Text", "Text"], "Text")

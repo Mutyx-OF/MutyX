@@ -1,0 +1,133 @@
+# ---------------------------------------------------------------------
+#  bootstrap/types.mtyx - the type system, ported from compiler/typesystem.py
+# ---------------------------------------------------------------------
+#  Python's Type is a frozen dataclass with an optional element Type, which
+#  is recursive and so cannot be a MutyX structure.  A list element is
+#  always a primitive or a structure (nested lists are rejected with
+#  MTX2001), so the element is stored by name and kind instead:
+#
+#      Type(name="Number[]", kind="list", element="Number", element_kind="number")
+#
+#  Equality compares all four fields, exactly as the dataclass does.
+# ---------------------------------------------------------------------
+
+structure Type {
+    name: Text,
+    kind: Text,
+    element: Text,
+    element_kind: Text
+}
+
+task type_number() -> Type {
+    return Type("Number", "number", "", "")
+}
+
+task type_decimal() -> Type {
+    return Type("Decimal", "decimal", "", "")
+}
+
+task type_text() -> Type {
+    return Type("Text", "text", "", "")
+}
+
+task type_boolean() -> Type {
+    return Type("Boolean", "boolean", "", "")
+}
+
+task type_void() -> Type {
+    return Type("Void", "void", "", "")
+}
+
+task type_any() -> Type {
+    return Type("Any", "any", "", "")
+}
+
+task type_error() -> Type {
+    return Type("<error>", "error", "", "")
+}
+
+task structure_type(name: Text) -> Type {
+    return Type(name, "struct", "", "")
+}
+
+task list_type(base: Type) -> Type {
+    return Type(base.name + "[]", "list", base.name, base.kind)
+}
+
+#: The builtin type for *name*, or a Type with an empty name when unknown.
+task builtin_type(name: Text) -> Type {
+    when name == "Number" {
+        return type_number()
+    } elsewhen name == "Decimal" {
+        return type_decimal()
+    } elsewhen name == "Text" {
+        return type_text()
+    } elsewhen name == "Boolean" {
+        return type_boolean()
+    } elsewhen name == "Void" {
+        return type_void()
+    } elsewhen name == "Any" {
+        return type_any()
+    }
+    return Type("", "", "", "")
+}
+
+task same_type(left: Type, right: Type) -> Boolean {
+    when left.name != right.name {
+        return false
+    }
+    when left.kind != right.kind {
+        return false
+    }
+    when left.element != right.element {
+        return false
+    }
+    return left.element_kind == right.element_kind
+}
+
+#: ``typesystem.mismatch_suggestion``: the advice Python attaches to an
+#: assignment it could not allow.  The type identities become name checks
+#: because the port has no singleton Type objects.
+task mismatch_suggestion(target: Type, source: Type) -> Text {
+    when target.name == "Number" and source.name == "Decimal" {
+        return "Use core.to_number(value) or math.floor(value) to obtain a Number."
+    }
+    when target.name == "Decimal" and source.name == "Number" {
+        return "Number widens to Decimal automatically; check the annotation."
+    }
+    when target.name == "Text" {
+        return "Convert with core.to_text(value), or use a Text expression."
+    }
+    when target.name == "Boolean" {
+        return "Produce a Boolean with a comparison such as 'count > 0'."
+    }
+    when target.name == "Number" {
+        return "Use a Number expression; arithmetic on Numbers produces Number."
+    }
+    when target.name == "Decimal" {
+        return "Use a Decimal expression, or divide two Numbers with '/'."
+    }
+    when target.kind == "list" and source.kind == "list" {
+        return "Use a " + target.name + " value; list element types must match exactly (got " + source.name + ")."
+    }
+    when target.kind == "list" {
+        return "Use a list with " + target.element + " elements, e.g. '[value]'."
+    }
+    return "Use an expression of type " + target.name + "."
+}
+
+task is_error_type(value: Type) -> Boolean {
+    return value.kind == "error"
+}
+
+task is_void_type(value: Type) -> Boolean {
+    return value.kind == "void"
+}
+
+task is_any_type(value: Type) -> Boolean {
+    return value.kind == "any"
+}
+
+task type_text_of(value: Type) -> Text {
+    return value.name
+}

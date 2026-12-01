@@ -111,8 +111,8 @@ source
 `compiler/llvm/runtime_c.py` is a freestanding C runtime (no includes, no
 libc) that clang compiles *for the selected target*: kernel32 `WriteFile` on
 Windows, raw `syscall` on Linux and FreeBSD. It supplies printing, Text
-helpers, number formatting/parsing, checked-arithmetic panics and a 64 MiB
-static arena.
+helpers, number formatting/parsing, checked-arithmetic panics and a 2 GiB
+OS-reserved virtual arena (Windows commits on demand; POSIX uses demand paging).
 
 | Module | Responsibility | Must not |
 | --- | --- | --- |

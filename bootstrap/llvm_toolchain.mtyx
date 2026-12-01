@@ -1,0 +1,86 @@
+# Target selection and clang argument construction for the LLVM backend.
+# Process launch and temporary-file management remain at the Python host edge.
+include collections
+include filesystem
+include system
+include text
+include "paths.mtyx"
+
+structure LlvmTarget {
+    name: Text,
+    triple: Text,
+    suffix: Text,
+    windows: Boolean,
+    description: Text
+}
+
+task llvm_target(name: Text) -> LlvmTarget {
+    when name == "windows" {
+        return LlvmTarget("windows", "x86_64-w64-windows-gnu", ".exe", true, "Windows x86_64 (PE32+ console executable)")
+    }
+    when name == "linux" {
+        return LlvmTarget("linux", "x86_64-unknown-linux-gnu", "", false, "Linux x86_64 (static ELF)")
+    }
+    when name == "freebsd" {
+        return LlvmTarget("freebsd", "x86_64-unknown-freebsd", "", false, "FreeBSD x86_64 (static ELF)")
+    }
+    return LlvmTarget("", "", "", false, "")
+}
+
+task llvm_build_arguments(clang: Text, target: LlvmTarget, runtime_path: Text, ir_path: Text, output: Text, gui: Boolean) -> Text[] {
+    entity arguments: Text[] = [
+        clang,
+        "--target=" + target.triple,
+        "-O2",
+        "-ffreestanding",
+        "-fno-builtin",
+        "-fno-stack-protector",
+        "-fno-asynchronous-unwind-tables",
+        "-fno-unwind-tables",
+        "-nostdlib",
+        "-fuse-ld=lld",
+        "-Wl,--build-id=none"
+    ]
+    when target.windows {
+        when gui { collections.push(arguments, "-Wl,/subsystem:windows") }
+        else { collections.push(arguments, "-Wl,/subsystem:console") }
+        collections.push(arguments, "-Wl,/entry:mainCRTStartup")
+        collections.push(arguments, "-Wl,/nodefaultlib")
+        collections.push(arguments, "-lkernel32")
+        collections.push(arguments, "-lshell32")
+        collections.push(arguments, "-lws2_32")
+        collections.push(arguments, "-luser32")
+        collections.push(arguments, "-lgdi32")
+        collections.push(arguments, "-lopengl32")
+    } else {
+        collections.push(arguments, "-static")
+        collections.push(arguments, "-Wl,-m,elf_x86_64")
+        collections.push(arguments, "-Wl,-e,_start")
+    }
+    collections.push(arguments, runtime_path)
+    collections.push(arguments, ir_path)
+    collections.push(arguments, "-o")
+    collections.push(arguments, output)
+    return arguments
+}
+
+task llvm_find_lld(clang_directory: Text) -> Text {
+    entity names: Text[] = ["ld.lld", "ld.lld.exe", "lld-link.exe", "lld"]
+    entity i = 0
+    loop {
+        when i >= collections.length(names) { break }
+        entity candidate = path_join(clang_directory, names[i])
+        when system.os() == "Windows" {
+            when not text.ends_with(clang_directory, "\\") and not text.ends_with(clang_directory, "/") {
+                candidate = clang_directory + "\\" + names[i]
+            }
+        }
+        when filesystem.exists(candidate) and not filesystem.is_directory(candidate) { return candidate }
+        i += 1
+    }
+    return ""
+}
+
+task llvm_toolchain_hint() -> Text {
+    return "Install LLVM/Clang (winget install LLVM.LLVM, or 'pacman -S mingw-w64-clang-x86_64-clang mingw-w64-clang-x86_64-lld' in MSYS2), put clang on PATH, or set MUTYX_CLANG to clang's full path."
+}

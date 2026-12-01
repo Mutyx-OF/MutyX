@@ -1,0 +1,50 @@
+# Lesson 4 - Structures and lists
+# Run: python mutyx.py run learn/04_structs_lists.mtyx
+
+include collections
+
+structure Point {
+    x: Decimal,
+    y: Decimal
+}
+
+structure Line {
+    start: Point,
+    end: Point,
+    label: Text
+}
+
+entity origin = Point(0, 0)
+entity p = Point(2, 3.5)       # 2 widens to Decimal
+display p                       # Point(x=2.0, y=3.5)
+display p.x                     # 2.0
+
+p.x = 10.0
+p.x += 5.0
+display p.x                     # 15.0
+
+entity edge = Line(origin, p, "edge")
+display edge.label              # edge
+display edge.end.y              # 3.5
+
+# Lists are typed and mutable.
+entity numbers: Number[] = [5, 3, 9, 1]
+display numbers                 # [5, 3, 9, 1]
+display numbers[2]              # 9
+numbers[2] = 90
+display numbers
+
+collections.push(numbers, 7)
+collections.sort_numbers(numbers)
+display numbers                 # [1, 3, 5, 7, 90]
+display collections.length(numbers)
+
+entity names = ["ada", "grace", "alan"]
+collections.sort_text(names)
+display collections.join(names, " & ")
+
+# A list of structures, iterated in order.
+entity path = [Point(0, 0), Point(1, 1), Point(2, 4)]
+loop each path as step {
+    display step.x
+}

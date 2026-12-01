@@ -34,6 +34,31 @@ _SINGLE_CHAR = {
     "]": TokenType.RBRACKET,
 }
 
+#: Character classes are ASCII only, because that is what the language
+#: reference specifies (``[A-Za-z_][A-Za-z0-9_]*``).  ``str.isalpha`` and
+#: ``str.isdigit`` are Unicode-aware, so relying on them made the lexer depend
+#: on CPython's Unicode tables: an Arabic-Indic digit would start a number and
+#: a bare ``✓`` would be an identifier character.  The bootstrap lexer in
+#: ``bootstrap/lexer.mtyx`` cannot have those tables, and the two must agree
+#: token for token.
+_DIGITS = frozenset("0123456789")
+_LETTERS = frozenset(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+)
+
+
+def _is_digit(ch: str) -> bool:
+    return ch in _DIGITS
+
+
+def _is_alpha(ch: str) -> bool:
+    return ch in _LETTERS
+
+
+def _is_alnum(ch: str) -> bool:
+    return ch in _DIGITS or ch in _LETTERS
+
+
 _ESCAPES = {
     "n": "\n",
     "t": "\t",
@@ -160,10 +185,10 @@ class Lexer:
         if ch == '"':
             self._string()
             return
-        if ch.isdigit():
+        if _is_digit(ch):
             self._number()
             return
-        if ch.isalpha() or ch == "_":
+        if _is_alpha(ch) or ch == "_":
             self._identifier()
             return
 
@@ -259,35 +284,35 @@ class Lexer:
         )
 
     def _identifier(self) -> None:
-        while self._peek().isalnum() or self._peek() == "_":
+        while _is_alnum(self._peek()) or self._peek() == "_":
             self._advance()
         lexeme = self.source[self._start_index : self.index]
         token_type = KEYWORDS.get(lexeme, TokenType.IDENTIFIER)
         self._add(token_type, lexeme)
 
     def _number(self) -> None:
-        while self._peek().isdigit():
+        while _is_digit(self._peek()):
             self._advance()
 
         is_decimal = False
-        if self._peek() == "." and self._peek(1).isdigit():
+        if self._peek() == "." and _is_digit(self._peek(1)):
             is_decimal = True
             self._advance()
-            while self._peek().isdigit():
+            while _is_digit(self._peek()):
                 self._advance()
 
         if self._peek() in ("e", "E"):
             nxt = self._peek(1)
             nxt2 = self._peek(2)
-            if nxt.isdigit() or (nxt in "+-" and nxt2.isdigit()):
+            if _is_digit(nxt) or (nxt in "+-" and _is_digit(nxt2)):
                 is_decimal = True
                 self._advance()
                 if self._peek() in "+-":
                     self._advance()
-                while self._peek().isdigit():
+                while _is_digit(self._peek()):
                     self._advance()
 
-        if self._peek().isalpha() or self._peek() == "_":
+        if _is_alpha(self._peek()) or self._peek() == "_":
             self._error(
                 MTX_MALFORMED_NUMBER,
                 "Malformed number literal: a letter follows the digits.",

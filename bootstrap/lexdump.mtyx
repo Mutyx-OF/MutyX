@@ -1,0 +1,81 @@
+# ---------------------------------------------------------------------
+#  bootstrap/lexdump.mtyx - dump the MutyX lexer's tokens as text
+# ---------------------------------------------------------------------
+#  The differential harness (tests/test_lexer_port.py) runs this program
+#  and compares its output, line for line, with the token stream produced
+#  by the Python lexer in compiler/lexer.py.
+#
+#  Input : environment variable MUTYX_LEX_FILES, newline separated paths.
+#  Output: "=== <path>" then one row per token
+#          index|KIND|line|column|offset|lexeme-codes[|value]
+#          and "ERR|CODE|line|column" per diagnostic.
+#
+#  Code points rather than the characters themselves keep the comparison
+#  exact for NUL, newlines and non-ASCII text.
+# ---------------------------------------------------------------------
+
+include collections
+include core
+include filesystem
+include system
+include text
+
+include "lexer.mtyx"
+include "source.mtyx"
+
+task codes_of(value: Text) -> Text {
+    entity out = ""
+    entity index = 0
+    loop text.length(value) {
+        when index > 0 {
+            out = out + ","
+        }
+        out = out + core.to_text(text.code_at(value, index))
+        index += 1
+    }
+    return out
+}
+
+task dump_source(label: Text, source: Text) {
+    display "=== " + label
+    entity lex = lexer_tokenize(source)
+
+    entity index = 0
+    loop collections.length(lex.tokens) {
+        entity token = lex.tokens[index]
+        entity row = core.to_text(index) + "|" + token.kind + "|" + core.to_text(token.line) + "|" + core.to_text(token.column) + "|" + core.to_text(token.offset) + "|" + codes_of(token.lexeme)
+        when token.kind == "TEXT" {
+            row = row + "|" + codes_of(token.text_value)
+        } elsewhen token.kind == "NUMBER" {
+            when text.length(token.lexeme) <= 18 or (text.length(token.lexeme) == 19 and token.lexeme <= "9223372036854775807") {
+                row = row + "|" + core.to_text(token.number_value)
+            }
+        }
+        display row
+        index += 1
+    }
+
+    loop each lex.errors as error_row {
+        entity parts = text.split(error_row, "|")
+        display "ERR|" + parts[0] + "|" + parts[1] + "|" + parts[2]
+    }
+}
+
+task dump_file(path: Text) {
+    dump_source(path, read_source_file(path))
+}
+
+#: MUTYX_LEX_TEXT lexes one source handed over in the environment instead of a
+#: file.  That is how the harness tests the scanner on text that file reading
+#: would normalise first (a lone \r, a form feed, a vertical tab).
+entity inline = system.env("MUTYX_LEX_TEXT")
+when text.length(inline) > 0 {
+    dump_source("<inline>", inline)
+} else {
+    entity files = text.split(system.env("MUTYX_LEX_FILES"), "\n")
+    loop each files as path {
+        when text.length(path) > 0 {
+            dump_file(path)
+        }
+    }
+}

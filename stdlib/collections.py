@@ -61,7 +61,9 @@ def _check_index(index: int, length: int, allow_end: bool, function: str) -> Non
 @builtin("collections", "push", ["Any[]", "Any"], "Void")
 def _push(vm, args):
     values, value = args
-    _require_list(values, "push").items.append(value)
+    # Builtins receive unboxed arguments, so a Text must be boxed again before
+    # it is stored: a native str in a Text[] would break `a + b` later.
+    _require_list(values, "push").items.append(vm.box(value))
     return None
 
 
@@ -70,7 +72,7 @@ def _insert(vm, args):
     values, index, value = args
     _require_list(values, "insert")
     _check_index(index, len(values.items), True, "insert")
-    values.items.insert(index, value)
+    values.items.insert(index, vm.box(value))
     return None
 
 

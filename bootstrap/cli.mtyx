@@ -1,0 +1,1455 @@
+# ---------------------------------------------------------------------
+#  bootstrap/cli.mtyx - managed, LLVM and Systems CLI commands.
+# ---------------------------------------------------------------------
+#  The managed CLI can be run through the Python host during the port:
+#
+#      mutyx run bootstrap/cli.mtyx build hello.mtyx [-o out.mtyxc]
+#      mutyx run bootstrap/cli.mtyx check hello.mtyx
+#      mutyx run bootstrap/cli.mtyx inspect hello.mtyx [-f 0]
+#      mutyx run bootstrap/cli.mtyx help
+#      mutyx run bootstrap/cli.mtyx version
+#
+#  Both commands parse -o/--output through one `split_arguments` helper (the
+#  port of cli.py's `_split_arguments`) and reject anything but a .mtyx
+#  source.  `build` compiles through bootstrap/pipeline.mtyx with the metadata
+#  name Python's compile_file uses (the basename) and writes the image with
+#  filesystem.write_bytes; `check` stops after the front end (`check_text`),
+#  so it never emits bytecode.  Diagnostics go to stderr, the summary or
+#  `CHECK OK` block to stdout, and the exit code is Python's: 0 success,
+#  1 compile/write failure, 2 usage error.
+#
+#  `help`/`version` (and their `-h`/`--help`/`-v`/`--version` spellings) print
+#  the same static text, banner and ANSI styling as cli.py, with stdout's exit
+#  code 0; no arguments prints help too.  `--no-color` is stripped from the
+#  argument list before dispatch, as Python's ``main`` does.  An unknown
+#  command gets the error block, a blank line and the help text on stderr.
+#
+#  `inspect` compiles a .mtyx source (or reads a .mtyxc image), re-loads the
+#  bytes through bootstrap/bytecode.mtyx so the model and the verifier are
+#  the ones Python uses, and prints Python's header block and the bytecode
+#  listing (bootstrap/listing.mtyx).  `-f/--function` filters to one
+#  function; the index is parsed as Python's ``int`` parses it, and the range
+#  error is a usage error after the file loads, as in cli.py.
+#
+#  Inspect parity notes, on top of the ones above:
+#    * an image the port rejects reports Python's own wording for the four
+#      errors a file actually hits - too short, bad magic, missing trailer and
+#      checksum mismatch - and the same code with a generic problem line for a
+#      reader/verifier fault, whose Python message names the field, offset or
+#      function the port's reader does not record.  Exit code 1 is the same.
+#    * a source that compiles in the port but fails Python's image validation
+#      is a LOADER error here and a COMPILER diagnostic there (the pipeline
+#      port validates the image when it is read back, not while emitting).
+#    * function-index parsing matches Python's Unicode decimal digits and
+#      underscore rules for indices that fit MutyX's signed Number range.
+#    * a Text constant with a code point above ASCII or U+0000 is rendered as
+#      an escape; Python prints a printable non-ASCII character literally.
+#      Every ASCII constant matches, and the corpus is ASCII.
+#
+#  Parity notes:
+#    * the timestamp comes from MUTYX_COMPILED_AT (Python's CLI takes the
+#      clock), so the harness reads Python's stamp out of its image and gives
+#      the port the same one; then stdout, stderr and the image bytes match.
+#    * source compilation passes the CLI colour setting into diagnostic
+#      rendering, including failed build/check/inspect/run commands.
+#    * missing source and image files produce MTX3001 diagnostics, matching
+#      Python's CLI.
+#    * colour follows the environment only: Python also asks whether stdout
+#      is a tty, which MutyX cannot test yet, so colour is off unless
+#      MUTYX_FORCE_COLOR (and no MUTYX_NO_COLOR/NO_COLOR) is set.
+#    * CLI and include paths use '/'-separated semantics; relative file
+#      includes are resolved against the including source's directory.
+#    * all native commands use MutyX Systems modules and bounded process
+#      capture; QEMU output needs a QEMU-equipped host for live verification.
+# ---------------------------------------------------------------------
+
+include collections
+include core
+include filesystem
+include system
+include text
+include random
+include time
+
+include "paths.mtyx"
+include "pipeline.mtyx"
+include "listing.mtyx"
+include "llvm_ast_codegen.mtyx"
+include "llvm_toolchain.mtyx"
+include "llvm_discovery.mtyx"
+include "llvm_runtime_c.mtyx"
+include "run.mtyx"
+include "systems_driver.mtyx"
+include "systems_elf.mtyx"
+include "systems_longmode.mtyx"
+include "systems_disasm.mtyx"
+
+  #: Match diagnostics.color_enabled's environment overrides and stdout TTY check.
+task color_on() -> Boolean {
+    when text.length(system.env("NO_COLOR")) > 0 {
+          return false
+    }
+    when text.length(system.env("MUTYX_NO_COLOR")) > 0 {
+          return false
+    }
+    when text.length(system.env("MUTYX_FORCE_COLOR")) > 0 {
+        return true
+    }
+      return system.stdout_is_console()
+}
+
+#: ``_fail``: the ``MUTYX CLI ERROR`` block on stderr.
+task cli_fail(message: Text, color: Boolean) {
+    entity header = paint("MUTYX CLI ERROR", style_bold() + style_red(), color)
+    core.write_error(header + "\n\n" + message + "\n")
+}
+
+# Host paths use either slash style on Windows; the shared bootstrap path
+# helpers intentionally model POSIX paths, so CLI diagnostics need this host
+# basename adapter.
+task cli_basename(path: Text) -> Text {
+    entity at = text.length(path) - 1
+    loop {
+        when at < 0 { break }
+        entity code = text.code_at(path, at)
+        when code == 47 or code == 92 { return text.slice(path, at + 1, text.length(path)) }
+        at -= 1
+    }
+    return path
+}
+
+task cli_dirname(path: Text) -> Text {
+    entity at = text.length(path) - 1
+    loop {
+        when at < 0 { break }
+        entity code = text.code_at(path, at)
+        when code == 47 or code == 92 {
+            when at == 0 { return text.slice(path, 0, 1) }
+            return text.slice(path, 0, at)
+        }
+        at -= 1
+    }
+    return "."
+}
+
+#: ``_banner``: ``MUTYX`` and the language version, both styled.
+task banner(color: Boolean) -> Text {
+    return paint("MUTYX", style_bold() + style_purple(), color) + " " + paint("0.3.0", style_bold() + style_cyan(), color)
+}
+
+#: Appends a line to a text block; the first line has no separator.
+task with_line(body: Text, line: Text) -> Text {
+    when text.length(body) == 0 {
+        return line
+    }
+    return body + "\n" + line
+}
+
+#: The ``<48`` field width of cli.py's help table.
+task pad_end(value: Text, width: Number) -> Text {
+    entity pad = width - text.length(value)
+    when pad <= 0 {
+        return value
+    }
+    return value + text.repeat(" ", pad)
+}
+
+#: ``_COMMANDS`` from cli.py, in order.
+structure Command {
+    usage: Text,
+    description: Text
+}
+
+#: ``help_text``: byte for byte, colour included.
+task help_text(color: Boolean) -> Text {
+    entity out = banner(color) + paint("  -  managed language toolchain", style_dim(), color)
+    out = with_line(out, "")
+    out = with_line(out, paint("Usage", style_bold() + style_purple(), color))
+    out = with_line(out, "  mutyx <command> [arguments]")
+    out = with_line(out, "")
+    out = with_line(out, paint("Commands", style_bold() + style_purple(), color))
+    entity commands: Command[] = []
+    collections.push(commands, Command("build <file.mtyx>", "Compile MutyX source into MutyX bytecode (.mtyxc)."))
+    collections.push(commands, Command("run <file> [arguments...]", "Run a .mtyx source (in memory) or a .mtyxc image; later arguments go to system.args()."))
+    collections.push(commands, Command("check <file.mtyx>", "Type-check a source file without writing bytecode."))
+    collections.push(commands, Command("inspect <file> [-f N]", "Show the bytecode listing of a source or .mtyxc file."))
+    collections.push(commands, Command("native <build|build64|demo|demo64|disasm|info|run|run64>", "Systems mode: compile MutyX to i386 or x86_64, inspect and boot images."))
+    collections.push(commands, Command("llvm <build|run|ir|info>", "Compile MutyX to native executables (Windows, Linux, FreeBSD) via LLVM."))
+    collections.push(commands, Command("version", "Show the MutyX toolchain versions."))
+    collections.push(commands, Command("help", "Show this help message."))
+    entity index = 0
+    loop {
+        when index >= collections.length(commands) {
+            break
+        }
+        out = with_line(out, "  " + pad_end(commands[index].usage, 48) + " " + commands[index].description)
+        index += 1
+    }
+    out = with_line(out, "")
+    out = with_line(out, paint("Build options", style_bold() + style_purple(), color))
+    out = with_line(out, "  -o, --output <path>   Write bytecode to a custom path.")
+    out = with_line(out, "")
+    out = with_line(out, paint("Global options", style_bold() + style_purple(), color))
+    out = with_line(out, "  --no-color            Disable ANSI colour output.")
+    out = with_line(out, "")
+    out = with_line(out, paint("Examples", style_bold() + style_purple(), color))
+    out = with_line(out, "  mutyx build hello.mtyx")
+    out = with_line(out, "  mutyx run hello.mtyx")
+    out = with_line(out, "  mutyx run hello.mtyx --verbose two words")
+    out = with_line(out, "  mutyx run hello.mtyxc")
+    out = with_line(out, "  mutyx check hello.mtyx")
+    out = with_line(out, "  mutyx inspect hello.mtyx")
+    out = with_line(out, "  mutyx native build hello.mtyx -o hello.elf")
+    out = with_line(out, "  mutyx native demo -o mutyx-native.elf")
+    out = with_line(out, "  mutyx native info hello.elf")
+    out = with_line(out, "  mutyx native disasm hello.mtyx")
+    out = with_line(out, "  mutyx native disasm hello.mtyx --target x86_64 -o hello.lst")
+    out = with_line(out, "  mutyx native run")
+    out = with_line(out, "  mutyx native run hello.mtyx")
+    out = with_line(out, "  mutyx native build64 hello.mtyx -o hello-x86_64.elf")
+    out = with_line(out, "  mutyx native run64 hello.mtyx")
+    out = with_line(out, "  mutyx native demo64 -o mutyx-longmode.elf")
+    out = with_line(out, "  mutyx native run64")
+    out = with_line(out, "  mutyx llvm build hello.mtyx")
+    out = with_line(out, "  mutyx llvm run hello.mtyx")
+    out = with_line(out, "  mutyx llvm build hello.mtyx --target linux -o hello")
+    out = with_line(out, "  mutyx llvm build gui/demo.mtyx --gui -o demo.exe")
+    out = with_line(out, "  mutyx llvm ir hello.mtyx")
+    return out
+}
+
+#: ``version_text``: byte for byte, colour included.
+task version_text(color: Boolean) -> Text {
+    entity out = banner(color)
+    out = with_line(out, paint("Managed language - compiler, bytecode and virtual machine", style_dim(), color))
+    out = with_line(out, "")
+    out = with_line(out, "Language version : 0.3.0")
+    out = with_line(out, "Runtime          : MutyX VM 1.1.0")
+    out = with_line(out, "Bytecode format  : 1.1")
+    out = with_line(out, "Managed mode     : available (this toolchain)")
+    out = with_line(out, "LLVM backend     : native Windows/Linux/FreeBSD executables (needs clang)")
+    out = with_line(out, "Systems mode     : compiled i386 and 64-bit long-mode subsets (paused)")
+    out = with_line(out, "Vareon OS        : not started (requires MutyX Systems first)")
+    return out
+}
+
+#: The timestamp Python's CLI takes from the clock; the harness makes it
+#: explicit by putting the same value in both sides.
+task compiled_at() -> Text {
+    entity value = system.env("MUTYX_COMPILED_AT")
+    when text.length(value) == 0 {
+        return "1970-01-01T00:00:00+00:00"
+    }
+    return value
+}
+
+#: ``_split_arguments``: ``-o/--output`` and the positional paths.  The
+#: error text is empty when the list parsed; `check` accepts -o too and
+#: ignores it, exactly as cli.py does.
+structure Parsed {
+    paths: Text[],
+    output: Text,
+    has_output: Boolean,
+    error: Text
+}
+
+task split_arguments(arguments: Text[]) -> Parsed {
+    entity paths: Text[] = []
+    entity output = ""
+    entity has_output = false
+    entity error = ""
+    entity index = 0
+    loop {
+        when index >= collections.length(arguments) {
+            break
+        }
+        entity argument = arguments[index]
+        when argument == "-o" or argument == "--output" {
+            when index + 1 >= collections.length(arguments) {
+                return Parsed(paths, output, has_output, "'-o/--output' requires a path.")
+            }
+            output = arguments[index + 1]
+            has_output = true
+            index += 2
+        } else {
+            collections.push(paths, argument)
+            index += 1
+        }
+    }
+    return Parsed(paths, output, has_output, error)
+}
+
+#: ``mutyx build``: returns the CLI exit code.
+task build(arguments: Text[], color: Boolean) -> Number {
+    entity parsed = split_arguments(arguments)
+    when text.length(parsed.error) > 0 {
+        cli_fail(parsed.error, color)
+        return 2
+    }
+    when collections.length(parsed.paths) != 1 {
+        cli_fail("'build' expects exactly one .mtyx source file.", color)
+        return 2
+    }
+    entity source_path = parsed.paths[0]
+    when not text.ends_with(text.lower(source_path), ".mtyx") {
+        cli_fail("'build' expects a .mtyx source file, but got '" + source_path + "'.\nUse 'mutyx run' to execute an existing .mtyxc file.", color)
+        return 2
+    }
+
+    # compile_file uses the basename, so the metadata ``source`` is the same
+    # string Python stores.
+    entity built = compile_text_color(read_source_file(source_path), path_base(source_path), path_dir(source_path), compiled_at(), color)
+    when not built.ok {
+        when text.length(built.report) > 0 {
+            core.write_error(built.report + "\n")
+        }
+        return 1
+    }
+
+    # ``output or output_path_for(...)``: an empty -o falls back too.
+    entity target = parsed.output
+    when not parsed.has_output or text.length(parsed.output) == 0 {
+        target = path_with_extension(source_path, ".mtyxc")
+    }
+    # write_bytecode refuses a missing directory before touching the file;
+    # its message carries the directory, and an absolute target makes the
+    # string identical to Python's (which absolutises the path).
+    entity directory = path_dir(target)
+    when text.length(directory) > 0 and not filesystem.is_directory(directory) {
+        cli_fail("Cannot write '" + target + "': output directory does not exist: " + directory, color)
+        return 1
+    }
+    filesystem.write_bytes(target, built.bytes)
+
+    # The image header stores the pool and function counts (bytecode.mtyx
+    # reads the same offsets), so the summary needs no second parse.
+    entity constants = u32_at(built.bytes, 16)
+    entity functions = u32_at(built.bytes, 20)
+    display paint("MUTYX", style_bold() + style_purple(), color) + paint(" BUILD OK", style_bold() + style_cyan(), color)
+    display "  source    : " + source_path
+    display "  bytecode  : " + target + " (" + core.to_text(collections.length(built.bytes)) + " bytes)"
+    display "  functions : " + core.to_text(functions)
+    display "  constants : " + core.to_text(constants)
+    return 0
+}
+
+#: ``mutyx check``: the front end only, so nothing is written.  Python's
+#: message for a wrong extension here does not repeat the path, which is why
+#: it differs from `build`'s.
+task check(arguments: Text[], color: Boolean) -> Number {
+    entity parsed = split_arguments(arguments)
+    when text.length(parsed.error) > 0 {
+        cli_fail(parsed.error, color)
+        return 2
+    }
+    when collections.length(parsed.paths) != 1 {
+        cli_fail("'check' expects exactly one .mtyx source file.", color)
+        return 2
+    }
+    entity path = parsed.paths[0]
+    when not text.ends_with(text.lower(path), ".mtyx") {
+        cli_fail("'check' expects a .mtyx source file.", color)
+        return 2
+    }
+
+    entity result = check_text_color(read_source_file(path), path_base(path), path_dir(path), color)
+    when not result.ok {
+        when text.length(result.report) > 0 {
+            core.write_error(result.report + "\n")
+        }
+        return 1
+    }
+    display paint("MUTYX", style_bold() + style_purple(), color) + paint(" CHECK OK", style_bold() + style_cyan(), color)
+    display "  " + path + ": no problems found."
+    return 0
+}
+
+# ---------------------------------------------------------------------
+#  `inspect` (Phase 5)
+# ---------------------------------------------------------------------
+#  Python's loader wraps a format error as a LOADER diagnostic; the port's
+#  reader records only the code, so the four errors a user actually hits are
+#  worded exactly as runtime/loader.py and compiler/bytecode.py word them and
+#  anything else reports the same code with a generic problem line (see the
+#  header).
+
+structure Loaded {
+    ok: Boolean,
+    code: Text,
+    message: Text,
+    suggestion: Text,
+    image: Image,
+    meta: Json
+}
+
+#: A LOADER failure; ``inspect`` reads the image only once loading succeeded.
+task loader_error(code: Text, message: Text, suggestion: Text) -> Loaded {
+    return Loaded(false, code, message, suggestion, empty_image(), json_parse("{}"))
+}
+
+task nothing_loaded() -> Loaded {
+    return loader_error("", "", "")
+}
+
+#: ``runtime.loader.load_file`` over the port's reader.  The checks Python
+#: makes before decoding are repeated here so those messages are Python's.
+task load_bytes(data: Number[]) -> Loaded {
+    entity total = collections.length(data)
+    when total < 48 {
+        return loader_error(
+            "MTX3011",
+            "File is too short to be a MutyX bytecode image.",
+            "Rebuild the program with 'mutyx build'."
+        )
+    }
+    when data[0] != 77 or data[1] != 84 or data[2] != 88 or data[3] != 67 {
+        return loader_error(
+            "MTX3002",
+            "Not a MutyX bytecode file (bad magic signature).",
+            "MutyX executes .mtyxc files produced by 'mutyx build'."
+        )
+    }
+    when data[total - 4] != 77
+        or data[total - 3] != 84
+        or data[total - 2] != 88
+        or data[total - 1] != 69 {
+        return loader_error(
+            "MTX3011",
+            "Missing MutyX bytecode trailer.",
+            "The file is incomplete; rebuild it."
+        )
+    }
+    entity meta = json_parse("{}")
+    entity debug = json_parse("{}")
+    entity image = load_image(data, meta, debug)
+    when image.ok {
+        return Loaded(true, "", "", "", image, meta)
+    }
+    when image.error == "MTX3010" {
+        return loader_error(
+            "MTX3010",
+            "Bytecode checksum mismatch: the file is corrupted.",
+            "Rebuild the program from source."
+        )
+    }
+    return loader_error(
+        image.error,
+        "The bytecode image could not be read or verified.",
+        "Rebuild the program with 'mutyx build'."
+    )
+}
+
+structure IntegerText {
+    ok: Boolean,
+    value: Number
+}
+
+#: The decimal value of any Unicode decimal digit, or -1 for other characters.
+task decimal_digit(code: Number, starts: Number[]) -> Number {
+    loop each starts as first {
+        when code >= first and code < first + 10 {
+            return code - first
+        }
+    }
+    return -1
+}
+
+#: Python ``int(text)``'s decimal spelling: surrounding whitespace, optional
+#: sign, Unicode decimal digits, and single underscores between digits.
+task parse_integer(value: Text) -> IntegerText {
+    entity digit_starts: Number[] = [48, 1632, 1776, 1984, 2406, 2534, 2662, 2790, 2918, 3046, 3174, 3302, 3430, 3558, 3664, 3792, 3872, 4160, 4240, 6112, 6160, 6470, 6608, 6784, 6800, 6992, 7088, 7232, 7248, 42528, 43216, 43264, 43472, 43504, 43600, 44016, 65296, 66720, 68912, 69734, 69872, 69942, 70096, 70384, 70736, 70864, 71248, 71360, 71472, 71904, 72016, 72784, 73040, 73120, 73552, 92768, 92864, 93008, 120782, 120792, 120802, 120812, 120822, 123200, 123632, 124144, 125264, 130032]
+    entity body = text.trim(value)
+    entity total = text.length(body)
+    when total == 0 {
+        return IntegerText(false, 0)
+    }
+    entity at = 0
+    entity negative = false
+    entity first = text.code_at(body, 0)
+    when first == 43 or first == 45 {
+        negative = first == 45
+        at = 1
+    }
+    when at >= total {
+        return IntegerText(false, 0)
+    }
+    entity result = 0
+    entity digit_count = 0
+    entity previous_digit = false
+    loop {
+        when at >= total {
+            break
+        }
+        entity code = text.code_at(body, at)
+        entity digit = decimal_digit(code, digit_starts)
+        when digit >= 0 {
+            result = result * 10 + digit
+            digit_count += 1
+            previous_digit = true
+        } elsewhen code == 95 and previous_digit and at + 1 < total and decimal_digit(text.code_at(body, at + 1), digit_starts) >= 0 {
+            previous_digit = false
+        } else {
+            return IntegerText(false, 0)
+        }
+        at += 1
+    }
+    when digit_count == 0 or not previous_digit {
+        return IntegerText(false, 0)
+    }
+    when negative {
+        return IntegerText(true, 0 - result)
+    }
+    return IntegerText(true, result)
+}
+
+structure InspectArgs {
+    paths: Text[],
+    function_index: Number,
+    has_function: Boolean,
+    error: Text
+}
+
+#: ``_inspect``'s argument loop: ``-f/--function N`` plus one path.
+task split_inspect(arguments: Text[]) -> InspectArgs {
+    entity paths: Text[] = []
+    entity function_index = 0
+    entity has_function = false
+    entity index = 0
+    loop {
+        when index >= collections.length(arguments) {
+            break
+        }
+        entity argument = arguments[index]
+        when argument == "-f" or argument == "--function" {
+            when index + 1 >= collections.length(arguments) {
+                return InspectArgs(paths, function_index, has_function, "'-f/--function' requires a function index.")
+            }
+            entity parsed = parse_integer(arguments[index + 1])
+            when not parsed.ok {
+                return InspectArgs(paths, function_index, has_function, "'-f/--function' requires an integer index.")
+            }
+            function_index = parsed.value
+            has_function = true
+            index += 2
+        } else {
+            collections.push(paths, argument)
+            index += 1
+        }
+    }
+    return InspectArgs(paths, function_index, has_function, "")
+}
+
+#: ``mutyx inspect``: the listing of a source compiled in memory or of an
+#: existing image.
+task inspect(arguments: Text[], color: Boolean) -> Number {
+    entity parsed = split_inspect(arguments)
+    when text.length(parsed.error) > 0 {
+        cli_fail(parsed.error, color)
+        return 2
+    }
+    when collections.length(parsed.paths) != 1 {
+        cli_fail("'inspect' expects exactly one file (.mtyx or .mtyxc).", color)
+        return 2
+    }
+    entity path = parsed.paths[0]
+    entity lowercase = text.lower(path)
+    entity loaded = nothing_loaded()
+    when text.ends_with(lowercase, ".mtyx") {
+        entity built = compile_text_color(read_source_file(path), cli_basename(path), cli_dirname(path), compiled_at(), color)
+        when not built.ok {
+            when text.length(built.report) > 0 {
+                core.write_error(built.report + "\n")
+            }
+            return 1
+        }
+        loaded = load_bytes(built.bytes)
+    } elsewhen text.ends_with(lowercase, ".mtyxc") {
+        loaded = load_bytes(filesystem.read_bytes(path))
+    } else {
+        cli_fail("Cannot inspect '" + path + "': expected a .mtyx or .mtyxc file.", color)
+        return 2
+    }
+    when not loaded.ok {
+        entity bag = bag_new(cli_basename(path), "")
+        bag_error(bag, loaded.code, loaded.message, 1, 1, loaded.suggestion, "LOADER", "")
+        core.write_error(bag_render(bag, color) + "\n")
+        return 1
+    }
+
+    entity image = loaded.image
+    when parsed.has_function {
+        when parsed.function_index < 0 or parsed.function_index >= collections.length(image.functions) {
+            cli_fail(
+                "Function index " + core.to_text(parsed.function_index)
+                    + " is out of range (0.." + core.to_text(collections.length(image.functions) - 1) + ").",
+                color
+            )
+            return 2
+        }
+    }
+
+    display paint("MUTYX", style_bold() + style_purple(), color) + paint(" INSPECT", style_bold() + style_cyan(), color)
+    display "  file       : " + path
+    display "  format     : " + core.to_text(image.format_major) + "." + core.to_text(image.format_minor)
+    display "  runtime    : " + core.to_text(image.runtime_major) + "." + core.to_text(image.runtime_minor)
+    display "  entry      : #" + core.to_text(image.entry) + " " + image.functions[image.entry].name
+    display "  functions  : " + core.to_text(collections.length(image.functions))
+    display "  constants  : " + core.to_text(collections.length(image.constants))
+    display "  code bytes : " + core.to_text(collections.length(image.code))
+    entity source = listing_meta_string(image, loaded.meta, "source")
+    when text.length(source) > 0 {
+        display "  source     : " + source
+    }
+    entity modules = listing_meta_strings(image, loaded.meta, "modules")
+    when collections.length(modules) > 0 {
+        display "  modules    : " + collections.join(modules, ", ")
+    }
+    entity builtins = listing_meta_strings(image, loaded.meta, "builtins")
+    when collections.length(builtins) > 0 {
+        display "  builtins   : " + collections.join(builtins, ", ")
+    }
+    display ""
+    entity only = -1
+    when parsed.has_function {
+        only = parsed.function_index
+    }
+    display listing_text(image, loaded.meta, only)
+    return 0
+}
+
+# Parsed options shared by the LLVM build and run actions.
+structure LlvmCommandOptions {
+    paths: Text[],
+    output: Text,
+    has_output: Boolean,
+    target: LlvmTarget,
+    keep_ir: Boolean,
+    gui: Boolean,
+    error: Text
+}
+
+task llvm_host_target_name() -> Text {
+    when system.os() == "Windows" { return "windows" }
+    when system.os() == "FreeBSD" { return "freebsd" }
+    return "linux"
+}
+
+task llvm_parse_options(arguments: Text[], action: Text) -> LlvmCommandOptions {
+    entity paths: Text[] = []
+    entity output = ""
+    entity has_output = false
+    entity target_name = llvm_host_target_name()
+    entity keep_ir = false
+    entity gui = false
+    entity index = 0
+    loop {
+        when index >= collections.length(arguments) { break }
+        entity argument = arguments[index]
+        when argument == "-o" or argument == "--output" or argument == "--target" or argument == "-t" {
+            when index + 1 >= collections.length(arguments) {
+                return LlvmCommandOptions(paths, output, has_output, llvm_target(target_name), keep_ir, gui, "'" + argument + "' requires a value.")
+            }
+            when argument == "-o" or argument == "--output" {
+                output = arguments[index + 1]
+                has_output = true
+            } else {
+                target_name = arguments[index + 1]
+            }
+            index += 2
+        } elsewhen argument == "--keep-ir" {
+            keep_ir = true
+            index += 1
+        } elsewhen argument == "--gui" {
+            gui = true
+            index += 1
+        } elsewhen text.starts_with(argument, "-") {
+            return LlvmCommandOptions(paths, output, has_output, llvm_target(target_name), keep_ir, gui, "Unknown option '" + argument + "'.")
+        } else {
+            collections.push(paths, argument)
+            index += 1
+        }
+    }
+    when target_name != "windows" and target_name != "linux" and target_name != "freebsd" {
+        return LlvmCommandOptions(paths, output, has_output, llvm_target(target_name), keep_ir, gui, "Unknown target '" + target_name + "'. Available targets: freebsd, linux, windows.")
+    }
+    return LlvmCommandOptions(paths, output, has_output, llvm_target(target_name), keep_ir, gui, "")
+}
+
+task llvm_temp_directory() -> Text {
+    entity directory = system.env("TEMP")
+    when text.length(directory) == 0 { directory = system.env("TMP") }
+    when text.length(directory) == 0 { directory = system.env("TMPDIR") }
+    when text.length(directory) == 0 { directory = "." }
+    return directory
+}
+
+task llvm_next_temp_name() -> Text {
+    return "mutyx-llvm-" + core.to_text(time.millis()) + "-" + core.to_text(random.int(0, 2147483647))
+}
+
+task llvm_build_target_description(target: LlvmTarget, gui: Boolean) -> Text {
+    when gui and target.name == "windows" { return "Windows x86_64 (PE32+ GUI executable)" }
+    return target.description
+}
+
+structure LlvmBuildResult {
+    ok: Boolean,
+    output: Text,
+    clang: Text,
+    size: Number,
+    error: Text,
+    ir_path: Text
+}
+
+task llvm_compile_ir(ir: Text, source_name: Text, output: Text, target: LlvmTarget, clang: Text, keep_ir: Boolean, gui: Boolean) -> LlvmBuildResult {
+    entity temporary = path_join(llvm_temp_directory(), llvm_next_temp_name())
+    entity runtime_path = temporary + ".c"
+    entity ir_path = temporary + ".ll"
+    filesystem.write_text(runtime_path, llvm_runtime_c())
+    filesystem.write_text(ir_path, ir)
+    entity command = llvm_build_arguments(clang, target, runtime_path, ir_path, output, gui)
+    entity code = system.run(command)
+    entity log = system.process_stdout() + system.process_stderr()
+    entity launched = system.process_started()
+    filesystem.remove_file(runtime_path)
+    filesystem.remove_file(ir_path)
+    when not launched {
+        return LlvmBuildResult(false, output, clang, 0, "Cannot run the LLVM toolchain at '" + clang + "': " + system.process_stderr(), "")
+    }
+    when code != 0 or not filesystem.exists(output) {
+        when text.length(text.trim(log)) == 0 { log = "clang produced no diagnostics." }
+        return LlvmBuildResult(false, output, clang, 0, "clang could not build '" + source_name + "' for " + target.name + ".\n\n" + text.trim(log), "")
+    }
+    entity saved_ir = ""
+    when keep_ir {
+        saved_ir = path_with_extension(output, ".ll")
+        filesystem.write_text(saved_ir, ir)
+    }
+    return LlvmBuildResult(true, output, clang, filesystem.file_size(output), "", saved_ir)
+}
+
+task llvm_build_command(arguments: Text[], color: Boolean, run: Boolean) -> Number {
+    entity action = "build"
+    when run { action = "run" }
+    entity options = llvm_parse_options(arguments, action)
+    when text.length(options.error) > 0 { cli_fail(options.error, color); return 2 }
+    when collections.length(options.paths) != 1 {
+        cli_fail("'llvm " + action + "' expects exactly one .mtyx source file.", color)
+        return 2
+    }
+    entity source_path = options.paths[0]
+    when not text.ends_with(text.lower(source_path), ".mtyx") {
+        cli_fail("'llvm " + action + "' expects a .mtyx source file, but got '" + source_path + "'.", color)
+        return 2
+    }
+    when options.gui and options.target.name != "windows" {
+        cli_fail("--gui builds a Windows desktop application: the window layer only exists for --target windows.", color)
+        return 2
+    }
+    when not filesystem.exists(source_path) {
+        entity bag = bag_new(cli_basename(source_path), "")
+        bag_error(bag, "MTX3001", "Cannot read source file '" + source_path + "': " + runtime_missing_file_reason(), 1, 1, "Check that the file exists and is readable.", "COMPILER", "")
+        core.write_error(bag_render(bag, color) + "\n")
+        return 1
+    }
+    entity clang = llvm_discover_installed()
+    when text.length(clang) == 0 {
+        cli_fail("No LLVM toolchain found: the LLVM back end needs clang and lld.\n\n" + llvm_toolchain_hint(), color)
+        return 1
+    }
+    when run and options.target.name != llvm_host_target_name() {
+        cli_fail("Cannot run a " + options.target.name + " executable on this " + llvm_host_target_name() + " host.\nUse 'llvm build' to produce the binary, then run it on that system.", color)
+        return 2
+    }
+    entity source = read_source_file(source_path)
+    entity source_name = cli_basename(source_path)
+    entity front = front_end(source, source_name, cli_dirname(source_path))
+    when collections.length(front.rows) > 0 {
+        entity failed = stage_failure(front.rows, front.files, source_name, source, color)
+        core.write_error(failed.report + "\n")
+        return 1
+    }
+    entity module = llvm_ast_lower_work(front.work, source_name, options.target.triple)
+    when text.length(module.error[0]) > 0 {
+        entity bag = bag_new(source_name, source)
+        bag_error(bag, "MTX5002", module.error[0], 1, 1, "", "COMPILER", "")
+        core.write_error(bag_render(bag, color) + "\n")
+        return 1
+    }
+    entity ir = llvm_module_render(module)
+    entity destination = options.output
+    when not options.has_output or text.length(destination) == 0 {
+        destination = path_with_extension(source_path, options.target.suffix)
+    }
+    entity directory = cli_dirname(destination)
+    when text.length(directory) > 0 and not filesystem.is_directory(directory) {
+        cli_fail("The output directory does not exist: " + directory, color)
+        return 1
+    }
+    when run {
+        destination = path_join(llvm_temp_directory(), llvm_next_temp_name() + options.target.suffix)
+    }
+    entity built = llvm_compile_ir(ir, source_name, destination, options.target, clang, options.keep_ir, options.gui)
+    when not built.ok {
+        cli_fail(built.error, color)
+        return 1
+    }
+    when run {
+        display paint("MUTYX", style_bold() + style_purple(), color) + paint(" LLVM RUN", style_bold() + style_cyan(), color)
+        display "  source : " + source_path
+        display "  target : " + llvm_build_target_description(options.target, options.gui)
+        display "  binary : " + destination
+        display ""
+        entity run_args: Text[] = [destination]
+        entity program_args = options.paths
+        # The options parser retains source among the paths; run forwards the
+        # trailing arguments after that source to the native program.
+        entity run_index = 1
+        loop {
+            when run_index >= collections.length(program_args) { break }
+            collections.push(run_args, program_args[run_index])
+            run_index += 1
+        }
+        entity exit_code = system.run(run_args)
+        entity launched = system.process_started()
+        when not launched {
+            cli_fail("Cannot execute '" + destination + "': " + system.process_stderr(), color)
+            filesystem.remove_file(destination)
+            when text.length(built.ir_path) > 0 { filesystem.remove_file(built.ir_path) }
+            return 1
+        }
+        core.write(system.process_stdout())
+        core.write_error(system.process_stderr())
+        filesystem.remove_file(destination)
+        when text.length(built.ir_path) > 0 { filesystem.remove_file(built.ir_path) }
+        return exit_code
+    }
+    display paint("MUTYX", style_bold() + style_purple(), color) + paint(" LLVM BUILD OK", style_bold() + style_cyan(), color)
+    display "  source  : " + source_path
+    display "  target  : " + llvm_build_target_description(options.target, options.gui)
+    display "  triple  : " + options.target.triple
+    display "  binary  : " + destination + " (" + core.to_text(built.size) + " bytes)"
+    display "  clang   : " + clang
+    when text.length(built.ir_path) > 0 { display "  ir      : " + built.ir_path }
+    return 0
+}
+
+task cli_pad_right(value: Text, width: Number) -> Text {
+    when text.length(value) >= width { return value }
+    return value + text.repeat(" ", width - text.length(value))
+}
+
+task llvm_info_command(arguments: Text[], color: Boolean) -> Number {
+    when collections.length(arguments) > 0 {
+        cli_fail("'llvm info' takes no arguments.", color)
+        return 2
+    }
+    entity clang = llvm_discover_installed()
+    entity lld = ""
+    when text.length(clang) > 0 { lld = llvm_find_lld(cli_dirname(clang)) }
+    display paint("MUTYX", style_bold() + style_purple(), color) + paint(" LLVM INFO", style_bold() + style_cyan(), color)
+    display "  host target : " + llvm_host_target_name()
+    when text.length(clang) == 0 { display "  clang       : not found" }
+    else { display "  clang       : " + clang }
+    when text.length(lld) == 0 { display "  lld         : not found" }
+    else { display "  lld         : " + lld }
+    display "  targets     :"
+    entity windows = llvm_target("windows")
+    entity linux = llvm_target("linux")
+    entity freebsd = llvm_target("freebsd")
+    display "    " + cli_pad_right(freebsd.name, 8) + " " + cli_pad_right(freebsd.triple, 28) + " " + freebsd.description
+    display "    " + cli_pad_right(linux.name, 8) + " " + cli_pad_right(linux.triple, 28) + " " + linux.description
+    display "    " + cli_pad_right(windows.name, 8) + " " + cli_pad_right(windows.triple, 28) + " " + windows.description
+    when text.length(clang) == 0 {
+        display ""
+        display llvm_toolchain_hint()
+        return 1
+    }
+    return 0
+}
+
+#: Emit LLVM IR with the MutyX port of the native AST lowerer.
+task llvm_ir_command(arguments: Text[], color: Boolean) -> Number {
+    entity paths: Text[] = []
+    entity output = ""
+    entity has_output = false
+    entity triple = "x86_64-unknown-linux-gnu"
+    when system.os() == "Windows" { triple = "x86_64-w64-windows-gnu" }
+    entity index = 0
+    loop {
+        when index >= collections.length(arguments) { break }
+        entity argument = arguments[index]
+        when argument == "-o" or argument == "--output" {
+            when index + 1 >= collections.length(arguments) {
+                cli_fail("'-o/--output' requires a path.", color)
+                return 2
+            }
+            output = arguments[index + 1]
+            has_output = true
+            index += 2
+        } elsewhen argument == "--target" or argument == "-t" {
+            when index + 1 >= collections.length(arguments) {
+                cli_fail("'--target' requires windows, linux or freebsd.", color)
+                return 2
+            }
+            entity target = arguments[index + 1]
+            when target == "windows" { triple = "x86_64-w64-windows-gnu" }
+            elsewhen target == "linux" { triple = "x86_64-unknown-linux-gnu" }
+            elsewhen target == "freebsd" { triple = "x86_64-unknown-freebsd" }
+            else {
+                cli_fail("Unknown target '" + target + "'. Choose windows, linux or freebsd.", color)
+                return 2
+            }
+            index += 2
+        } elsewhen argument == "--gui" or argument == "--keep-ir" {
+            index += 1
+        } elsewhen text.starts_with(argument, "-") {
+            cli_fail("Unknown option '" + argument + "'.", color)
+            return 2
+        } else {
+            collections.push(paths, argument)
+            index += 1
+        }
+    }
+    when collections.length(paths) != 1 {
+        cli_fail("'llvm ir' expects exactly one .mtyx source file.", color)
+        return 2
+    }
+    entity source_path = paths[0]
+    when not text.ends_with(text.lower(source_path), ".mtyx") {
+        cli_fail("'llvm ir' expects a .mtyx source file.", color)
+        return 2
+    }
+    when not filesystem.exists(source_path) {
+        entity name = cli_basename(source_path)
+        entity bag = bag_new(name, "")
+        bag_error(bag, "MTX3001", "Cannot read source file '" + source_path + "': " + runtime_missing_file_reason(), 1, 1, "Check that the file exists and is readable.", "COMPILER", "")
+        core.write_error(bag_render(bag, color) + "\n")
+        return 1
+    }
+    entity source = read_source_file(source_path)
+    entity name = cli_basename(source_path)
+    entity front = front_end(source, name, cli_dirname(source_path))
+    when collections.length(front.rows) > 0 {
+        entity failed = stage_failure(front.rows, front.files, name, source, color)
+        core.write_error(failed.report + "\n")
+        return 1
+    }
+    entity module = llvm_ast_lower_work(front.work, name, triple)
+    when text.length(module.error[0]) > 0 {
+        entity bag = bag_new(name, "")
+        bag_error(bag, "MTX5002", module.error[0], module.error_line[0], module.error_column[0], module.error_suggestion[0], "COMPILER", "")
+        core.write_error(bag_render(bag, color) + "\n")
+        return 1
+    }
+    entity ir = llvm_module_render(module)
+    when text.length(module.error[0]) > 0 {
+        entity bag = bag_new(name, "")
+        bag_error(bag, "MTX5002", module.error[0], module.error_line[0], module.error_column[0], module.error_suggestion[0], "COMPILER", "")
+        core.write_error(bag_render(bag, color) + "\n")
+        return 1
+    }
+    when has_output and text.length(output) > 0 {
+        entity directory = path_dir(output)
+        when text.length(directory) > 0 and not filesystem.is_directory(directory) {
+            cli_fail("Cannot write '" + output + "': output directory does not exist: " + directory, color)
+            return 1
+        }
+        filesystem.write_text(output, ir)
+        display paint("MUTYX", style_bold() + style_purple(), color) + paint(" LLVM IR OK", style_bold() + style_cyan(), color)
+        display "  source : " + source_path
+        display "  triple : " + triple
+        display "  module : " + output + " (" + core.to_text(text.length(ir)) + " bytes)"
+        return 0
+    }
+    core.write(ir)
+    return 0
+}
+
+# -- Systems native image commands --------------------------------------
+task native_error(message: Text, color: Boolean) -> Void {
+    entity header = paint("MUTYX NATIVE ERROR", style_bold() + style_red(), color)
+    core.write_error(header + "\n\n" + message + "\n")
+}
+
+task cli_stem(path: Text) -> Text {
+    entity end = text.length(path)
+    entity at = end - 1
+    entity start = 0
+    loop {
+        when at < 0 { break }
+        entity code = text.code_at(path, at)
+        when code == 47 or code == 92 { start = at + 1; break }
+        at -= 1
+    }
+    entity dot = end - 1
+    loop {
+        when dot < start { return path }
+        when text.code_at(path, dot) == 46 { break }
+        dot -= 1
+    }
+    when dot <= start { return path }
+    return text.slice(path, 0, dot)
+}
+
+task native_hex_compact(value: Number) -> Text {
+    entity output = "0x"
+    entity started = false
+    entity shift = 28
+    loop 8 {
+        entity digit = (value >> shift) & 15
+        when digit != 0 or started or shift == 0 {
+            started = true
+            when digit < 10 { output += text.from_code(48 + digit) }
+            else { output += text.from_code(55 + digit) }
+        }
+        shift -= 4
+    }
+    return output
+}
+
+task native_info_text(path: Text, data: Number[], color: Boolean) -> Number {
+    entity parsed = systems_elf_parse_multiboot_image(data)
+    when not parsed.ok {
+        native_error("MTX5004: " + parsed.message, color)
+        return 1
+    }
+    display paint("MUTYX", style_bold() + style_purple(), color) + paint(" NATIVE INFO", style_bold() + style_cyan(), color)
+    display "  image      : " + path
+    display "  format     : ELF32 / multiboot v1 (i386, protected mode)"
+    display "  entry      : " + systems_elf_hex32(parsed.info.entry)
+    display "  load       : " + systems_elf_hex32(parsed.info.load_address)
+    display "  image size : " + core.to_text(parsed.info.image_size) + " bytes"
+    display "  code       : " + core.to_text(parsed.info.code_size) + " bytes (file offset " + native_hex_compact(parsed.info.code_offset) + ")"
+    display "  multiboot  : ok (header at file offset " + native_hex_compact(parsed.info.multiboot_offset) + ")"
+    return 0
+}
+
+task native_build_command(arguments: Text[], color: Boolean, target: Text) -> Number {
+    entity parsed = split_arguments(arguments)
+    when text.length(parsed.error) > 0 { native_error(parsed.error, color); return 2 }
+    when collections.length(parsed.paths) != 1 {
+        when target == "i386" { native_error("'native build' expects exactly one .mtyx source file.", color) }
+        else { native_error("'native build64' expects exactly one .mtyx source file.", color) }
+        return 2
+    }
+    entity source_path = parsed.paths[0]
+    when not text.ends_with(text.lower(source_path), ".mtyx") {
+        native_error("Native build accepts a .mtyx source file.", color)
+        return 2
+    }
+    when not filesystem.exists(source_path) {
+        native_error("Cannot read '" + source_path + "': " + runtime_missing_file_reason(), color)
+        return 1
+    }
+    entity source = read_source_file(source_path)
+    entity compilation = systems_driver_compile(source, cli_basename(source_path), target)
+    when not compilation.ok {
+        entity bag = Bag(cli_basename(source_path), source, compilation.diagnostics)
+        core.write_error(bag_render(bag, color) + "\n")
+        return 1
+    }
+    entity suffix = ".elf"
+    when target == "x86_64" { suffix = "-x86_64.elf" }
+    entity destination = parsed.output
+    when not parsed.has_output { destination = cli_stem(source_path) + suffix }
+    filesystem.write_bytes(destination, compilation.image)
+    display paint("MUTYX", style_bold() + style_purple(), color) + paint(" NATIVE BUILD OK", style_bold() + style_cyan(), color)
+    display "  source    : " + source_path
+    display "  image     : " + destination + " (" + core.to_text(collections.length(compilation.image)) + " bytes)"
+    when target == "i386" {
+        display "  target    : i386 / ELF32 multiboot v1"
+    } else {
+        display "  target    : x86_64 long mode, 64-bit ABI (entered from a 32-bit multiboot stub)"
+    }
+    display "  entry     : " + systems_elf_hex32(compilation.entry)
+    display "  code      : " + core.to_text(collections.length(compilation.code)) + " bytes"
+    display "  data      : " + core.to_text(collections.length(compilation.data)) + " bytes"
+    return 0
+}
+
+task native_demo_command(arguments: Text[], color: Boolean, longmode: Boolean) -> Number {
+    entity parsed = split_arguments(arguments)
+    when text.length(parsed.error) > 0 { native_error(parsed.error, color); return 2 }
+    when collections.length(parsed.paths) > 0 {
+        when longmode { native_error("'native demo64' takes no input file; use -o to choose the output.", color) }
+        else { native_error("'native demo' takes no input file; use -o to choose the output.", color) }
+        return 2
+    }
+    entity destination = parsed.output
+    when not parsed.has_output {
+        when longmode { destination = "mutyx-longmode.elf" }
+        else { destination = "mutyx-native.elf" }
+    }
+    entity image: Number[] = systems_elf_build_bootstrap_image()
+    when longmode { image = systems_longmode_build_demo_image() }
+    filesystem.write_bytes(destination, image)
+    entity parsed_image = systems_elf_parse_multiboot_image(image)
+    when not parsed_image.ok { native_error("MTX5004: " + parsed_image.message, color); return 1 }
+    when longmode {
+        display paint("MUTYX", style_bold() + style_purple(), color) + paint(" LONG MODE BUILD OK", style_bold() + style_cyan(), color)
+        display "  image     : " + destination + " (" + core.to_text(collections.length(image)) + " bytes)"
+        display "  mode      : 32-bit multiboot entry -> 64-bit long mode"
+        display "  entry     : " + systems_elf_hex32(parsed_image.info.entry)
+        display "  note      : long-mode entry proof; the compiler is still i386"
+    } else {
+        display paint("MUTYX", style_bold() + style_purple(), color) + paint(" NATIVE BUILD OK", style_bold() + style_cyan(), color)
+        display "  image     : " + destination + " (" + core.to_text(collections.length(image)) + " bytes)"
+        display "  format    : ELF32 / multiboot v1 (i386, protected mode)"
+        display "  entry     : " + systems_elf_hex32(parsed_image.info.entry)
+        display "  load      : " + systems_elf_hex32(parsed_image.info.load_address)
+        display "  code      : " + core.to_text(parsed_image.info.code_size) + " bytes"
+        display "  note      : hand-encoded demo; 'native build' compiles .mtyx source"
+    }
+    return 0
+}
+
+task native_info_command(arguments: Text[], color: Boolean) -> Number {
+    when collections.length(arguments) != 1 { native_error("'native info' expects exactly one image file.", color); return 2 }
+    entity path = arguments[0]
+    when not filesystem.exists(path) { native_error("Cannot read '" + path + "': " + runtime_missing_file_reason(), color); return 1 }
+    return native_info_text(path, filesystem.read_bytes(path), color)
+}
+
+task native_disasm_command(arguments: Text[], color: Boolean) -> Number {
+    entity paths: Text[] = []
+    entity output = ""
+    entity has_output = false
+    entity target = "i386"
+    entity at = 0
+    loop {
+        when at >= collections.length(arguments) { break }
+        entity argument = arguments[at]
+        when argument == "-o" or argument == "--output" or argument == "--target" or argument == "-t" {
+            when at + 1 >= collections.length(arguments) { native_error("'" + argument + "' requires a value.", color); return 2 }
+            when argument == "-o" or argument == "--output" { output = arguments[at + 1]; has_output = true }
+            else { target = arguments[at + 1] }
+            at += 2
+        } else {
+            collections.push(paths, argument)
+            at += 1
+        }
+    }
+    when collections.length(paths) != 1 {
+        native_error("'native disasm' expects exactly one .mtyx source file.\nIt compiles the source in memory, so the listing keeps its symbols.", color)
+        return 2
+    }
+    when target != "i386" and target != "x86_64" { native_error("Unknown disassembly target '" + target + "'.", color); return 2 }
+    entity source_path = paths[0]
+    when not text.ends_with(text.lower(source_path), ".mtyx") { native_error("'native disasm' accepts a .mtyx source file.", color); return 2 }
+    when not filesystem.exists(source_path) { native_error("Cannot read '" + source_path + "': " + runtime_missing_file_reason(), color); return 1 }
+    entity source = read_source_file(source_path)
+    entity compilation = systems_driver_compile(source, cli_basename(source_path), target)
+    when not compilation.ok {
+        entity bag = Bag(cli_basename(source_path), source, compilation.diagnostics)
+        core.write_error(bag_render(bag, color) + "\n")
+        return 1
+    }
+    entity code: Number[] = []
+    entity code_at = 0
+    loop {
+        when code_at >= compilation.code_size { break }
+        collections.push(code, compilation.payload[code_at])
+        code_at += 1
+    }
+    entity instructions = systems_disasm_decode(code, compilation.entry)
+    entity target_text = "i386 protected mode (4-byte slots)"
+    when target == "x86_64" { target_text = "x86_64 long mode (64-bit values, high heap/stack)" }
+    entity first = compilation.entry
+    entity last = first + collections.length(code) - 1
+    entity header: Text[] = []
+    collections.push(header, paint("MUTYX", style_bold() + style_purple(), color) + paint(" NATIVE DISASM", style_bold() + style_cyan(), color))
+    collections.push(header, "  source   : " + source_path)
+    collections.push(header, "  target   : " + target_text)
+    collections.push(header, "  code     : " + systems_disasm_address(first) + " .. " + systems_disasm_address(last) + " (" + core.to_text(collections.length(code)) + " bytes, " + core.to_text(collections.length(instructions)) + " instructions)")
+    collections.push(header, "  symbols  : " + core.to_text(collections.length(compilation.symbols)) + " (labels and runtime symbols)")
+    entity listing = systems_disasm_listing(instructions, code, first, compilation.symbols, header)
+    when not has_output { display listing; return 0 }
+    entity file_listing = listing + "\n"
+    when system.os() == "Windows" { file_listing = text.replace(file_listing, "\n", "\r\n") }
+    filesystem.write_text(output, file_listing)
+    display paint("MUTYX", style_bold() + style_purple(), color) + paint(" NATIVE DISASM OK", style_bold() + style_cyan(), color)
+    display "  source  : " + source_path
+    display "  listing : " + output
+    display "  code    : " + core.to_text(collections.length(code)) + " bytes, " + core.to_text(collections.length(instructions)) + " instructions"
+    return 0
+}
+
+task native_find_qemu() -> Text {
+    entity override = system.env("MUTYX_QEMU")
+    when text.length(override) > 0 {
+        when filesystem.exists(override) and not filesystem.is_directory(override) { return override }
+        return ""
+    }
+    when system.os() == "Windows" {
+        entity program_files = system.env("ProgramFiles")
+        when text.length(program_files) > 0 {
+            entity candidate = path_join(program_files, "qemu/qemu-system-x86_64.exe")
+            when filesystem.exists(candidate) { return candidate }
+        }
+        entity program_files_x86 = system.env("ProgramFiles(x86)")
+        when text.length(program_files_x86) > 0 {
+            entity candidate = path_join(program_files_x86, "qemu/qemu-system-x86_64.exe")
+            when filesystem.exists(candidate) { return candidate }
+        }
+        when filesystem.exists("C:/Program Files/qemu/qemu-system-x86_64.exe") { return "C:/Program Files/qemu/qemu-system-x86_64.exe" }
+        entity code = system.run(["where", "qemu-system-x86_64"])
+        when system.process_started() and code == 0 { return text.trim(system.process_stdout()) }
+        code = system.run(["where", "qemu-system-x86_64.exe"])
+        when system.process_started() and code == 0 { return text.trim(system.process_stdout()) }
+    } else {
+        entity code = system.run(["which", "qemu-system-x86_64"])
+        when system.process_started() and code == 0 { return text.trim(system.process_stdout()) }
+    }
+    return ""
+}
+
+task native_rstrip(value: Text) -> Text {
+    entity end = text.length(value)
+    loop {
+        when end <= 0 { break }
+        entity code = text.code_at(value, end - 1)
+        entity whitespace = (code >= 9 and code <= 13) or (code >= 28 and code <= 32) or code == 133 or code == 160 or code == 5760 or code == 8232 or code == 8233 or code == 8239 or code == 8287 or code == 12288
+        when code >= 8192 and code <= 8202 { whitespace = true }
+        when not whitespace { break }
+        end -= 1
+    }
+    return text.slice(value, 0, end)
+}
+
+task native_run_command(arguments: Text[], color: Boolean, target: Text) -> Number {
+    entity action = "run"
+    when target == "x86_64" { action = "run64" }
+    entity parsed = split_arguments(arguments)
+    when text.length(parsed.error) > 0 { native_error(parsed.error, color); return 2 }
+    when collections.length(parsed.paths) > 1 {
+        native_error("'native " + action + "' takes no input file or one .mtyx file.", color)
+        return 2
+    }
+    entity source_path = ""
+    entity has_source = collections.length(parsed.paths) == 1
+    when has_source {
+        source_path = parsed.paths[0]
+        when not text.ends_with(source_path, ".mtyx") { native_error("'native " + action + "' accepts a .mtyx source file.", color); return 2 }
+    }
+    entity qemu = native_find_qemu()
+    when text.length(qemu) == 0 {
+        native_error("QEMU was not found. Install qemu-system-x86_64, put it on PATH, or set MUTYX_QEMU to its full path.", color)
+        return 1
+    }
+    entity image: Number[] = []
+    entity expected = ""
+    entity label = ""
+    when has_source {
+        when not filesystem.exists(source_path) { native_error("Cannot read '" + source_path + "': " + runtime_missing_file_reason(), color); return 1 }
+        entity source = read_source_file(source_path)
+        entity compilation = systems_driver_compile(source, cli_basename(source_path), target)
+        when not compilation.ok {
+            entity bag = Bag(cli_basename(source_path), source, compilation.diagnostics)
+            core.write_error(bag_render(bag, color) + "\n")
+            return 1
+        }
+        image = compilation.image
+        expected = text.from_code(4)
+        label = source_path
+    } elsewhen target == "x86_64" {
+        image = systems_longmode_build_demo_image()
+        expected = "MUTYX 64-BIT LONG MODE"
+        label = "long-mode entry demo"
+    } else {
+        image = systems_elf_build_bootstrap_image()
+        expected = "Systems mode: hand-encoded demo; use 'native build' for .mtyx source"
+        label = "demo bootstrap"
+    }
+    entity destination = parsed.output
+    entity temporary = not parsed.has_output
+    when temporary {
+        entity file_name = "mutyx-native.elf"
+        when target == "x86_64" { file_name = "mutyx-longmode.elf" }
+        destination = path_join(llvm_temp_directory(), "mutyx-run-" + core.to_text(time.millis()) + "-" + core.to_text(random.int(0, 2147483647)) + "-" + file_name)
+    }
+    filesystem.write_bytes(destination, image)
+    entity command: Text[] = [qemu, "-machine", "pc", "-kernel", destination, "-display", "none", "-debugcon", "stdio", "-no-reboot", "-no-shutdown"]
+    entity run_status = system.run_until(command, expected, 20000)
+    entity boot_output = system.process_stdout() + system.process_stderr()
+    entity started = system.process_started()
+    when temporary { filesystem.remove_file(destination) }
+    when not started {
+        native_error("Cannot run QEMU at '" + qemu + "': " + system.process_stderr(), color)
+        return 1
+    }
+    when has_source {
+        display paint("MUTYX", style_bold() + style_purple(), color) + paint(" NATIVE BOOT", style_bold() + style_cyan(), color)
+        display "  image  : " + label
+        display "  qemu   : " + qemu
+        display ""
+        entity shown = text.replace(boot_output, text.from_code(4), "")
+        display native_rstrip(shown)
+        when not text.contains(boot_output, expected) {
+            native_error("The program did not reach its halt marker before the timeout.", color)
+            return 1
+        }
+        return 0
+    }
+    when target == "x86_64" {
+        display paint("MUTYX", style_bold() + style_purple(), color) + paint(" LONG MODE BOOT", style_bold() + style_cyan(), color)
+    } else {
+        display paint("MUTYX", style_bold() + style_purple(), color) + paint(" NATIVE BOOT", style_bold() + style_cyan(), color)
+    }
+    display "  image  : " + label
+    display "  qemu   : " + qemu
+    display ""
+    display native_rstrip(boot_output)
+    when not text.contains(boot_output, expected) {
+        when target == "x86_64" { native_error("The image did not reach 64-bit code.", color) }
+        else { native_error("The image produced no MutyX Systems banner. Check that QEMU can load multiboot ELF images.", color) }
+        return 1
+    }
+    return 0
+}
+
+task native_command(arguments: Text[], color: Boolean) -> Number {
+    when collections.length(arguments) == 0 { native_error("'native' expects a subcommand: build, demo, info or run.", color); return 2 }
+    entity action = arguments[0]
+    entity rest: Text[] = []
+    entity at = 1
+    loop { when at >= collections.length(arguments) { break }; collections.push(rest, arguments[at]); at += 1 }
+    when action == "build" { return native_build_command(rest, color, "i386") }
+    when action == "build64" { return native_build_command(rest, color, "x86_64") }
+    when action == "demo" { return native_demo_command(rest, color, false) }
+    when action == "demo64" { return native_demo_command(rest, color, true) }
+    when action == "info" { return native_info_command(rest, color) }
+    when action == "disasm" { return native_disasm_command(rest, color) }
+    when action == "run" { return native_run_command(rest, color, "i386") }
+    when action == "run64" { return native_run_command(rest, color, "x86_64") }
+    native_error("Native action '" + action + "' is not ported yet.", color)
+    return 2
+}
+
+task run_program(arguments: Text[], color: Boolean) -> Number {
+    when collections.length(arguments) == 0 {
+        cli_fail("'run' expects a file (.mtyx or .mtyxc); anything after it is passed to the program.", color)
+        return 2
+    }
+    entity path = arguments[0]
+    entity program_args: Text[] = []
+    entity i = 1
+    loop {
+        when i >= collections.length(arguments) { break }
+        collections.push(program_args, arguments[i])
+        i += 1
+    }
+    entity loaded = nothing_loaded()
+    when text.ends_with(text.lower(path), ".mtyx") {
+        when not filesystem.exists(path) {
+            entity bag = bag_new(cli_basename(path), "")
+            bag_error(bag, "MTX3001", "Cannot read source file '" + path + "': " + runtime_missing_file_reason(), 1, 1, "Check that the file exists and is readable.", "COMPILER", "")
+            core.write_error(bag_render(bag, color) + "\n")
+            return 1
+        }
+        entity built = compile_text_color(read_source_file(path), cli_basename(path), cli_dirname(path), compiled_at(), color)
+        when not built.ok {
+            when text.length(built.report) > 0 { core.write_error(built.report + "\n") }
+            return 1
+        }
+        loaded = load_bytes(built.bytes)
+    } elsewhen text.ends_with(text.lower(path), ".mtyxc") {
+        when not filesystem.exists(path) {
+            entity bag = bag_new(cli_basename(path), "")
+            bag_error(bag, "MTX3001", "Cannot read bytecode file '" + path + "': " + runtime_missing_file_reason(), 1, 1, "Check that the file exists and is readable.", "LOADER", "")
+            core.write_error(bag_render(bag, color) + "\n")
+            return 1
+        }
+        loaded = load_bytes(filesystem.read_bytes(path))
+    } else {
+        cli_fail("Cannot run '" + path + "': expected a .mtyx or .mtyxc file.", color)
+        return 2
+    }
+    when not loaded.ok {
+        entity bag = bag_new(cli_basename(path), "")
+        bag_error(bag, loaded.code, loaded.message, 1, 1, loaded.suggestion, "LOADER", "")
+        core.write_error(bag_render(bag, color) + "\n")
+        return 1
+    }
+    entity result = execute_image(loaded.image, loaded.meta, program_args, loaded.image.entry, [], [], [])
+    when result.failed {
+        entity note = ""
+        when text.length(result.function_name) > 0 { note = "Function: " + result.function_name }
+        entity bag = bag_new(cli_basename(path), "")
+        bag_error(bag, result.error_code, result.message, result.line, 1, result.suggestion, "RUNTIME", note)
+        core.write_error(bag_render(bag, color) + "\n")
+        return 1
+    }
+    return result.code
+}
+
+# ``--no-color`` is removed from the argument list and turns colour off,
+# wherever it appears - Python's main() does this before dispatch.
+entity raw = system.args()
+entity arguments: Text[] = []
+entity suppress_color = false
+entity walk = 0
+loop {
+    when walk >= collections.length(raw) {
+        break
+    }
+    when raw[walk] == "--no-color" {
+        suppress_color = true
+    } else {
+        collections.push(arguments, raw[walk])
+    }
+    walk += 1
+}
+entity color = color_on() and not suppress_color
+
+when collections.length(arguments) == 0 {
+    display help_text(color)
+    system.exit(0)
+}
+entity rest: Text[] = []
+entity index = 1
+loop {
+    when index >= collections.length(arguments) {
+        break
+    }
+    collections.push(rest, arguments[index])
+    index += 1
+}
+
+when arguments[0] == "help" or arguments[0] == "-h" or arguments[0] == "--help" {
+    display help_text(color)
+    system.exit(0)
+} elsewhen arguments[0] == "version" or arguments[0] == "-v" or arguments[0] == "--version" {
+    display version_text(color)
+    system.exit(0)
+} elsewhen arguments[0] == "build" {
+    system.exit(build(rest, color))
+} elsewhen arguments[0] == "check" {
+    system.exit(check(rest, color))
+} elsewhen arguments[0] == "inspect" {
+    system.exit(inspect(rest, color))
+} elsewhen arguments[0] == "run" {
+    system.exit(run_program(rest, color))
+} elsewhen arguments[0] == "native" {
+    system.exit(native_command(rest, color))
+} elsewhen arguments[0] == "llvm" {
+    when arguments[0] == "llvm" and collections.length(rest) > 0 and (rest[0] == "ir" or rest[0] == "build" or rest[0] == "run" or rest[0] == "info") {
+        entity llvm_args: Text[] = []
+        entity llvm_at = 1
+        loop {
+            when llvm_at >= collections.length(rest) { break }
+            collections.push(llvm_args, rest[llvm_at])
+            llvm_at += 1
+        }
+        when rest[0] == "ir" { system.exit(llvm_ir_command(llvm_args, color)) }
+        when rest[0] == "build" { system.exit(llvm_build_command(llvm_args, color, false)) }
+        when rest[0] == "info" { system.exit(llvm_info_command(llvm_args, color)) }
+        system.exit(llvm_build_command(llvm_args, color, true))
+    }
+    cli_fail("The '" + arguments[0] + "' command is not ported yet.", color)
+    system.exit(2)
+}
+cli_fail("Unknown command '" + arguments[0] + "'.", color)
+core.write_error("\n")
+core.write_error(help_text(color) + "\n")
+system.exit(2)

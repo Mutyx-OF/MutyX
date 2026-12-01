@@ -1,0 +1,54 @@
+# ---------------------------------------------------------------------
+#  bootstrap/includesdump.mtyx - expand file includes and dump the result
+# ---------------------------------------------------------------------
+#  Output per source:
+#    "=== <path>"
+#    the expanded program, as the breadth-first arena dump
+#    "ERR|CODE|line|column"    lexical errors of the root file
+#    "PERR|CODE|line|column"   syntax errors of the root file
+#    "IERR|CODE|line|column"   include errors (cycles, depth, missing files,
+#                              duplicate declarations, and errors inside an
+#                              included file)
+# ---------------------------------------------------------------------
+
+include collections
+include core
+include filesystem
+include system
+include text
+
+include "includes.mtyx"
+include "source.mtyx"
+
+task dump_file(path: Text) {
+    display "=== " + path
+    entity source = read_source_file(path)
+    entity arena = arena_new()
+    entity lex = lexer_tokenize(source)
+    entity parser = parser_new_in(arena, lex.tokens)
+    entity root = p_program(parser)
+
+    entity expander = expander_new(arena)
+    entity expanded = expand_file_includes(expander, root, path, path_dir(path))
+    dump_tree(arena, expanded)
+
+    loop each lex.errors as row {
+        entity parts = text.split(row, "|")
+        display "ERR|" + parts[0] + "|" + parts[1] + "|" + parts[2]
+    }
+    loop each parser.errors as row {
+        entity parts = text.split(row, "|")
+        display "PERR|" + parts[0] + "|" + parts[1] + "|" + parts[2]
+    }
+    loop each expander.errors as row {
+        entity parts = text.split(row, "|")
+        display "IERR|" + parts[0] + "|" + parts[1] + "|" + parts[2]
+    }
+}
+
+entity files = text.split(system.env("MUTYX_INC_FILES"), "\n")
+loop each files as path {
+    when text.length(path) > 0 {
+        dump_file(path)
+    }
+}

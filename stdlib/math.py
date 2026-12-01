@@ -8,6 +8,7 @@ helpers take ``Decimal``.
 from __future__ import annotations
 
 import math as _math
+import struct
 
 from compiler.diagnostics import MTX_MATH_DOMAIN
 from .registry import StdlibError, builtin
@@ -87,3 +88,21 @@ def _round(vm, args):
 @builtin("math", "pi", [], "Decimal")
 def _pi(vm, args):
     return _math.pi
+
+
+@builtin("math", "float_bits", ["Decimal"], "Number")
+def _float_bits(vm, args):
+    """The IEEE-754 double as a signed 64-bit pattern.
+
+    A Decimal constant in bytecode is the eight bytes of its double.  MutyX
+    only widens Number to Decimal and prints six fractional digits, so without
+    this pair a self-hosted code generator could neither write a Decimal
+    constant nor read one back.
+    """
+    return struct.unpack("<q", struct.pack("<d", args[0]))[0]
+
+
+@builtin("math", "bits_float", ["Number"], "Decimal")
+def _bits_float(vm, args):
+    """Inverse of ``math.float_bits``."""
+    return struct.unpack("<d", struct.pack("<q", int(args[0])))[0]

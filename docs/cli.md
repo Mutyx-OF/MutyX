@@ -33,6 +33,27 @@ Accepts either a source file or a bytecode file:
 * `.mtyx` — compiled in memory, then executed. **No** `.mtyxc` is written.
 * `.mtyxc` — loaded and fully verified, then executed.
 
+Everything after the file is the program's own command line, available through
+`system.args()`: it is not parsed as a CLI option, so a program can receive
+`-o` or `--help` unchanged. `--no-color` is the one exception, because the CLI
+removes it from the whole command line as a global option.
+
+```
+$ mutyx run greet.mtyx Ada "two words"
+3
+Hello, Ada
+```
+
+```mutyx
+include collections
+include core
+include system
+
+entity values = system.args()
+display core.to_text(collections.length(values))
+display "Hello, " + values[0]
+```
+
 Only the program's own output is printed.
 
 ```

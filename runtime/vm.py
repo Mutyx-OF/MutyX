@@ -83,7 +83,11 @@ class _DecodedFunction:
     info: FunctionInfo
     code: dict[int, tuple[Op, tuple]]
     next_offset: dict[int, int]
+    #: offset -> (opcode, operands, next offset).  One dict lookup in the
+    #: interpreter loop instead of two plus a function call.
+    steps: dict[int, tuple[Op, tuple, int]]
     start: int
+    end: int
 
 
 class VirtualMachine:
@@ -92,19 +96,27 @@ class VirtualMachine:
         program: BytecodeProgram,
         output: Callable[[str], None] | None = None,
         flush: Callable[[], None] | None = None,
+        error_output: Callable[[str], None] | None = None,
         input_source: Callable[[], str] | None = None,
         gc_threshold: int = DEFAULT_GC_THRESHOLD,
         max_call_depth: int = MAX_CALL_DEPTH,
         max_steps: int | None = None,
+        arguments: list[str] | None = None,
+        decoded_functions: list[_DecodedFunction] | None = None,
     ) -> None:
         self.program = program
         self.write = output if output is not None else sys.stdout.write
+        self.write_error = (
+            error_output if error_output is not None else sys.stderr.write
+        )
         if flush is not None:
             self._flush = flush
         elif output is None:
             self._flush = sys.stdout.flush
         else:
             self._flush = None
+        self._flush_error = None if error_output is not None else sys.stderr.flush
+        self.arguments = list(arguments) if arguments else []
         self._input_source = (
             input_source if input_source is not None else sys.stdin.readline
         )
@@ -121,10 +133,15 @@ class VirtualMachine:
         self.collector = TracingCollector()
         self.heap.set_collector(lambda heap: self.collect_garbage())
 
-        self.constants = [
-            self.heap.alloc_text(value) if isinstance(value, str) else value
-            for value in program.constants
-        ]
+        # Roots must exist before the first allocation: a small gc_threshold
+        # can run a collection while the constant pool is still being built.
+        self.constants: list = []
+        self.stack: list = []
+        self.frames: list[Frame] = []
+        for value in program.constants:
+            self.constants.append(
+                self.heap.alloc_text(value) if isinstance(value, str) else value
+            )
 
         builtin_names = program.metadata.get("builtins", [])
         self.builtins = []
@@ -137,14 +154,24 @@ class VirtualMachine:
                 )
             self.builtins.append(signature)
 
-        self.decoded = self._decode(program)
-        self.stack: list = []
-        self.frames: list[Frame] = []
+        # Guest-task worker VMs execute helper tasks from the same immutable
+        # bytecode image. Reuse its decoded instruction tables instead of
+        # rescanning the whole bootstrap image once per spawned guest task.
+        self.decoded = (
+            decoded_functions
+            if decoded_functions is not None
+            else self._decode(program)
+        )
         self.steps = 0
         self.pc = 0
         self.exit_code = 0
         self.exit_requested = False
         self.error: MutyxRuntimeError | None = None
+        #: Set by ``RET`` when the outermost call finishes; ``call_function``
+        #: reads it to return a spawned task's value to the thread module.
+        self.return_value = None
+        #: Created lazily by the ``threads`` module, closed by ``run``.
+        self.thread_registry = None
 
     # -- program decoding ---------------------------------------------
     @staticmethod
@@ -159,18 +186,58 @@ class VirtualMachine:
             for position, offset in enumerate(offsets):
                 if position + 1 < len(offsets):
                     next_offset[offset] = offsets[position + 1]
+            steps: dict[int, tuple[Op, tuple, int]] = {}
+            for offset in offsets:
+                op, operands = code[offset]
+                # The last instruction (a terminator) keeps its own offset as
+                # "next"; it returns before the value is used.
+                steps[offset] = (op, operands, next_offset.get(offset, offset))
             decoded.append(
                 _DecodedFunction(
                     info=function,
                     code=code,
                     next_offset=next_offset,
+                    steps=steps,
                     start=function.code_offset,
+                    end=offsets[-1] if offsets else function.code_offset,
                 )
             )
         return decoded
 
     # -- public API ----------------------------------------------------
-    def run(self) -> ExecutionResult:
+    def call_function(self, function_index: int, arguments: list):
+        """Run one function on a fresh VM and return its value.
+
+        Used by the ``threads`` module: a worker thread gets its own VM over
+        the same (immutable) bytecode, its own heap, stack and frames.  The
+        caller must pass arguments already allocated on this VM's heap and
+        rooted for the duration of the call.
+        """
+        if self.frames:
+            raise RuntimeError("call_function requires a fresh VM")
+        if not 0 <= function_index < len(self.decoded):
+            raise ValueError(f"no function with index {function_index}")
+        info = self.decoded[function_index].info
+        if len(arguments) != info.arity:
+            raise ValueError(
+                f"'{info.name}' takes {info.arity} argument(s), "
+                f"not {len(arguments)}"
+            )
+        locals_ = list(arguments) + [None] * (info.max_locals - len(arguments))
+        self.frames.append(
+            Frame(
+                function_index=function_index,
+                locals=locals_,
+                stack_base=0,
+                return_pc=None,
+            )
+        )
+        result = self.run(cleanup=False)
+        if result.error is not None:
+            raise result.error
+        return self.return_value
+
+    def run(self, cleanup: bool = True) -> ExecutionResult:
         try:
             self._execute()
             exit_code = self.exit_code
@@ -186,9 +253,17 @@ class VirtualMachine:
             )
             exit_code = 1
         finally:
+            # A VM's own spawned tasks are joined before the VM finishes, so
+            # a program cannot leave worker threads behind.
+            if self.thread_registry is not None:
+                self.thread_registry.close()
             # Modules that own OS resources (networking sockets) free them
             # here, so a program that errors before `close` does not leak.
-            stdlib_registry.shutdown()
+            # A worker VM (call_function) shares its parent's process and must
+            # not run the global cleanup, which would close the parent's
+            # sockets out from under it.
+            if cleanup:
+                stdlib_registry.shutdown()
         return ExecutionResult(
             exit_code=exit_code,
             error=self.error,
@@ -203,6 +278,10 @@ class VirtualMachine:
     def flush_output(self) -> None:
         if self._flush is not None:
             self._flush()
+
+    def flush_error(self) -> None:
+        if self._flush_error is not None:
+            self._flush_error()
 
     def read_line(self) -> str:
         """Read one line of MutyX program input; "" at end of input."""
@@ -219,6 +298,7 @@ class VirtualMachine:
     def collect_garbage(self) -> int:
         freed = self.collector.collect(self.heap, self._live_values())
         self.heap.collections += 1
+        self.heap.after_collection()
         return freed
 
     def _live_values(self):
@@ -258,6 +338,16 @@ class VirtualMachine:
         if isinstance(value, list):
             return self.heap.alloc_list([self._box(item) for item in value])
         return value
+
+    def box(self, value):
+        """Box a native value for storage on the heap.
+
+        Builtins receive their arguments unboxed, so a builtin that writes a
+        value *into* a heap object (``collections.push``) must box it first:
+        an unboxed ``str`` stored in a ``Text[]`` used to break every later
+        operation that needs a real Text (``a + b``, ``text.length(a)``).
+        """
+        return self._box(value)
 
     # -- value formatting ----------------------------------------------
     def format_value(self, value) -> str:
@@ -353,7 +443,18 @@ class VirtualMachine:
     def _add(self, left, right):
         if isinstance(left, TextObject) or isinstance(right, TextObject):
             if isinstance(left, TextObject) and isinstance(right, TextObject):
-                return self.heap.alloc_text(left.value + right.value)
+                # Concatenation is O(1) (a rope node), not a full copy, so
+                # repeated appends stay linear.  Both operands were popped
+                # off the operand stack already; re-root them while the
+                # allocation runs, because it may trigger a collection and
+                # the new node that links them is not reachable yet.
+                stack = self.stack
+                stack.append(left)
+                stack.append(right)
+                try:
+                    return self.heap.concat_text(left, right)
+                finally:
+                    del stack[-2:]
             self._fail(
                 MTX_RUNTIME_TYPE_ERROR,
                 "Text concatenation requires two Text values.",
@@ -492,19 +593,20 @@ class VirtualMachine:
 
     # -- execution -----------------------------------------------------
     def _execute(self) -> None:
-        entry = self.decoded[self.program.entry]
-        self.frames.append(
-            Frame(
-                function_index=self.program.entry,
-                locals=[None] * entry.info.max_locals,
-                stack_base=0,
-                return_pc=None,
+        if not self.frames:
+            entry = self.decoded[self.program.entry]
+            self.frames.append(
+                Frame(
+                    function_index=self.program.entry,
+                    locals=[None] * entry.info.max_locals,
+                    stack_base=0,
+                    return_pc=None,
+                )
             )
-        )
-        pc = entry.start
+        decoded = self.decoded[self.frames[-1].function_index]
+        pc = decoded.start
         stack = self.stack
         frames = self.frames
-
         while True:
             self.steps += 1
             if self.max_steps is not None and self.steps > self.max_steps:
@@ -515,10 +617,14 @@ class VirtualMachine:
                     suggestion="Check for an infinite loop.",
                 )
             self.pc = pc
-            decoded = self.decoded[frames[-1].function_index]
             try:
-                op, operands = decoded.code[pc]
+                op, operands, next_pc = decoded.steps[pc]
             except KeyError:  # pragma: no cover - verifier prevents this
+                if pc > decoded.end:
+                    raise MutyxRuntimeError(
+                        MTX_RUNTIME_TYPE_ERROR,
+                        "Control flow fell off the end of a function.",
+                    ) from None
                 self._fail(
                     MTX_RUNTIME_TYPE_ERROR,
                     f"Program counter {pc} is not an instruction boundary.",
@@ -639,12 +745,12 @@ class VirtualMachine:
 
             elif op is Op.JUMP_IF_FALSE:
                 condition = self._require_bool(stack.pop(), "'when'")
-                pc = operands[0] if not condition else self._next(decoded, pc)
+                pc = operands[0] if not condition else next_pc
                 continue
 
             elif op is Op.JUMP_IF_TRUE:
                 condition = self._require_bool(stack.pop(), "'when'")
-                pc = operands[0] if condition else self._next(decoded, pc)
+                pc = operands[0] if condition else next_pc
                 continue
 
             elif op is Op.CALL:
@@ -664,9 +770,10 @@ class VirtualMachine:
                     locals=list(arguments)
                     + [None] * (callee.info.max_locals - argc),
                     stack_base=len(stack),
-                    return_pc=self._next(decoded, pc),
+                    return_pc=next_pc,
                 )
                 frames.append(new_frame)
+                decoded = callee
                 pc = callee.start
                 continue
 
@@ -674,12 +781,23 @@ class VirtualMachine:
                 builtin_index, argc = operands
                 signature = self.builtins[builtin_index]
                 arguments = stack[len(stack) - argc :] if argc else []
-                if argc:
-                    del stack[len(stack) - argc :]
+                # The arguments stay on the operand stack until the call
+                # returns.  A builtin may allocate (boxing a Text it stores in
+                # a list), and that allocation can trigger a collection, so
+                # the list being mutated has to stay reachable.
                 try:
-                    result = signature.impl(
-                        self, [self._native(argument) for argument in arguments]
-                    )
+                    if (
+                        argc == 1
+                        and signature.qualified_name == "text.length"
+                        and isinstance(arguments[0], TextObject)
+                    ):
+                        # Text.length is O(1) on the rope; passing the native
+                        # str would flatten it just to count its characters.
+                        result = arguments[0].length
+                    else:
+                        result = signature.impl(
+                            self, [self._native(argument) for argument in arguments]
+                        )
                 except stdlib_registry.StdlibError as exc:
                     self._fail(exc.code, exc.message)
                     return
@@ -691,6 +809,8 @@ class VirtualMachine:
                     return
                 if self.exit_requested:
                     raise _ExitRequested(self.exit_code)
+                if argc:
+                    del stack[len(stack) - argc :]
                 if signature.returns != "Void":
                     if result is None:
                         self._fail(
@@ -705,9 +825,11 @@ class VirtualMachine:
                 value = stack.pop() if returns_value else None
                 del stack[finished.stack_base :]
                 if not frames:
+                    self.return_value = value
                     return
                 if returns_value:
                     stack.append(value)
+                decoded = self.decoded[frames[-1].function_index]
                 pc = finished.return_pc
                 continue
 
@@ -854,18 +976,7 @@ class VirtualMachine:
                     MTX_RUNTIME_TYPE_ERROR, f"Unsupported opcode {op.name}."
                 )
 
-            pc = self._next(decoded, pc)
-
-    @staticmethod
-    def _next(decoded: _DecodedFunction, pc: int) -> int:
-        try:
-            return decoded.next_offset[pc]
-        except KeyError:  # pragma: no cover - verifier prevents this
-            raise MutyxRuntimeError(
-                MTX_RUNTIME_TYPE_ERROR,
-                "Control flow fell off the end of a function.",
-            ) from None
-
+            pc = next_pc
 
 def run_program(
     program: BytecodeProgram,

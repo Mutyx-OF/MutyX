@@ -1,0 +1,58 @@
+# Small, verified port of systems.backend.encoder.CodeBuffer.
+# The caller owns the Number[] byte buffer, matching CodeBuffer's append API.
+include collections
+include core
+include text
+
+task systems_encoder_byte(value: Number, what: Text) -> Number {
+    core.assert(value >= 0 and value <= 255, what + " must fit in one byte (0..255), got " + core.to_text(value) + ".")
+    return value
+}
+
+task systems_encoder_mov_al_imm8(code: Number[], value: Number) -> Void {
+    collections.push(code, 176)
+    collections.push(code, systems_encoder_byte(value, "mov al immediate"))
+}
+
+task systems_encoder_out_imm8_al(code: Number[], port: Number) -> Void {
+    collections.push(code, 230)
+    collections.push(code, systems_encoder_byte(port, "out port"))
+}
+
+task systems_encoder_cli(code: Number[]) -> Void {
+    collections.push(code, 250)
+}
+
+task systems_encoder_hlt(code: Number[]) -> Void {
+    collections.push(code, 244)
+}
+
+task systems_encoder_jmp_self(code: Number[]) -> Void {
+    collections.push(code, 235)
+    collections.push(code, 254)
+}
+
+task systems_encoder_halt_forever(code: Number[]) -> Void {
+    systems_encoder_cli(code)
+    systems_encoder_hlt(code)
+    systems_encoder_jmp_self(code)
+}
+
+task systems_encoder_write_debug_text(code: Number[], value: Text) -> Void {
+    entity index = 0
+    loop text.length(value) {
+        entity codepoint = text.code_at(value, index)
+        core.assert(codepoint <= 127, "The bootstrap debug writer only supports ASCII text.")
+        systems_encoder_mov_al_imm8(code, codepoint)
+        systems_encoder_out_imm8_al(code, 233)
+        index += 1
+    }
+}
+
+task systems_bootstrap_code() -> Number[] {
+    entity code: Number[] = []
+    entity banner = "MUTYX NATIVE\nArchitecture: x86_64\nFreestanding bootstrap\nSystems mode: hand-encoded demo; use 'native build' for .mtyx source\n"
+    systems_encoder_write_debug_text(code, banner)
+    systems_encoder_halt_forever(code)
+    return code
+}

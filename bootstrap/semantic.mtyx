@@ -1,0 +1,262 @@
+# ---------------------------------------------------------------------
+#  bootstrap/semantic.mtyx - semantic analysis, pass 1
+# ---------------------------------------------------------------------
+#  The first half of compiler/semantic.py, and the half everything else
+#  depends on:
+#
+#    * collect structure declarations and their field types
+#    * collect task signatures (so any task can call any other)
+#    * resolve type names, including Name[] and MTX2001 for unknown types
+#    * duplicate names: MTX2007 (structure/task/parameter), MTX2012 (field)
+#    * resolve `include module` against the standard library: MTX2003
+#
+#  Declarations are walked in ONE pass, in source order, exactly like the
+#  Python analyser: a task may only name a structure declared before it.
+#
+#  Pass 2 - scopes, slots, statement checks, expression typing, call
+#  resolution and the AST annotations codegen reads - lives in
+#  bootstrap/analyze.mtyx, which includes this file for the pass-1 results.
+#
+#  Suggestions use a plain fallback instead of difflib's nearest match: the
+#  harness compares code, line and column, and reproducing difflib's
+#  cutoff-0.6 ranking would add a text library for no gain.
+# ---------------------------------------------------------------------
+
+include collections
+include core
+include text
+
+include "ast.mtyx"
+include "types.mtyx"
+
+structure FieldType {
+    name: Text,
+    ty: Type
+}
+
+structure StructureInfo {
+    decl: Number,
+    name: Text,
+    fields: FieldType[]
+}
+
+structure TaskInfo {
+    decl: Number,
+    name: Text,
+    function_index: Number,
+    param_names: Text[],
+    param_types: Type[],
+    return_type: Type,
+    max_locals: Number
+}
+
+structure Analyzer {
+    arena: Arena,
+    structures: StructureInfo[],
+    tasks: TaskInfo[],
+    included: Text[],
+    errors: Text[]
+}
+
+task analyzer_new(arena: Arena) -> Analyzer {
+    entity structures: StructureInfo[] = []
+    entity tasks: TaskInfo[] = []
+    entity included: Text[] = []
+    entity errors: Text[] = []
+    return Analyzer(arena, structures, tasks, included, errors)
+}
+
+task sem_error(analyzer: Analyzer, node_index: Number, code: Text, message: Text, suggestion: Text) {
+    entity node = analyzer.arena.nodes[node_index]
+    entity row = code + "|" + core.to_text(node.line) + "|" + core.to_text(node.column) + "|" + message + "|" + suggestion
+    collections.push(analyzer.errors, row)
+}
+
+# -- lookups -----------------------------------------------------------
+
+task find_structure(analyzer: Analyzer, name: Text) -> Number {
+    entity index = 0
+    loop collections.length(analyzer.structures) {
+        when analyzer.structures[index].name == name {
+            return index
+        }
+        index += 1
+    }
+    return -1
+}
+
+task find_task(analyzer: Analyzer, name: Text) -> Number {
+    entity index = 0
+    loop collections.length(analyzer.tasks) {
+        when analyzer.tasks[index].name == name {
+            return index
+        }
+        index += 1
+    }
+    return -1
+}
+
+task list_has(values: Text[], wanted: Text) -> Boolean {
+    loop each values as value {
+        when value == wanted {
+            return true
+        }
+    }
+    return false
+}
+
+#: The modules ``stdlib/registry.py`` registers, in its sorted order.
+task module_exists(name: Text) -> Boolean {
+    when name == "collections" {
+        return true
+    } elsewhen name == "core" {
+        return true
+    } elsewhen name == "filesystem" {
+        return true
+    } elsewhen name == "graphics3d" {
+        return true
+    } elsewhen name == "math" {
+        return true
+    } elsewhen name == "networking" {
+        return true
+    } elsewhen name == "random" {
+        return true
+    } elsewhen name == "system" {
+        return true
+    } elsewhen name == "text" {
+        return true
+    } elsewhen name == "threads" {
+        return true
+    } elsewhen name == "time" {
+        return true
+    }
+    return name == "window"
+}
+
+# -- type resolution ---------------------------------------------------
+
+task resolve_type_name(analyzer: Analyzer, name: Text, node_index: Number) -> Type {
+    when text.ends_with(name, "[]") {
+        entity base_name = text.slice(name, 0, text.length(name) - 2)
+        when text.ends_with(base_name, "[]") {
+            sem_error(analyzer, node_index, "MTX2001", "Nested list types are not supported in MutyX 0.3.", "Use a single 'Name[]' element type.")
+            return type_error()
+        }
+        entity base = resolve_type_name(analyzer, base_name, node_index)
+        when is_error_type(base) {
+            return type_error()
+        }
+        when is_void_type(base) or is_any_type(base) {
+            sem_error(analyzer, node_index, "MTX2001", "'" + base.name + "' cannot be a list element type.", "Use Number, Decimal, Text, Boolean or a structure.")
+            return type_error()
+        }
+        return list_type(base)
+    }
+
+    entity builtin = builtin_type(name)
+    when text.length(builtin.name) > 0 {
+        return builtin
+    }
+    when find_structure(analyzer, name) >= 0 {
+        return structure_type(name)
+    }
+    sem_error(analyzer, node_index, "MTX2001", "Unknown type '" + name + "'.", "Known types: Number, Decimal, Text, Boolean, Void, a structure, or Name[].")
+    return type_error()
+}
+
+# -- pass 1: declarations ----------------------------------------------
+
+task collect_structure(analyzer: Analyzer, node_index: Number) {
+    entity node = analyzer.arena.nodes[node_index]
+    entity name = node.s1
+    when text.length(builtin_type(name).name) > 0 or find_structure(analyzer, name) >= 0 {
+        sem_error(analyzer, node_index, "MTX2007", "Type '" + name + "' is already declared.", "Choose a different structure name.")
+    } else {
+        entity fields: FieldType[] = []
+        entity seen: Text[] = []
+        loop each node.many as field_index {
+            entity field = analyzer.arena.nodes[field_index]
+            when list_has(seen, field.s1) {
+                sem_error(analyzer, field_index, "MTX2012", "Structure '" + name + "' already declares a field '" + field.s1 + "'.", "")
+            } else {
+                collections.push(seen, field.s1)
+                entity field_type = resolve_type_name(analyzer, field.s2, field_index)
+                collections.push(fields, FieldType(field.s1, field_type))
+            }
+        }
+        collections.push(analyzer.structures, StructureInfo(node_index, name, fields))
+    }
+}
+
+task collect_task(analyzer: Analyzer, node_index: Number) {
+    entity node = analyzer.arena.nodes[node_index]
+    entity name = node.s1
+    when find_task(analyzer, name) >= 0 {
+        sem_error(analyzer, node_index, "MTX2007", "Task '" + name + "' is already declared.", "Give each task a unique name; overloading is planned.")
+    } else {
+        entity return_type = type_void()
+        when node.f1 {
+            return_type = resolve_type_name(analyzer, node.s2, node_index)
+            when is_any_type(return_type) {
+                sem_error(analyzer, node_index, "MTX2001", "'Any' cannot be used as a task return type.", "Return a concrete type or omit the return type for Void.")
+                return_type = type_error()
+            }
+        }
+        entity names: Text[] = []
+        entity types: Type[] = []
+        loop each node.many as param_index {
+            entity param = analyzer.arena.nodes[param_index]
+            when list_has(names, param.s1) {
+                sem_error(analyzer, param_index, "MTX2007", "Duplicate parameter '" + param.s1 + "' in task '" + name + "'.", "")
+            }
+            collections.push(names, param.s1)
+            entity param_type = resolve_type_name(analyzer, param.s2, param_index)
+            when is_void_type(param_type) {
+                sem_error(analyzer, param_index, "MTX2001", "Parameter '" + param.s1 + "' cannot have type Void.", "Use a value type such as Number, Decimal, Text or Boolean.")
+                param_type = type_error()
+            }
+            when is_any_type(param_type) {
+                sem_error(analyzer, param_index, "MTX2001", "Parameter '" + param.s1 + "' cannot have type Any.", "")
+                param_type = type_error()
+            }
+            collections.push(types, param_type)
+        }
+        entity index = collections.length(analyzer.tasks) + 1
+        analyzer.arena.nodes[node_index].function_index = index
+        collections.push(analyzer.tasks, TaskInfo(node_index, name, index, names, types, return_type, 0))
+    }
+}
+
+# -- pass 1: module includes -------------------------------------------
+
+task handle_includes(analyzer: Analyzer, statements: Number[]) {
+    loop each statements as node_index {
+        entity node = analyzer.arena.nodes[node_index]
+        when node.kind == "IncludeStmt" {
+            entity module = node.s1
+            when not list_has(analyzer.included, module) {
+                when module_exists(module) {
+                    collections.push(analyzer.included, module)
+                } else {
+                    sem_error(analyzer, node_index, "MTX2003", "Unknown standard library module '" + module + "'.", "Available modules: collections, core, filesystem, graphics3d, math, networking, random, system, text, threads, time, window.")
+                }
+            }
+        }
+    }
+}
+
+# -- driver ------------------------------------------------------------
+
+#: One pass over the statements, in source order, as semantic.py does.
+task analyze_pass1(analyzer: Analyzer, root: Number) {
+    entity statements = analyzer.arena.nodes[root].many
+    loop each statements as node_index {
+        entity kind = analyzer.arena.nodes[node_index].kind
+        when kind == "StructureDecl" {
+            collect_structure(analyzer, node_index)
+        } elsewhen kind == "TaskDecl" {
+            collect_task(analyzer, node_index)
+        }
+    }
+    handle_includes(analyzer, statements)
+}

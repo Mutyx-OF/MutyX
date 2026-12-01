@@ -1,0 +1,11 @@
+include text
+
+# Allocation churn: 100 000 short-lived Texts through upper(to_text(i)).
+entity total = 0
+entity i = 0
+loop 100000 {
+    entity t = text.upper(core.to_text(i))
+    total += text.length(t)
+    i += 1
+}
+display total

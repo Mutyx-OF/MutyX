@@ -1,0 +1,70 @@
+# LLVM compiler discovery, matching compiler/llvm/toolchain.py.
+include collections
+include system
+include filesystem
+include text
+include "paths.mtyx"
+
+task llvm_discovery_join(directory: Text, name: Text) -> Text {
+    when system.os() == "Windows" {
+        entity suffix = text.replace(name, "/", "\\")
+        when text.ends_with(directory, "\\") or text.ends_with(directory, "/") { return directory + suffix }
+        return directory + "\\" + suffix
+    }
+    return path_join(directory, name)
+}
+
+task llvm_candidates() -> Text[] {
+    entity candidates: Text[] = []
+    entity override = system.env("MUTYX_CLANG")
+    when text.length(override) > 0 { collections.push(candidates, override) }
+    entity search_path = system.env("PATH")
+    entity separator = ":"
+    entity executable = "clang"
+    when system.os() == "Windows" {
+        separator = ";"
+        executable = "clang.exe"
+    }
+    entity entries = text.split(search_path, separator)
+    entity path_index = 0
+    loop {
+        when path_index >= collections.length(entries) { break }
+        entity entry = entries[path_index]
+        when system.os() == "Windows" {
+            when text.ends_with(entry, "/") or text.ends_with(entry, "\\") {
+                collections.push(candidates, entry + executable)
+            } else {
+                when text.length(entry) == 0 {
+                    collections.push(candidates, executable)
+                } else {
+                    collections.push(candidates, entry + "\\" + executable)
+                }
+            }
+        } else {
+            collections.push(candidates, path_join(entry, executable))
+        }
+        path_index += 1
+    }
+    entity base = system.env("ProgramFiles")
+    when text.length(base) > 0 { collections.push(candidates, llvm_discovery_join(base, "LLVM/bin/clang.exe")) }
+    base = system.env("ProgramFiles(x86)")
+    when text.length(base) > 0 { collections.push(candidates, llvm_discovery_join(base, "LLVM/bin/clang.exe")) }
+    collections.push(candidates, "C:\\msys64\\clang64\\bin\\clang.exe")
+    collections.push(candidates, "C:\\msys64\\ucrt64\\bin\\clang.exe")
+    collections.push(candidates, "C:\\msys64\\mingw64\\bin\\clang.exe")
+    collections.push(candidates, "/usr/bin/clang")
+    collections.push(candidates, "/usr/local/bin/clang")
+    return candidates
+}
+
+task llvm_discover_installed() -> Text {
+    entity candidates = llvm_candidates()
+    entity i = 0
+    loop {
+        when i >= collections.length(candidates) { break }
+        entity candidate = candidates[i]
+        when filesystem.exists(candidate) and not filesystem.is_directory(candidate) { return candidate }
+        i += 1
+    }
+    return ""
+}

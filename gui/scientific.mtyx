@@ -1,0 +1,456 @@
+# ---------------------------------------------------------------------
+#  GUI - scientific.mtyx: a scientific calculator in a real window
+# ---------------------------------------------------------------------
+#      python mutyx.py run gui/scientific.mtyx
+#      python mutyx.py llvm build gui/scientific.mtyx -o build/scicalc.exe --gui
+#
+#  An expression calculator, not an immediate-execution one: digits, operators
+#  and function keys build a visible expression, the second line shows the
+#  live result, and "=" commits it.  The evaluator lives in scimath.mtyx and
+#  is written in MutyX, including sin/cos/tan/asin/acos/atan, ln/log, exp,
+#  sqrt, powers and factorial.
+#
+#  Features:
+#    * DEG/RAD toggle (all trigonometry respects it)
+#    * INV turns sin/cos/tan into asin/acos/atan
+#    * pi, e, x², √, ^, !, % and parentheses
+#    * live preview of the result, amber display on an error
+#    * keyboard: digits, . + - * / ( ) ^ % !, enter = =, backspace = DEL,
+#      c = C, arrows walk the keypad, space presses the highlighted key
+#    * borderless translucent window; the title bar drags, the red dot closes
+#
+#  Headless: MUTYX_WINDOW_KEYS="2,+,3,*,4,enter" with MUTYX_WINDOW_FRAMES=20
+#  feeds keystrokes without a window and prints a state summary at the end.
+# ---------------------------------------------------------------------
+
+include collections
+include core
+include math
+include system
+include text
+include time
+include window
+
+include "scimath.mtyx"
+include "widgets.mtyx"
+
+structure Sci {
+    entry: Text        # the expression being typed
+    preview: Text      # live result, or the committed result after "="
+    error: Text        # message from the last "=", "" otherwise
+    degrees: Boolean   # true = DEG, false = RAD
+    inverse: Boolean   # sin/cos/tan keys insert asin/acos/atan
+    fresh: Boolean     # the next typed token starts from the result
+    row: Number
+    column: Number
+}
+
+task sci_new() -> Sci {
+    return Sci("", "0", "", true, false, true, 3, 0)
+}
+
+task sci_clear(calc: Sci) {
+    calc.entry = ""
+    calc.preview = "0"
+    calc.error = ""
+    calc.fresh = true
+    return
+}
+
+task sci_refresh(calc: Sci) {
+    when calc.entry == "" {
+        calc.preview = "0"
+        return
+    }
+    entity result = sci_evaluate(calc.entry, calc.degrees)
+    when result.error != "" {
+        calc.preview = ""
+    } else {
+        calc.preview = sci_format(result.value)
+    }
+    return
+}
+
+#: Typing a digit or a function after "=" starts a new expression.
+task sci_insert(calc: Sci, piece: Text) {
+    when calc.fresh {
+        calc.entry = ""
+        calc.error = ""
+        calc.fresh = false
+    }
+    when text.length(calc.entry) < 64 {
+        calc.entry = calc.entry + piece
+    }
+    sci_refresh(calc)
+    return
+}
+
+#: Typing an operator after "=" continues from the committed result.
+task sci_continue(calc: Sci, piece: Text) {
+    calc.error = ""
+    calc.fresh = false
+    when text.length(calc.entry) < 64 {
+        calc.entry = calc.entry + piece
+    }
+    sci_refresh(calc)
+    return
+}
+
+task sci_delete(calc: Sci) {
+    entity length = text.length(calc.entry)
+    when calc.fresh {
+        calc.entry = ""
+        calc.fresh = false
+    } elsewhen length > 0 {
+        calc.entry = text.slice(calc.entry, 0, length - 1)
+    }
+    calc.error = ""
+    sci_refresh(calc)
+    return
+}
+
+task sci_equals(calc: Sci) {
+    when calc.entry == "" {
+        return
+    }
+    entity result = sci_evaluate(calc.entry, calc.degrees)
+    when result.error != "" {
+        calc.error = result.error
+        calc.preview = ""
+        calc.fresh = true
+        return
+    }
+    entity shown = sci_format(result.value)
+    calc.entry = shown
+    calc.preview = shown
+    calc.error = ""
+    calc.fresh = true
+    return
+}
+
+task sci_press(calc: Sci, label: Text) {
+    when label == "C" {
+        sci_clear(calc)
+        return
+    }
+    when label == "DEL" {
+        sci_delete(calc)
+        return
+    }
+    when label == "=" {
+        sci_equals(calc)
+        return
+    }
+    when label == "DEG" {
+        calc.degrees = not calc.degrees
+        sci_refresh(calc)
+        return
+    }
+    when label == "INV" {
+        calc.inverse = not calc.inverse
+        return
+    }
+    when label == "π" {
+        sci_insert(calc, "pi")
+        return
+    }
+    when label == "e" {
+        sci_insert(calc, "e")
+        return
+    }
+    when label == "x²" {
+        sci_insert(calc, "^2")
+        return
+    }
+    when label == "√" {
+        sci_insert(calc, "sqrt(")
+        return
+    }
+    when label == "sin" or label == "cos" or label == "tan" {
+        when calc.inverse {
+            sci_insert(calc, "a" + label + "(")
+        } else {
+            sci_insert(calc, label + "(")
+        }
+        return
+    }
+    when label == "ln" or label == "log" {
+        sci_insert(calc, label + "(")
+        return
+    }
+    when label == "+" or label == "-" or label == "*" or label == "/" {
+        sci_continue(calc, label)
+        return
+    }
+    when label == "^" or label == "%" or label == "!" {
+        sci_continue(calc, label)
+        return
+    }
+    sci_insert(calc, label)
+    return
+}
+
+task sci_line(calc: Sci) -> Text {
+    when calc.entry == "" {
+        return "0"
+    }
+    return calc.entry
+}
+
+#: The second display line: the error, or the live result when it says
+#: something the expression line does not already say.
+task sci_second(calc: Sci) -> Text {
+    when calc.error != "" {
+        return calc.error
+    }
+    when calc.preview == "" {
+        return ""
+    }
+    when calc.preview == calc.entry {
+        return ""
+    }
+    return "= " + calc.preview
+}
+
+task sci_mode(calc: Sci) -> Text {
+    entity label = "DEG"
+    when not calc.degrees {
+        label = "RAD"
+    }
+    when calc.inverse {
+        label = label + "  INV"
+    }
+    return label
+}
+
+task sci_index(calc: Sci) -> Number {
+    entity index = calc.row * 5 + calc.column
+    when index > 33 {
+        return 33
+    }
+    return index
+}
+
+task sci_move(calc: Sci, direction: Text) {
+    when direction == "left" and calc.column > 0 {
+        calc.column = calc.column - 1
+    } elsewhen direction == "right" and calc.column < 4 {
+        calc.column = calc.column + 1
+    } elsewhen direction == "up" and calc.row > 0 {
+        calc.row = calc.row - 1
+    } elsewhen direction == "down" and calc.row < 6 {
+        calc.row = calc.row + 1
+    }
+    when calc.row == 6 and calc.column > 3 {
+        calc.column = 3
+    }
+    return
+}
+
+#: Keyboard characters that are also keypad labels.
+task key_label(key: Text) -> Text {
+    when text.length(key) == 1 {
+        entity code = text.code_at(key, 0)
+        when code >= 48 and code <= 57 {
+            return key
+        }
+        when key == "+" or key == "-" or key == "*" or key == "/" {
+            return key
+        }
+        when key == "(" or key == ")" or key == "^" or key == "%" or key == "!" {
+            return key
+        }
+        when key == "." {
+            return key
+        }
+    }
+    when key == "c" {
+        return "C"
+    }
+    return ""
+}
+
+# -- the window ---------------------------------------------------------
+
+window.opacity(90)
+window.frameless(14, theme_card())
+entity canvas = canvas_open("MUTYX SCIENTIFIC", 380, 600)
+
+entity form = form_new("SCIENTIFIC")
+entity calc = sci_new()
+
+# Row by row: modes, trigonometry, powers, then a conventional digit pad.
+add_button(form, "DEG")
+add_button(form, "INV")
+add_button(form, "π")
+add_button(form, "e")
+add_button(form, "C")
+
+add_button(form, "sin")
+add_button(form, "cos")
+add_button(form, "tan")
+add_button(form, "ln")
+add_button(form, "log")
+
+add_button(form, "x²")
+add_button(form, "√")
+add_operator_button(form, "^")
+add_operator_button(form, "!")
+add_operator_button(form, "%")
+
+add_button(form, "7")
+add_button(form, "8")
+add_button(form, "9")
+add_operator_button(form, "/")
+add_operator_button(form, "(")
+
+add_button(form, "4")
+add_button(form, "5")
+add_button(form, "6")
+add_operator_button(form, "*")
+add_operator_button(form, ")")
+
+add_button(form, "1")
+add_button(form, "2")
+add_button(form, "3")
+add_operator_button(form, "-")
+add_button(form, "DEL")
+
+add_button(form, "0")
+add_button(form, ".")
+add_operator_button(form, "+")
+entity equals_index = add_primary_button(form, "=")
+
+entity widgets = form.widgets
+entity cell_width = 60
+entity cell_height = 46
+entity gap = 8
+entity grid_x = 24
+entity grid_y = 176
+
+entity key_index = 0
+loop 34 {
+    entity row = math.floor(key_index / 5)
+    entity column = key_index % 5
+    widgets[key_index].x = grid_x + column * (cell_width + gap)
+    widgets[key_index].y = grid_y + row * (cell_height + gap)
+    widgets[key_index].w = cell_width
+    widgets[key_index].h = cell_height
+    key_index = key_index + 1
+}
+
+# "=" spans the last two columns.
+widgets[equals_index].x = grid_x + 3 * (cell_width + gap)
+widgets[equals_index].w = cell_width * 2 + gap
+
+focus_set(form, sci_index(calc))
+
+entity frame_budget = 1
+when window.visible() {
+    frame_budget = 1000000
+}
+entity frames_env = system.env("MUTYX_WINDOW_FRAMES")
+when frames_env != "" {
+    frame_budget = core.to_number(frames_env)
+}
+
+entity frames = 0
+entity running = true
+
+loop {
+    when not running {
+        break
+    }
+    when frames >= frame_budget {
+        break
+    }
+    when window.closed() {
+        break
+    }
+
+    canvas_begin(canvas)
+    form.status = calc.error
+    hover_set(form, canvas.mouse_x, canvas.mouse_y)
+
+    draw_panel(form, canvas, 0, 0, canvas.width, canvas.height)
+
+    # Display: a rounded well, the mode indicators, the expression on the
+    # right of the first line and the live result on the second.
+    round_rect(24, 64, 332, 96, 12, theme_field())
+    outline_round(24, 64, 332, 96, 12, theme_field_edge())
+    draw_text(38, 74, sci_mode(calc), 11, 600, theme_muted())
+
+    entity shown = sci_line(calc)
+    entity ink = theme_text()
+    when calc.error != "" {
+        ink = theme_warning()
+    }
+    draw_text_right(32, 88, 316, shown, 22, 600, ink)
+    draw_text_right(32, 128, 316, sci_second(calc), 13, 400, theme_muted())
+
+    draw_controls(form, canvas)
+    canvas_present(canvas)
+
+    entity event = window.event()
+    when event == "click" {
+        canvas_begin(canvas)
+        entity index = pick(form, canvas.mouse_x, canvas.mouse_y)
+        entity on_dot = canvas.mouse_x >= 18 and canvas.mouse_x < 30
+        on_dot = on_dot and canvas.mouse_y >= 17
+        on_dot = on_dot and canvas.mouse_y < 29
+        when canvas.mouse_y < 45 {
+            when on_dot {
+                running = false
+            } else {
+                window.drag()
+            }
+            event = ""
+        } elsewhen index >= 0 {
+            focus_set(form, index)
+            sci_press(calc, widgets[index].label)
+            calc.row = 6
+            calc.column = 0
+            when index < 30 {
+                calc.row = math.floor(index / 5)
+                calc.column = index % 5
+            } elsewhen index < 34 {
+                calc.row = 6
+                calc.column = index - 30
+            }
+            event = ""
+        }
+    }
+    when event != "" {
+        when event == "escape" {
+            running = false
+        } elsewhen event == "up" or event == "down" or event == "left" or event == "right" {
+            sci_move(calc, event)
+            focus_set(form, sci_index(calc))
+        } elsewhen event == "enter" {
+            sci_press(calc, "=")
+        } elsewhen event == "space" {
+            sci_press(calc, widgets[sci_index(calc)].label)
+        } elsewhen event == "backspace" {
+            sci_press(calc, "DEL")
+        } else {
+            entity label = key_label(event)
+            when label != "" {
+                sci_press(calc, label)
+            }
+        }
+    }
+
+    when window.visible() {
+        time.sleep(16)
+    }
+    frames = frames + 1
+}
+
+window.close()
+
+display ""
+display "EXPR=" + calc.entry
+display "RESULT=" + calc.preview
+display "ERROR=" + calc.error
+display "MODE=" + sci_mode(calc)
+display "FRAMES=" + core.to_text(frames)

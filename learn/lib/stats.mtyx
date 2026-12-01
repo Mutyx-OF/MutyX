@@ -1,0 +1,31 @@
+# A library file for lesson 6.
+#
+# Including this file shares its structures and tasks. The code at the bottom
+# is this file's own program: it only runs when this file is compiled directly.
+
+include math
+
+structure Stats {
+    count: Number,
+    total: Decimal,
+    mean: Decimal
+}
+
+task stats_of(values: Number[]) -> Stats {
+    entity total = 0.0
+    entity count = 0
+
+    loop each values as v {
+        total = total + v          # Number widens to Decimal here
+        count = count + 1
+    }
+
+    entity mean = 0.0
+    when count > 0 {
+        mean = total / count
+    }
+
+    return Stats(count, total, mean)
+}
+
+display "stats self-test: mean = " + core.to_text(stats_of([1, 2, 3]).mean)

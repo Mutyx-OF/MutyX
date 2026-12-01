@@ -1,0 +1,10 @@
+include text
+
+# 200 000 single-character appends: the original quadratic Text benchmark.
+entity s = ""
+loop 200000 {
+    s = s + "x"
+}
+display text.length(s)
+display text.code_at(s, 12345)
+display text.char_at(s, 199999)

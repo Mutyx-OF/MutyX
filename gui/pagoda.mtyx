@@ -1,0 +1,581 @@
+# Native OpenGL voxel garden. Run with: python mutyx.py run gui/pagoda.mtyx
+include collections
+include core
+include math
+include system
+include time
+include window
+include graphics3d
+
+structure Voxel {
+    x: Number,
+    y: Number,
+    z: Number,
+    size: Number,
+    colour: Number
+}
+
+structure Petal {
+    x: Number,
+    y: Number,
+    z: Number,
+    drift: Number,
+    phase: Number
+}
+
+task add_voxel(scene: Voxel[], x: Number, y: Number, z: Number, size: Number, colour: Number) {
+    collections.push(scene, Voxel(x, y, z, size, colour))
+    return
+}
+
+task add_box(scene: Voxel[], x: Number, y: Number, z: Number, width: Number, height: Number, depth: Number, size: Number, colour: Number) {
+    entity start_x = -math.floor((width - 1) / 2.0)
+    entity start_y = -math.floor((height - 1) / 2.0)
+    entity start_z = -math.floor((depth - 1) / 2.0)
+    entity ix = 0
+    loop width {
+        entity iy = 0
+        loop height {
+            entity iz = 0
+            loop depth {
+                add_voxel(scene, x + start_x + ix, y + start_y + iy, z + start_z + iz, size, colour)
+                iz += 1
+            }
+            iy += 1
+        }
+        ix += 1
+    }
+    return
+}
+
+task add_terrain(scene: Voxel[]) {
+    entity x = -14
+    loop 15 {
+        entity z = -12
+        loop 13 {
+            entity ellipse = x * x * 144 + z * z * 196
+            when ellipse <= 196 * 144 {
+                entity pond = x >= 6 and x <= 14 and z >= -2 and z <= 6
+                when not pond {
+                    entity grass = 5602123
+                    when (x + z) % 4 == 0 { grass = 6457423 }
+                    when (x - z) % 5 == 0 { grass = 5009480 }
+                    add_voxel(scene, x, 0, z, 2, grass)
+                }
+                when ellipse > 196 * 144 * 68 / 100 {
+                    add_voxel(scene, x, -1, z, 2, 6708048)
+                    when ellipse > 196 * 144 * 84 / 100 {
+                        add_voxel(scene, x, -2, z, 2, 4935242)
+                        add_voxel(scene, x, -3, z, 2, 3489602)
+                    }
+                }
+            }
+            z += 2
+        }
+        x += 2
+    }
+    # Moss ledges break the cliff line into natural, layered voxel shelves.
+    entity ledge = -12
+    loop 7 {
+        add_voxel(scene, ledge, -1, -11, 2, 6648922)
+        add_voxel(scene, ledge + 1, -2, 11, 2, 5135178)
+        ledge += 4
+    }
+    return
+}
+
+task add_pagoda(scene: Voxel[]) {
+    # Raised pale-stone plinth and the dark timber step under the first story.
+    add_box(scene, 0, 0, -5, 7, 1, 7, 2, 7829100)
+    add_box(scene, 0, 1, -5, 5, 1, 5, 2, 3813415)
+    entity floor = 0
+    entity base_y = 2
+    loop 5 {
+        entity radius = 4 - floor
+        when radius < 1 { radius = 1 }
+        entity front_z = -5 + radius
+        entity back_z = -5 - radius
+        entity dark = 3482911
+        entity vermilion = 10367016
+        when floor == 0 { radius = 4; front_z = -1; back_z = -9 }
+        when floor == 1 { radius = 3; front_z = -2; back_z = -8 }
+        when floor == 2 { radius = 3; front_z = -2; back_z = -8 }
+        when floor == 3 { radius = 2; front_z = -3; back_z = -7 }
+        when floor == 4 { radius = 1; front_z = -4; back_z = -6 }
+        entity level = base_y + floor * 7
+        # Verandah beam and corner posts.
+        add_box(scene, 0, level, -5, radius * 2 + 1, 1, radius * 2 + 1, 1, dark)
+        entity yy = 0
+        loop 3 {
+            add_voxel(scene, -radius, level + yy + 1, front_z, 1, 4858141)
+            add_voxel(scene, radius, level + yy + 1, front_z, 1, 4858141)
+            add_voxel(scene, -radius, level + yy + 1, back_z, 1, 4858141)
+            add_voxel(scene, radius, level + yy + 1, back_z, 1, 4858141)
+            yy += 1
+        }
+        # Crimson panels on four walls, leaving the ground-floor doorway open.
+        entity wall_x = -radius + 1
+        loop math.max(1, radius * 2 - 1) {
+            when not (floor == 0 and wall_x >= -1 and wall_x <= 1) {
+                add_voxel(scene, wall_x, level + 1, front_z, 1, vermilion)
+                add_voxel(scene, wall_x, level + 2, front_z, 1, 9185573)
+            }
+            add_voxel(scene, wall_x, level + 1, back_z, 1, 8727077)
+            add_voxel(scene, wall_x, level + 2, back_z, 1, vermilion)
+            wall_x += 1
+        }
+        entity wall_z = back_z + 1
+        loop math.max(1, radius * 2 - 1) {
+            add_voxel(scene, -radius, level + 1, wall_z, 1, 9185573)
+            add_voxel(scene, -radius, level + 2, wall_z, 1, vermilion)
+            add_voxel(scene, radius, level + 1, wall_z, 1, vermilion)
+            add_voxel(scene, radius, level + 2, wall_z, 1, 9185573)
+            wall_z += 1
+        }
+        # Dark horizontal lintels and repeated window lattice.
+        add_box(scene, 0, level + 3, front_z, radius * 2 + 1, 1, 1, 1, 4467746)
+        entity lattice = -radius + 1
+        loop math.max(1, radius * 2 - 1) {
+            when lattice % 2 == 0 {
+                add_voxel(scene, lattice, level + 2, front_z - 1, 1, 3680546)
+            }
+            lattice += 1
+        }
+        # Five broad, layered roofs with upturned gold-tipped eaves.
+        entity roof_radius = 6 - floor
+        when floor == 1 { roof_radius = 5 }
+        when floor == 2 { roof_radius = 4 }
+        when floor == 3 { roof_radius = 3 }
+        when floor == 4 { roof_radius = 2 }
+        entity layer = 0
+        loop 3 {
+            entity half = roof_radius - layer * 2
+            when half < 1 { half = 1 }
+            entity roof_x = -half
+            loop half + 1 {
+                entity roof_z = -half
+                loop half + 1 {
+                    entity tile_colour = 2707280
+                    when (roof_x + roof_z + floor) % 4 == 0 { tile_colour = 3234906 }
+                    when layer == 0 and (roof_x == -half or roof_x == half or roof_z == -half or roof_z == half) { tile_colour = 3888464 }
+                    add_voxel(scene, roof_x, level + 4 + layer, -5 + roof_z, 2, tile_colour)
+                    when layer == 0 and (roof_x == -half or roof_x == half or roof_z == -half or roof_z == half) {
+                        when (roof_x + roof_z) % 2 == 0 { add_voxel(scene, roof_x, level + 5, -5 + roof_z, 1, 12950090) }
+                    }
+                    roof_z += 2
+                }
+                roof_x += 2
+            }
+            layer += 1
+        }
+        # Amber corner jewels and four hanging lanterns per story.
+        entity corner = -roof_radius
+        loop 2 {
+            entity other = -roof_radius
+            loop 2 {
+                add_voxel(scene, corner, level + 5, -5 + other, 1, 13805135)
+                add_voxel(scene, corner, level + 4, -5 + other, 1, 15775820)
+                add_voxel(scene, corner, level + 3, -5 + other, 1, 16305260)
+                add_voxel(scene, corner, level + 2, -5 + other, 1, 12155694)
+                other = roof_radius
+            }
+            corner = roof_radius
+        }
+        base_y += 0
+        floor += 1
+    }
+    # Deep entry, glowing threshold and the stone-to-wood staircase.
+    add_voxel(scene, -1, 3, -1, 1, 2235417)
+    add_voxel(scene, 0, 3, -1, 1, 2235417)
+    add_voxel(scene, 1, 3, -1, 1, 2235417)
+    add_voxel(scene, 0, 2, 0, 1, 16099140)
+    entity step = 0
+    loop 8 {
+        entity width = 5
+        entity height = math.floor(step / 2.0)
+        add_box(scene, 0, height, 2 + step, width, 1, 1, 1, 7432538)
+        add_voxel(scene, -3, height + 1, 2 + step, 1, 5256488)
+        add_voxel(scene, 3, height + 1, 2 + step, 1, 5256488)
+        step += 1
+    }
+    # Tall gilded sorin with stacked rings and a needle finial.
+    add_voxel(scene, 0, 36, -5, 2, 11895093)
+    add_voxel(scene, 0, 37, -5, 1, 13870670)
+    add_voxel(scene, 0, 38, -5, 1, 14925156)
+    add_voxel(scene, 0, 39, -5, 1, 13870670)
+    add_voxel(scene, 0, 40, -5, 1, 15256442)
+    add_voxel(scene, 0, 41, -5, 1, 15915418)
+    return
+}
+
+task draw_lanterns() {
+    # Hang a pair of warm glass lanterns beneath each story's front eave.
+    # These are drawn outside the cached model so their amber cores can glow
+    # independently in night mode.
+    entity floor = 0
+    loop 5 {
+        entity radius = 4 - floor
+        entity front_z = -5 + radius
+        when floor == 0 { radius = 4; front_z = -1 }
+        when floor == 1 { radius = 3; front_z = -2 }
+        when floor == 2 { radius = 3; front_z = -2 }
+        when floor == 3 { radius = 2; front_z = -3 }
+        when floor == 4 { radius = 1; front_z = -4 }
+        entity level = 2 + floor * 7
+        graphics3d.cube(-radius, level + 3, front_z + 1, 1, 4467746)
+        graphics3d.cube(-radius, level + 2, front_z + 1, 1, 16305260)
+        graphics3d.cube(radius, level + 3, front_z + 1, 1, 4467746)
+        graphics3d.cube(radius, level + 2, front_z + 1, 1, 16305260)
+        floor += 1
+    }
+    return
+}
+
+task add_torii_and_path(scene: Voxel[]) {
+    # Vermilion gate beyond the stairs.
+    add_box(scene, -4, 3, 14, 1, 7, 1, 1, 11483180)
+    add_box(scene, 4, 3, 14, 1, 7, 1, 1, 11483180)
+    add_box(scene, 0, 7, 14, 11, 1, 1, 1, 12077365)
+    add_box(scene, 0, 6, 14, 7, 1, 1, 1, 9318440)
+    add_box(scene, 0, 5, 14, 6, 1, 1, 1, 12671036)
+    # A stepping-stone path laid through lanterns.
+    entity z = 7
+    loop 8 {
+        add_voxel(scene, 0, 0, z, 1, 9275515)
+        when z % 2 == 0 { add_voxel(scene, -2, 0, z, 1, 7829358) }
+        z += 1
+    }
+    entity lantern_z = 8
+    loop 4 {
+        add_box(scene, -5, 1, lantern_z, 1, 2, 1, 1, 7828842)
+        add_box(scene, -5, 3, lantern_z, 2, 1, 2, 1, 5592655)
+        add_voxel(scene, -5, 2, lantern_z, 1, 15906909)
+        add_box(scene, 5, 1, lantern_z, 1, 2, 1, 1, 7828842)
+        add_box(scene, 5, 3, lantern_z, 2, 1, 2, 1, 5592655)
+        add_voxel(scene, 5, 2, lantern_z, 1, 15906909)
+        lantern_z += 2
+    }
+    return
+}
+
+task add_pond_and_bridge(scene: Voxel[]) {
+    # Clear teal koi pond with a stepped stone rim.
+    entity x = 6
+    loop 5 {
+        entity z = -2
+        loop 5 {
+            add_voxel(scene, x, -1, z, 2, 3768195)
+            when (x + z) % 4 == 0 { add_voxel(scene, x, -1, z, 1, 5610647) }
+            z += 2
+        }
+        x += 2
+    }
+    entity rim_x = 5
+    loop 6 {
+        add_voxel(scene, rim_x, 0, -3, 2, 7829356)
+        add_voxel(scene, rim_x, 0, 7, 2, 7829356)
+        rim_x += 2
+    }
+    entity rim_z = -1
+    loop 5 {
+        add_voxel(scene, 5, 0, rim_z, 2, 7829356)
+        add_voxel(scene, 15, 0, rim_z, 2, 7829356)
+        rim_z += 2
+    }
+    # Arched red bridge crossing east-west over the water.
+    entity plank_x = 6
+    loop 9 {
+        entity arch = 3 - math.floor(math.abs(plank_x - 10) / 2.0)
+        when arch < 1 { arch = 1 }
+        add_voxel(scene, plank_x, arch, 2, 1, 11025198)
+        add_voxel(scene, plank_x, arch, 3, 1, 12142390)
+        when plank_x % 2 == 0 {
+            add_voxel(scene, plank_x, arch + 1, 1, 1, 11025198)
+            add_voxel(scene, plank_x, arch + 1, 4, 1, 11025198)
+        }
+        plank_x += 1
+    }
+    add_voxel(scene, 8, 4, 1, 1, 14000972)
+    add_voxel(scene, 12, 4, 4, 1, 14000972)
+    # Lily pads, blossoms and a handful of orange-white koi.
+    add_voxel(scene, 7, 0, 0, 2, 5146451)
+    add_voxel(scene, 7, 1, 0, 1, 15304612)
+    add_voxel(scene, 13, 0, 5, 2, 5671766)
+    add_voxel(scene, 10, 0, -1, 2, 4881232)
+    add_voxel(scene, 11, 0, 1, 1, 16115396)
+    add_voxel(scene, 12, 0, 1, 1, 14249278)
+    add_voxel(scene, 8, 0, 4, 1, 16773332)
+    add_voxel(scene, 9, 0, 4, 1, 14051391)
+    return
+}
+
+task add_sakura(scene: Voxel[], x: Number, z: Number, height: Number) {
+    entity branch = 0
+    loop height {
+        entity bend = math.floor(branch / 3.0) % 2
+        add_voxel(scene, x + bend, branch, z, 1, 6636339)
+        when branch > 3 {
+            when branch % 2 == 0 { add_voxel(scene, x - 1, branch, z, 1, 6899508) }
+            when branch % 3 == 0 { add_voxel(scene, x + 1, branch - 1, z + 1, 1, 7950395) }
+        }
+        branch += 1
+    }
+    entity canopy_y = height - 1
+    entity dx = -3
+    loop 7 {
+        entity dz = -3
+        loop 7 {
+            entity distance = dx * dx + dz * dz
+            when distance <= 10 and not (distance == 10 and (dx + dz) % 2 != 0) {
+                entity blossom = 15245752
+                when (dx + dz) % 3 == 0 { blossom = 15908560 }
+                when distance >= 8 { blossom = 14255782 }
+                add_voxel(scene, x + dx, canopy_y, z + dz, 1, blossom)
+                when distance < 4 and (dx + dz) % 2 == 0 { add_voxel(scene, x + dx, canopy_y + 1, z + dz, 1, 16041942) }
+            }
+            dz += 1
+        }
+        dx += 1
+    }
+    return
+}
+
+task add_pine(scene: Voxel[], x: Number, z: Number, height: Number) {
+    entity trunk_y = 0
+    loop height {
+        add_voxel(scene, x, trunk_y, z, 1, 5914671)
+        trunk_y += 1
+    }
+    entity tier = 0
+    loop 4 {
+        entity half = 3 - tier
+        entity dy = 0
+        loop 3 {
+            entity dx = -half
+            loop half * 2 + 1 {
+                entity dz = -half
+                loop half * 2 + 1 {
+                    when math.abs(dx) + math.abs(dz) <= half * 2 {
+                        entity pine = 2445115
+                        when (dx + dz + tier) % 3 == 0 { pine = 3304266 }
+                        add_voxel(scene, x + dx, height - 3 + tier * 2 + dy, z + dz, 1, pine)
+                    }
+                    dz += 1
+                }
+                dx += 1
+            }
+            dy += 1
+        }
+        tier += 1
+    }
+    return
+}
+
+task add_bamboo(scene: Voxel[], x: Number, z: Number) {
+    entity stalk = 0
+    loop 9 {
+        entity colour = 5012036
+        when stalk % 3 == 0 { colour = 9021273 }
+        add_voxel(scene, x, stalk, z, 1, colour)
+        when stalk % 3 == 0 {
+            add_voxel(scene, x - 1, stalk, z, 1, 7312720)
+            add_voxel(scene, x + 1, stalk + 1, z, 1, 7576403)
+        }
+        stalk += 1
+    }
+    return
+}
+
+task add_garden(scene: Voxel[]) {
+    add_sakura(scene, -12, -7, 8)
+    add_sakura(scene, 12, -9, 9)
+    add_sakura(scene, -12, 8, 7)
+    add_pine(scene, 13, 8, 9)
+    add_pine(scene, -9, 2, 8)
+    add_pine(scene, 8, -12, 8)
+    add_bamboo(scene, 14, 0)
+    add_bamboo(scene, 14, 1)
+    add_bamboo(scene, 13, 2)
+    # Mossy shrubs and fern-like stepped foliage.
+    entity shrub_x = -8
+    loop 5 {
+        add_voxel(scene, shrub_x, 1, 4, 2, 4155463)
+        add_voxel(scene, shrub_x + 1, 2, 4, 1, 6260561)
+        add_voxel(scene, shrub_x, 2, 5, 1, 4945228)
+        shrub_x += 3
+    }
+    return
+}
+
+task build_scene(scene: Voxel[]) {
+    add_terrain(scene)
+    add_pond_and_bridge(scene)
+    add_garden(scene)
+    add_pagoda(scene)
+    add_torii_and_path(scene)
+    return
+}
+
+task update_petals(petals: Petal[], frames: Number) {
+    entity index = 0
+    loop each petals as petal {
+        petal.y -= 1
+        petal.x += petal.drift
+        petal.z += math.floor((index % 3 - 1) / 2.0)
+        petal.phase += 1
+        when petal.y < 1 {
+            petal.x = (index * 7 % 25) - 12
+            petal.y = 16 + (index * 11 % 15)
+            petal.z = (index * 5 % 25) - 12
+            petal.drift = (index % 3) - 1
+        }
+        index += 1
+    }
+    return
+}
+
+task make_petals() -> Petal[] {
+    entity petals: Petal[] = []
+    entity index = 0
+    loop 32 {
+        collections.push(petals, Petal((index * 7 % 25) - 12, 4 + (index * 9 % 26), (index * 5 % 25) - 12, (index % 3) - 1, index))
+        index += 1
+    }
+    return petals
+}
+
+entity scene: Voxel[] = []
+build_scene(scene)
+entity petals = make_petals()
+
+# Build a retained OpenGL display list once: every voxel is a real six-face
+# cube. The runtime supplies a depth buffer, perspective projection and light.
+window.open("MUTYX / PAGODA GARDEN | Arrows orbit | +/- zoom | 1-3 light", 1150, 740)
+graphics3d.open()
+graphics3d.begin_model()
+loop each scene as voxel {
+    graphics3d.cube(voxel.x, voxel.y, voxel.z, voxel.size, voxel.colour)
+}
+graphics3d.end_model()
+
+entity yaw = 28
+entity pitch = 23
+entity distance = 78
+entity target_x = 0
+entity target_y = 14
+entity target_z = 0
+entity lighting = 1
+entity initial_mode = system.env("MUTYX_PAGODA_MODE")
+when initial_mode == "day" { lighting = 0 }
+elsewhen initial_mode == "night" { lighting = 2 }
+entity dragging = false
+entity last_mouse_x = 0
+entity last_mouse_y = 0
+entity frame_budget = 1
+when window.visible() { frame_budget = 1000000 }
+entity frames_text = system.env("MUTYX_WINDOW_FRAMES")
+when frames_text != "" { frame_budget = core.to_number(frames_text) }
+entity frames = 0
+entity running = true
+
+loop {
+    when not running or frames >= frame_budget or window.closed() { break }
+    graphics3d.begin_frame(lighting)
+    graphics3d.camera(target_x, target_y, target_z, yaw, pitch, distance)
+    graphics3d.draw_model()
+    draw_lanterns()
+
+    # Small petals remain dynamic while the garden's voxel geometry stays cached.
+    update_petals(petals, frames)
+    loop each petals as petal {
+        graphics3d.cube(petal.x, petal.y, petal.z, 1, 16106192)
+    }
+    # OpenGL HUD: flat labels are composited after the depth-tested scene.
+    graphics3d.hud_box(22, 18, 390, 94, 1583147)
+    graphics3d.hud_text(42, 42, "MUTYX / KYOTO GARDEN", 14072450)
+    graphics3d.hud_text(42, 67, "FIVE-STORY PAGODA", 16050645)
+    graphics3d.hud_text(42, 95, "ARROWS ORBIT  |  WASD PAN  |  +/- ZOOM", 11122605)
+    graphics3d.hud_box(785, 18, 343, 76, 1583147)
+    graphics3d.hud_text(802, 39, "LIGHTING  |  CLICK OR PRESS 1-3", 14072450)
+    entity day_button = 3162175
+    entity sunset_button = 3162175
+    entity night_button = 3162175
+    when lighting == 0 { day_button = 11766609 }
+    when lighting == 1 { sunset_button = 11766609 }
+    when lighting == 2 { night_button = 11766609 }
+    graphics3d.hud_box(802, 49, 91, 30, day_button)
+    graphics3d.hud_box(901, 49, 91, 30, sunset_button)
+    graphics3d.hud_box(1000, 49, 91, 30, night_button)
+    graphics3d.hud_text(823, 70, "DAY", 16050645)
+    graphics3d.hud_text(912, 70, "SUNSET", 16050645)
+    graphics3d.hud_text(1026, 70, "NIGHT", 16050645)
+    graphics3d.hud_box(22, 636, 330, 82, 1583147)
+    graphics3d.hud_text(42, 664, "CAMERA  |  USE ARROW KEYS", 14072450)
+    graphics3d.hud_text(42, 693, "WASD PAN   + ZOOM   - ZOOM", 11122605)
+    graphics3d.hud_box(824, 636, 304, 82, 1583147)
+    graphics3d.hud_text(844, 664, "GARDEN NOTES", 14072450)
+    graphics3d.hud_text(844, 693, core.to_text(collections.length(scene)) + " REAL CUBES", 16050645)
+    graphics3d.present()
+
+    entity event = window.event()
+    when event == "click" {
+        entity mx = window.mouse_x()
+        entity my = window.mouse_y()
+        dragging = true
+        last_mouse_x = mx
+        last_mouse_y = my
+        when my >= 49 and my <= 80 {
+            when mx >= 802 and mx <= 893 {
+                lighting = 0
+                dragging = false
+            }
+            elsewhen mx >= 901 and mx <= 992 {
+                lighting = 1
+                dragging = false
+            }
+            elsewhen mx >= 1000 and mx <= 1091 {
+                lighting = 2
+                dragging = false
+            }
+        }
+    } elsewhen event == "release" {
+        when dragging {
+            entity mx = window.mouse_x()
+            entity my = window.mouse_y()
+            entity dx = mx - last_mouse_x
+            entity dy = my - last_mouse_y
+            yaw += dx
+            pitch = math.min(65, math.max(5, pitch + dy))
+        }
+        dragging = false
+    }
+    elsewhen event == "wheelup" { distance = math.max(42, distance - 4) }
+    elsewhen event == "wheeldown" { distance = math.min(125, distance + 4) }
+    elsewhen event == "left" { yaw -= 5 }
+    elsewhen event == "right" { yaw += 5 }
+    elsewhen event == "up" { pitch = math.min(65, pitch + 3) }
+    elsewhen event == "down" { pitch = math.max(5, pitch - 3) }
+    elsewhen event == "+" { distance = math.max(42, distance - 3) }
+    elsewhen event == "-" { distance = math.min(125, distance + 3) }
+    elsewhen event == "w" { target_y += 1 }
+    elsewhen event == "s" { target_y -= 1 }
+    elsewhen event == "a" { target_x -= 1 }
+    elsewhen event == "d" { target_x += 1 }
+    elsewhen event == "1" { lighting = 0 }
+    elsewhen event == "2" { lighting = 1 }
+    elsewhen event == "3" { lighting = 2 }
+    elsewhen event == "escape" { running = false }
+    when dragging and event == "" {
+        entity mx = window.mouse_x()
+        entity my = window.mouse_y()
+        entity dx = mx - last_mouse_x
+        entity dy = my - last_mouse_y
+        yaw += dx
+        pitch = math.min(65, math.max(5, pitch + dy))
+        last_mouse_x = mx
+        last_mouse_y = my
+    }
+    when window.visible() { time.sleep(16) }
+    frames += 1
+}
+window.close()

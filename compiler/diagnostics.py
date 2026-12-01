@@ -44,6 +44,7 @@ MTX_UNEXPECTED_EOF = "MTX1011"
 MTX_INVALID_ASSIGNMENT_TARGET = "MTX1012"
 MTX_INCLUDE_CYCLE = "MTX1013"
 MTX_INCLUDE_DEPTH = "MTX1014"
+MTX_SOURCE_TOO_COMPLEX = "MTX1015"
 
 # Semantic / type system (2xxx)
 MTX_UNKNOWN_TYPE = "MTX2001"
@@ -286,12 +287,18 @@ class DiagnosticBag:
             raise CompilerError(self)
 
     # -- output -------------------------------------------------------
+    #: A source line longer than this is not echoed under the diagnostic.
+    #: A 10,000-character line of nested parentheses would bury the message it
+    #: is supposed to illustrate.
+    MAX_QUOTED_LINE = 200
+
     def _source_line(self, line: int) -> str | None:
         if not self.source:
             return None
         lines = self.source.splitlines()
         if 1 <= line <= len(lines):
-            return lines[line - 1]
+            text = lines[line - 1]
+            return None if len(text) > self.MAX_QUOTED_LINE else text
         return None
 
     def render(self, color: bool | None = None) -> str:

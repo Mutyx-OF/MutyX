@@ -1,0 +1,125 @@
+# ---------------------------------------------------------------------
+#  bootstrap/paths.mtyx - '/'-separated path helpers for the CLI port
+# ---------------------------------------------------------------------
+#  The port has no abspath/dirname and its include resolver splits on '/', so
+#  the CLI works in that spelling too.  These helpers are POSIX semantics
+#  (Python's posixpath), not the host's os.path: on Windows a backslash is an
+#  ordinary character, and the CLI converts host paths at its boundary.
+#
+#       os.path.dirname            -> path_dir
+#       os.path.basename           -> path_base
+#       os.path.splitext(p)[0]     -> path_stem
+#       os.path.splitext(p)[1]     -> path_extension
+#       os.path.splitext(p)[0]+e   -> path_with_extension
+#       os.path.join(a, b)         -> path_join
+#
+#  tests/test_paths_port.py compares every one of them with posixpath over a
+#  corpus of edge spellings (root, trailing separators, dotfiles, parent
+#  segments, backslashes, unicode).
+# ---------------------------------------------------------------------
+
+include text
+
+#: Index of the last *character* in *path*, or -1.
+task path_last_char(path: Text, character: Text) -> Number {
+    entity index = text.length(path) - 1
+    loop {
+        when index < 0 {
+            break
+        }
+        when text.char_at(path, index) == character {
+            return index
+        }
+        index -= 1
+    }
+    return -1
+}
+
+#: ``posixpath.dirname``: everything before the last separator, without its
+#: trailing separators (but "/" and "//" stay as they are).
+task path_dir(path: Text) -> Text {
+    entity slash = path_last_char(path, "/")
+    entity head = text.slice(path, 0, slash + 1)
+    entity size = text.length(head)
+    when size == 0 {
+        return ""
+    }
+    entity index = 0
+    entity separators_only = true
+    loop size {
+        when text.char_at(head, index) != "/" {
+            separators_only = false
+        }
+        index += 1
+    }
+    when separators_only {
+        return head
+    }
+    entity end = size
+    loop {
+        when end <= 0 {
+            break
+        }
+        when text.char_at(head, end - 1) != "/" {
+            break
+        }
+        end -= 1
+    }
+    return text.slice(head, 0, end)
+}
+
+#: ``posixpath.basename``: everything after the last separator.
+task path_base(path: Text) -> Text {
+    entity slash = path_last_char(path, "/")
+    return text.slice(path, slash + 1, text.length(path))
+}
+
+#: ``posixpath.splitext(path)[0]``: the path without its extension.  A leading
+#: dot is part of the name, so ".mtyx" has no extension and "a.b.mtyx" keeps
+#: "a.b".
+task path_stem(path: Text) -> Text {
+    when text.length(path) == 0 {
+        return ""
+    }
+    entity slash = path_last_char(path, "/")
+    entity dot = path_last_char(path, ".")
+    when dot > slash {
+        entity index = slash + 1
+        loop {
+            when index >= dot {
+                break
+            }
+            when text.char_at(path, index) != "." {
+                return text.slice(path, 0, dot)
+            }
+            index += 1
+        }
+    }
+    return path
+}
+
+#: ``posixpath.splitext(path)[1]``: the extension including its dot, or "".
+task path_extension(path: Text) -> Text {
+    entity stem = path_stem(path)
+    return text.slice(path, text.length(stem), text.length(path))
+}
+
+#: ``posixpath.splitext(path)[0] + extension``: the bytecode output path.
+task path_with_extension(path: Text, extension: Text) -> Text {
+    return path_stem(path) + extension
+}
+
+#: ``posixpath.join(left, right)``: an absolute right operand wins, one
+#: trailing separator is inserted otherwise.
+task path_join(left: Text, right: Text) -> Text {
+    when text.starts_with(right, "/") {
+        return right
+    }
+    when text.length(left) == 0 {
+        return right
+    }
+    when text.ends_with(left, "/") {
+        return left + right
+    }
+    return left + "/" + right
+}

@@ -1,0 +1,422 @@
+# Typed LLVM function lowering helpers used by the MutyX AST backend.
+# Type mapping, frame slots, boxing, checked arithmetic and guards are kept
+# in parity with compiler/llvm/backend.py and its textual IR builder.
+include collections
+include core
+include math
+include "types.mtyx"
+include "llvm_builder.mtyx"
+
+structure LlvmCodegen {
+    module: LlvmModule,
+    current_function: Number[],
+    max_locals: Number[],
+    fail_keys: Text[],
+    fail_blocks: Number[],
+    error: Text[]
+}
+
+structure LlvmValue {
+    value: Text,
+    ty: Type
+}
+
+task llvm_codegen_new(module: LlvmModule) -> LlvmCodegen {
+    return LlvmCodegen(module, [-1], [1], [], [], [""])
+}
+
+task llvm_codegen_ir_type(ty: Type) -> Text {
+    when ty.kind == "number" { return "i64" }
+    when ty.kind == "decimal" { return "double" }
+    when ty.kind == "boolean" { return "i1" }
+    when ty.kind == "text" or ty.kind == "list" or ty.kind == "struct" { return "ptr" }
+    when ty.kind == "void" { return "void" }
+    return ""
+}
+
+task llvm_codegen_begin(codegen: LlvmCodegen, name: Text, return_type: Type, parameters: Text[], max_locals: Number) {
+    entity errors = codegen.error
+    errors[0] = ""
+    entity ir_return = llvm_codegen_ir_type(return_type)
+    when text.length(ir_return) == 0 {
+        entity errors = codegen.error
+        errors[0] = "The LLVM back end cannot represent the type " + return_type.name + " yet."
+        return
+    }
+    entity function_index = llvm_module_function(codegen.module, name, ir_return, parameters)
+    entity current = codegen.current_function
+    current[0] = function_index
+    entity slots = codegen.max_locals
+    slots[0] = math.max(1, max_locals)
+    llvm_codegen_emit(codegen, "%locals = alloca [" + core.to_text(slots[0]) + " x i64], align 8")
+}
+
+task llvm_codegen_emit(codegen: LlvmCodegen, instruction: Text) {
+    llvm_function_emit(codegen.module.functions[codegen.current_function[0]], instruction)
+}
+
+task llvm_codegen_new_block(codegen: LlvmCodegen, hint: Text) -> Number {
+    return llvm_function_new_block(codegen.module.functions[codegen.current_function[0]], hint)
+}
+
+task llvm_codegen_start_block(codegen: LlvmCodegen, block: Number) {
+    llvm_function_start(codegen.module.functions[codegen.current_function[0]], block)
+}
+
+task llvm_codegen_terminate(codegen: LlvmCodegen, instruction: Text) {
+    llvm_function_terminate(codegen.module.functions[codegen.current_function[0]], instruction)
+}
+
+task llvm_codegen_call_runtime(codegen: LlvmCodegen, return_type: Text, name: Text, arguments: Text[]) -> Text {
+    entity parameter_types: Text[] = []
+    loop each arguments as argument {
+        entity space = text.index_of(argument, " ")
+        when space < 0 { collections.push(parameter_types, argument) }
+        else { collections.push(parameter_types, text.slice(argument, 0, space)) }
+    }
+    llvm_module_declare(codegen.module, return_type, name, parameter_types)
+    entity joined = collections.join(arguments, ", ")
+    when return_type == "void" {
+        llvm_codegen_emit(codegen, "call void @" + name + "(" + joined + ")")
+        return ""
+    }
+    entity result = llvm_codegen_temp(codegen)
+    llvm_codegen_emit(codegen, result + " = call " + return_type + " @" + name + "(" + joined + ")")
+    return result
+}
+
+task llvm_codegen_runtime_boolean(codegen: LlvmCodegen, name: Text, arguments: Text[]) -> Text {
+    entity raw = llvm_codegen_call_runtime(codegen, "i32", name, arguments)
+    entity result = llvm_codegen_temp(codegen)
+    llvm_codegen_emit(codegen, result + " = icmp ne i32 " + raw + ", 0")
+    return result
+}
+
+task llvm_codegen_temp(codegen: LlvmCodegen) -> Text {
+    return llvm_function_temp(codegen.module.functions[codegen.current_function[0]])
+}
+
+task llvm_codegen_fail_block(codegen: LlvmCodegen, key: Text, runtime_function: Text) -> Number {
+    entity scoped_key = core.to_text(codegen.current_function[0]) + "|" + key
+    entity at = 0
+    loop each codegen.fail_keys as existing {
+        when existing == scoped_key { return codegen.fail_blocks[at] }
+        at += 1
+    }
+    entity function_index = codegen.current_function[0]
+    entity function = codegen.module.functions[function_index]
+    entity previous = function.current[0]
+    entity block = llvm_codegen_new_block(codegen, key + ".fail")
+    collections.push(codegen.fail_keys, scoped_key)
+    collections.push(codegen.fail_blocks, block)
+    llvm_module_declare(codegen.module, "void", runtime_function, [])
+    llvm_codegen_start_block(codegen, block)
+    llvm_codegen_emit(codegen, "call void @" + runtime_function + "()")
+    llvm_codegen_terminate(codegen, "unreachable")
+    llvm_codegen_start_block(codegen, previous)
+    return block
+}
+
+task llvm_codegen_checked_int(codegen: LlvmCodegen, intrinsic: Text, left: Text, right: Text) -> Text {
+    entity fail = llvm_codegen_fail_block(codegen, "overflow", "mutyx_panic_overflow")
+    entity intrinsic_name = "llvm." + intrinsic + ".with.overflow.i64"
+    llvm_module_declare(codegen.module, "{ i64, i1 }", intrinsic_name, ["i64", "i64"])
+    entity pair = llvm_codegen_temp(codegen)
+    llvm_codegen_emit(codegen, pair + " = call { i64, i1 } @" + intrinsic_name + "(i64 " + left + ", i64 " + right + ")")
+    entity value = llvm_codegen_temp(codegen)
+    llvm_codegen_emit(codegen, value + " = extractvalue { i64, i1 } " + pair + ", 0")
+    entity overflow = llvm_codegen_temp(codegen)
+    llvm_codegen_emit(codegen, overflow + " = extractvalue { i64, i1 } " + pair + ", 1")
+    entity ok = llvm_codegen_new_block(codegen, "arith.ok")
+    entity function = codegen.module.functions[codegen.current_function[0]]
+    entity fail_label = function.block_labels[fail]
+    entity ok_label = function.block_labels[ok]
+    llvm_codegen_terminate(codegen, "br i1 " + overflow + ", label %" + fail_label + ", label %" + ok_label)
+    llvm_codegen_start_block(codegen, ok)
+    return value
+}
+
+task llvm_codegen_guard(codegen: LlvmCodegen, key: Text, runtime_function: Text, predicate: Text) {
+    entity fail = llvm_codegen_fail_block(codegen, key, runtime_function)
+    entity block_hint = key
+    when key == "divzero" { block_hint = "div" }
+    entity ok = llvm_codegen_new_block(codegen, block_hint + ".ok")
+    entity condition = llvm_codegen_temp(codegen)
+    llvm_codegen_emit(codegen, condition + " = " + predicate)
+    entity function = codegen.module.functions[codegen.current_function[0]]
+    llvm_codegen_terminate(codegen, "br i1 " + condition + ", label %" + function.block_labels[fail] + ", label %" + function.block_labels[ok])
+    llvm_codegen_start_block(codegen, ok)
+}
+
+task llvm_codegen_guard_shift(codegen: LlvmCodegen, count: Text) {
+    llvm_codegen_guard(codegen, "shift", "mutyx_panic_shift", "icmp ugt i64 " + count + ", 63")
+}
+
+task llvm_codegen_guard_zero_integer(codegen: LlvmCodegen, value: Text) {
+    llvm_codegen_guard(codegen, "divzero", "mutyx_panic_divzero", "icmp eq i64 " + value + ", 0")
+}
+
+task llvm_codegen_guard_negative_decimal(codegen: LlvmCodegen, value: Text) {
+    llvm_codegen_guard(codegen, "sqrt", "mutyx_panic_sqrt", "fcmp olt double " + value + ", 0.0")
+}
+
+task llvm_codegen_guard_zero_decimal(codegen: LlvmCodegen, value: Text) {
+    llvm_codegen_guard(codegen, "divzero", "mutyx_panic_divzero", "fcmp oeq double " + value + ", 0.0")
+}
+
+task llvm_codegen_bitwise_op(codegen: LlvmCodegen, op: Text, left: Text, right: Text) -> Text {
+    when op == "<<" or op == ">>" { llvm_codegen_guard_shift(codegen, right) }
+    entity instruction = ""
+    when op == "<<" { instruction = "shl" }
+    elsewhen op == ">>" { instruction = "ashr" }
+    elsewhen op == "&" { instruction = "and" }
+    elsewhen op == "|" { instruction = "or" }
+    elsewhen op == "^" { instruction = "xor" }
+    else {
+        entity errors = codegen.error
+        errors[0] = "Operator '" + op + "' is not implemented."
+        return ""
+    }
+    entity result = llvm_codegen_temp(codegen)
+    llvm_codegen_emit(codegen, result + " = " + instruction + " i64 " + left + ", " + right)
+    return result
+}
+
+task llvm_codegen_integer_mod(codegen: LlvmCodegen, left: Text, right: Text) -> Text {
+    entity zero = llvm_codegen_new_block(codegen, "mod.zero")
+    entity compute = llvm_codegen_new_block(codegen, "mod.compute")
+    entity adjust = llvm_codegen_new_block(codegen, "mod.adjust")
+    entity end = llvm_codegen_new_block(codegen, "mod.end")
+    entity minus_one = llvm_codegen_temp(codegen)
+    llvm_codegen_emit(codegen, minus_one + " = icmp eq i64 " + right + ", -1")
+    entity function = codegen.module.functions[codegen.current_function[0]]
+    llvm_codegen_terminate(codegen, "br i1 " + minus_one + ", label %" + function.block_labels[zero] + ", label %" + function.block_labels[compute])
+    llvm_codegen_start_block(codegen, zero)
+    llvm_codegen_terminate(codegen, "br label %" + function.block_labels[end])
+    llvm_codegen_start_block(codegen, compute)
+    entity remainder = llvm_codegen_temp(codegen)
+    llvm_codegen_emit(codegen, remainder + " = srem i64 " + left + ", " + right)
+    entity nonzero = llvm_codegen_temp(codegen)
+    llvm_codegen_emit(codegen, nonzero + " = icmp ne i64 " + remainder + ", 0")
+    entity remainder_negative = llvm_codegen_temp(codegen)
+    llvm_codegen_emit(codegen, remainder_negative + " = icmp slt i64 " + remainder + ", 0")
+    entity divisor_negative = llvm_codegen_temp(codegen)
+    llvm_codegen_emit(codegen, divisor_negative + " = icmp slt i64 " + right + ", 0")
+    entity opposite = llvm_codegen_temp(codegen)
+    llvm_codegen_emit(codegen, opposite + " = icmp ne i1 " + remainder_negative + ", " + divisor_negative)
+    entity needs_adjust = llvm_codegen_temp(codegen)
+    llvm_codegen_emit(codegen, needs_adjust + " = and i1 " + nonzero + ", " + opposite)
+    llvm_codegen_terminate(codegen, "br i1 " + needs_adjust + ", label %" + function.block_labels[adjust] + ", label %" + function.block_labels[end])
+    llvm_codegen_start_block(codegen, adjust)
+    entity floored = llvm_codegen_temp(codegen)
+    llvm_codegen_emit(codegen, floored + " = add i64 " + remainder + ", " + right)
+    llvm_codegen_terminate(codegen, "br label %" + function.block_labels[end])
+    llvm_codegen_start_block(codegen, end)
+    entity result = llvm_codegen_temp(codegen)
+    llvm_codegen_emit(codegen, result + " = phi i64 [ 0, %" + function.block_labels[zero] + " ], [ " + remainder + ", %" + function.block_labels[compute] + " ], [ " + floored + ", %" + function.block_labels[adjust] + " ]")
+    return result
+}
+
+task llvm_codegen_binary(codegen: LlvmCodegen, op: Text, left: Text, left_type: Type, right: Text, right_type: Type, result_type: Type) -> LlvmValue {
+    entity numeric = (left_type.kind == "number" or left_type.kind == "decimal") and (right_type.kind == "number" or right_type.kind == "decimal")
+    when op == "+" and left_type.kind == "text" and right_type.kind == "text" {
+        entity result = llvm_codegen_call_runtime(codegen, "ptr", "mutyx_text_concat", ["ptr " + left, "ptr " + right])
+        return LlvmValue(result, type_text())
+    }
+    when op == "==" or op == "!=" or op == "<" or op == "<=" or op == ">" or op == ">=" {
+        when left_type.kind == "boolean" and right_type.kind == "boolean" and (op == "==" or op == "!=") {
+            entity predicate = "eq"
+            when op == "!=" { predicate = "ne" }
+            entity result = llvm_codegen_temp(codegen)
+            llvm_codegen_emit(codegen, result + " = icmp " + predicate + " i1 " + left + ", " + right)
+            return LlvmValue(result, type_boolean())
+        }
+        when left_type.kind == "text" and right_type.kind == "text" {
+            entity compared = llvm_codegen_call_runtime(codegen, "i64", "mutyx_text_cmp", ["ptr " + left, "ptr " + right])
+            entity predicate = ""
+            when op == "==" { predicate = "eq" }
+            elsewhen op == "!=" { predicate = "ne" }
+            elsewhen op == "<" { predicate = "slt" }
+            elsewhen op == "<=" { predicate = "sle" }
+            elsewhen op == ">" { predicate = "sgt" }
+            else { predicate = "sge" }
+            entity result = llvm_codegen_temp(codegen)
+            llvm_codegen_emit(codegen, result + " = icmp " + predicate + " i64 " + compared + ", 0")
+            return LlvmValue(result, type_boolean())
+        }
+        when numeric {
+            when left_type.kind == "decimal" or right_type.kind == "decimal" {
+                entity lhs = llvm_codegen_coerce(codegen, left, left_type, type_decimal())
+                entity rhs = llvm_codegen_coerce(codegen, right, right_type, type_decimal())
+                entity predicate = ""
+                when op == "==" { predicate = "oeq" }
+                elsewhen op == "!=" { predicate = "one" }
+                elsewhen op == "<" { predicate = "olt" }
+                elsewhen op == "<=" { predicate = "ole" }
+                elsewhen op == ">" { predicate = "ogt" }
+                else { predicate = "oge" }
+                entity result = llvm_codegen_temp(codegen)
+                llvm_codegen_emit(codegen, result + " = fcmp " + predicate + " double " + lhs + ", " + rhs)
+                return LlvmValue(result, type_boolean())
+            }
+            entity predicate = ""
+            when op == "==" { predicate = "eq" }
+            elsewhen op == "!=" { predicate = "ne" }
+            elsewhen op == "<" { predicate = "slt" }
+            elsewhen op == "<=" { predicate = "sle" }
+            elsewhen op == ">" { predicate = "sgt" }
+            else { predicate = "sge" }
+            entity result = llvm_codegen_temp(codegen)
+            llvm_codegen_emit(codegen, result + " = icmp " + predicate + " i64 " + left + ", " + right)
+            return LlvmValue(result, type_boolean())
+        }
+        entity errors = codegen.error
+        errors[0] = "Cannot compare " + left_type.name + " with " + right_type.name + "."
+        return LlvmValue("", type_error())
+    }
+    when op == "&" or op == "|" or op == "^" or op == "<<" or op == ">>" {
+        when left_type.kind == "number" and right_type.kind == "number" {
+            return LlvmValue(llvm_codegen_bitwise_op(codegen, op, left, right), type_number())
+        }
+        entity errors = codegen.error
+        errors[0] = "Operator '" + op + "' requires Number operands."
+        return LlvmValue("", type_error())
+    }
+    when numeric {
+        entity use_decimal = op == "/" or left_type.kind == "decimal" or right_type.kind == "decimal" or result_type.kind == "decimal"
+        when use_decimal {
+            entity lhs = llvm_codegen_coerce(codegen, left, left_type, type_decimal())
+            entity rhs = llvm_codegen_coerce(codegen, right, right_type, type_decimal())
+            when op == "/" {
+                llvm_codegen_guard_zero_decimal(codegen, rhs)
+                entity result = llvm_codegen_temp(codegen)
+                llvm_codegen_emit(codegen, result + " = fdiv double " + lhs + ", " + rhs)
+                return LlvmValue(result, type_decimal())
+            }
+            entity instruction = ""
+            when op == "+" { instruction = "fadd" }
+            elsewhen op == "-" { instruction = "fsub" }
+            elsewhen op == "*" { instruction = "fmul" }
+            elsewhen op == "%" {
+                entity result = llvm_codegen_call_runtime(codegen, "double", "mutyx_fmod", ["double " + lhs, "double " + rhs])
+                return LlvmValue(result, type_decimal())
+            }
+            when text.length(instruction) > 0 {
+                entity result = llvm_codegen_temp(codegen)
+                llvm_codegen_emit(codegen, result + " = " + instruction + " double " + lhs + ", " + rhs)
+                return LlvmValue(result, type_decimal())
+            }
+        } else {
+            when op == "+" { return LlvmValue(llvm_codegen_checked_int(codegen, "sadd", left, right), type_number()) }
+            when op == "-" { return LlvmValue(llvm_codegen_checked_int(codegen, "ssub", left, right), type_number()) }
+            when op == "*" { return LlvmValue(llvm_codegen_checked_int(codegen, "smul", left, right), type_number()) }
+            when op == "%" {
+                llvm_codegen_guard_zero_integer(codegen, right)
+                return LlvmValue(llvm_codegen_integer_mod(codegen, left, right), type_number())
+            }
+            when op == "/" {
+                entity errors = codegen.error
+                errors[0] = "Integer division is not used by MutyX."
+            }
+        }
+    }
+    entity errors = codegen.error
+    errors[0] = "Operator '" + op + "' on " + left_type.name + " and " + right_type.name + " is not implemented in the LLVM back end."
+    return LlvmValue("", type_error())
+}
+
+task llvm_codegen_slot_ptr(codegen: LlvmCodegen, slot: Number) -> Text {
+    when slot < 0 {
+        entity errors = codegen.error
+        errors[0] = "slot was not allocated for a value"
+        return ""
+    }
+    entity function_index = codegen.current_function[0]
+    entity function = codegen.module.functions[function_index]
+    entity address = llvm_function_temp(function)
+    llvm_function_emit(function, address + " = getelementptr inbounds [" + core.to_text(codegen.max_locals[0]) + " x i64], ptr %locals, i64 0, i64 " + core.to_text(slot))
+    return address
+}
+
+task llvm_codegen_box_value(codegen: LlvmCodegen, value: Text, ty: Type) -> Text {
+    when ty.kind == "number" { return value }
+    entity function_index = codegen.current_function[0]
+    entity function = codegen.module.functions[function_index]
+    entity raw = llvm_function_temp(function)
+    when ty.kind == "decimal" {
+        llvm_function_emit(function, raw + " = bitcast double " + value + " to i64")
+        return raw
+    }
+    when ty.kind == "boolean" {
+        llvm_function_emit(function, raw + " = zext i1 " + value + " to i64")
+        return raw
+    }
+    when ty.kind == "text" or ty.kind == "list" or ty.kind == "struct" {
+        llvm_function_emit(function, raw + " = ptrtoint ptr " + value + " to i64")
+        return raw
+    }
+    entity errors = codegen.error
+    errors[0] = "Storing a value of type " + ty.name + " is not implemented natively."
+    return ""
+}
+
+task llvm_codegen_unbox_value(codegen: LlvmCodegen, raw: Text, ty: Type) -> Text {
+    when ty.kind == "number" { return raw }
+    entity function_index = codegen.current_function[0]
+    entity function = codegen.module.functions[function_index]
+    entity value = llvm_function_temp(function)
+    when ty.kind == "decimal" {
+        llvm_function_emit(function, value + " = bitcast i64 " + raw + " to double")
+        return value
+    }
+    when ty.kind == "boolean" {
+        llvm_function_emit(function, value + " = trunc i64 " + raw + " to i1")
+        return value
+    }
+    when ty.kind == "text" or ty.kind == "list" or ty.kind == "struct" {
+        llvm_function_emit(function, value + " = inttoptr i64 " + raw + " to ptr")
+        return value
+    }
+    entity errors = codegen.error
+    errors[0] = "Loading a value of type " + ty.name + " is not implemented natively."
+    return ""
+}
+
+task llvm_codegen_store_slot(codegen: LlvmCodegen, slot: Number, value: Text, ty: Type) {
+    entity address = llvm_codegen_slot_ptr(codegen, slot)
+    when text.length(codegen.error[0]) > 0 { return }
+    entity boxed = llvm_codegen_box_value(codegen, value, ty)
+    when text.length(codegen.error[0]) > 0 { return }
+    entity function = codegen.module.functions[codegen.current_function[0]]
+    llvm_function_emit(function, "store i64 " + boxed + ", ptr " + address)
+}
+
+task llvm_codegen_load_slot(codegen: LlvmCodegen, slot: Number, ty: Type) -> LlvmValue {
+    entity address = llvm_codegen_slot_ptr(codegen, slot)
+    when text.length(codegen.error[0]) > 0 { return LlvmValue("", ty) }
+    entity function = codegen.module.functions[codegen.current_function[0]]
+    entity raw = llvm_function_temp(function)
+    llvm_function_emit(function, raw + " = load i64, ptr " + address)
+    entity value = llvm_codegen_unbox_value(codegen, raw, ty)
+    return LlvmValue(value, ty)
+}
+
+task llvm_codegen_coerce(codegen: LlvmCodegen, value: Text, source: Type, target: Type) -> Text {
+    when same_type(source, target) or target.kind == "" { return value }
+    when source.kind == "error" or target.kind == "error" { return value }
+    when source.kind == "number" and target.kind == "decimal" {
+        entity function = codegen.module.functions[codegen.current_function[0]]
+        entity widened = llvm_function_temp(function)
+        llvm_function_emit(function, widened + " = sitofp i64 " + value + " to double")
+        return widened
+    }
+    entity errors = codegen.error
+    errors[0] = "Cannot convert " + source.name + " to " + target.name + " in the LLVM back end."
+    return ""
+}
+
+task llvm_codegen_render(codegen: LlvmCodegen) -> Text {
+    when text.length(codegen.error[0]) > 0 { return "" }
+    entity function_index = codegen.current_function[0]
+    return llvm_function_render(codegen.module.functions[function_index])
+}

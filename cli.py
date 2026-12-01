@@ -67,7 +67,10 @@ BYTECODE_FORMAT_VERSION = "1.1"
 
 _COMMANDS = (
     ("build <file.mtyx>", "Compile MutyX source into MutyX bytecode (.mtyxc)."),
-    ("run <file>", "Run a .mtyx source file (compiled in memory) or a .mtyxc file."),
+    (
+        "run <file> [arguments...]",
+        "Run a .mtyx source (in memory) or a .mtyxc image; later arguments go to system.args().",
+    ),
     ("check <file.mtyx>", "Type-check a source file without writing bytecode."),
     ("inspect <file> [-f N]", "Show the bytecode listing of a source or .mtyxc file."),
     (
@@ -132,6 +135,7 @@ def help_text(color: bool | None = None) -> str:
             paint("Examples", BOLD, PURPLE, enabled=color),
             "  mutyx build hello.mtyx",
             "  mutyx run hello.mtyx",
+            "  mutyx run hello.mtyx --verbose two words",
             "  mutyx run hello.mtyxc",
             "  mutyx check hello.mtyx",
             "  mutyx inspect hello.mtyx",
@@ -246,14 +250,20 @@ def _build(arguments: list[str], color: bool) -> int:
 
 
 def _run(arguments: list[str], color: bool) -> int:
-    paths, _, error = _split_arguments(arguments)
-    if error is not None:
-        _fail(error, color)
+    """Run a source or image; the arguments after the file go to the program.
+
+    Nothing after the file is parsed as a CLI option: a program that expects
+    its own ``-o`` or ``--help`` has to receive it unchanged.
+    """
+    if not arguments:
+        _fail(
+            "'run' expects a file (.mtyx or .mtyxc); anything after it is "
+            "passed to the program.",
+            color,
+        )
         return 2
-    if len(paths) != 1:
-        _fail("'run' expects exactly one file (.mtyx or .mtyxc).", color)
-        return 2
-    path = paths[0]
+    path = arguments[0]
+    program_arguments = arguments[1:]
     lowercase = path.lower()
 
     if lowercase.endswith(SOURCE_EXTENSION):
@@ -277,7 +287,7 @@ def _run(arguments: list[str], color: bool) -> int:
         )
         return 2
 
-    machine = VirtualMachine(program)
+    machine = VirtualMachine(program, arguments=program_arguments)
     execution = machine.run()
     if execution.error is not None:
         diagnostic = execution.error.to_diagnostic(os.path.basename(path))
@@ -1031,7 +1041,10 @@ def _llvm_build(arguments: list[str], color: bool, run: bool) -> int:
         " LLVM BUILD OK", BOLD, CYAN, enabled=color
     ))
     print(f"  source  : {source_path}")
-    print(f"  target  : {target.description}")
+    target_description = target.description
+    if gui and target.windows:
+        target_description = "Windows x86_64 (PE32+ GUI executable)"
+    print(f"  target  : {target_description}")
     print(f"  triple  : {target.triple}")
     print(f"  binary  : {destination} ({build.size} bytes)")
     print(f"  clang   : {build.clang}")

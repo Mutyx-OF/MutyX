@@ -1,0 +1,12 @@
+include text
+
+# 50 000 appends of a number rendered as Text (varied lengths).
+entity s = ""
+entity i = 0
+loop 50000 {
+    s = s + core.to_text(i % 10)
+    i += 1
+}
+display text.length(s)
+display text.slice(s, 0, 12)
+display text.slice(s, 49988, 50000)

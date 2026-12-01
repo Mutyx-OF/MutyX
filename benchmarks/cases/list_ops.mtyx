@@ -1,0 +1,24 @@
+include collections
+
+# 200 000 list pushes plus reading them back, then sorting 20 000 numbers.
+entity values: Number[] = []
+entity i = 0
+loop 200000 {
+    collections.push(values, (i * 37) % 1000)
+    i += 1
+}
+display collections.length(values)
+entity total = 0
+loop each values as v {
+    total += v
+}
+display total
+
+entity small: Number[] = []
+loop 20000 {
+    collections.push(small, (i * 7919) % 100000)
+    i += 1
+}
+collections.sort_numbers(small)
+display small[0]
+display small[19999]

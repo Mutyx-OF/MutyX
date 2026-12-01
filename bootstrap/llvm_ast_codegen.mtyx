@@ -1,0 +1,1702 @@
+# MutyX AST-to-LLVM lowering, consuming the analyzed AST arena and emitting
+# complete LLVM modules through the ported builder and runtime ABI table.
+include collections
+include core
+include text
+include "analyze.mtyx"
+include "llvm_codegen.mtyx"
+include "llvm_signatures.mtyx"
+
+structure LlvmAstLowerer {
+    work: Work,
+    codegen: LlvmCodegen,
+    current_return: Type[],
+    break_labels: Text[],
+    continue_labels: Text[],
+    error: Text[],
+    thread_clone_names: Text[],
+    struct_format_names: Text[]
+}
+
+task llvm_ast_lowerer_new(work: Work, codegen: LlvmCodegen) -> LlvmAstLowerer {
+    return LlvmAstLowerer(work, codegen, [type_void()], [], [], [""], [], [])
+}
+
+task llvm_ast_node_type(lowerer: LlvmAstLowerer, node_index: Number) -> Type {
+    entity node = lowerer.work.analyzer.arena.nodes[node_index]
+    when node.ty_kind == "list" {
+        entity element = builtin_type(node.ty_element)
+        when text.length(element.name) == 0 { element = structure_type(node.ty_element) }
+        return list_type(element)
+    }
+    entity ty = builtin_type(node.ty_name)
+    when text.length(ty.name) > 0 { return ty }
+    when node.ty_kind == "struct" { return structure_type(node.ty_name) }
+    when node.ty_kind == "error" { return type_error() }
+    return Type(node.ty_name, node.ty_kind, "", "")
+}
+
+task llvm_ast_decimal_literal(source: Text) -> Text {
+    entity value = text.replace(source, "_", "")
+    entity lower = text.lower(value)
+    entity exponent_at = text.index_of(lower, "e")
+    when exponent_at >= 0 {
+        entity mantissa = text.slice(value, 0, exponent_at)
+        when not text.contains(mantissa, ".") { mantissa += ".0" }
+        return mantissa + text.slice(value, exponent_at, text.length(value))
+    }
+    when not text.contains(value, ".") { value += ".0" }
+    return value
+}
+
+task llvm_ast_function(lowerer: LlvmAstLowerer) -> LlvmFunction {
+    return lowerer.codegen.module.functions[lowerer.codegen.current_function[0]]
+}
+
+task llvm_ast_field_ptr(lowerer: LlvmAstLowerer, object: Text, index: Number) -> Text {
+    entity address = llvm_codegen_temp(lowerer.codegen)
+    llvm_codegen_emit(lowerer.codegen, address + " = getelementptr inbounds i64, ptr " + object + ", i64 " + core.to_text(index))
+    return address
+}
+
+task llvm_ast_expression(lowerer: LlvmAstLowerer, expression: Number) -> LlvmValue {
+    entity node = lowerer.work.analyzer.arena.nodes[expression]
+    entity ty = llvm_ast_node_type(lowerer, expression)
+    when node.kind == "NumberLiteral" {
+        when node.f1 { return LlvmValue(llvm_ast_decimal_literal(node.s1), type_decimal()) }
+        return LlvmValue(core.to_text(node.n1), type_number())
+    }
+    when node.kind == "TextLiteral" {
+        return LlvmValue(llvm_module_string_constant(lowerer.codegen.module, node.s1), type_text())
+    }
+    when node.kind == "BooleanLiteral" {
+        when node.f1 { return LlvmValue("true", type_boolean()) }
+        return LlvmValue("false", type_boolean())
+    }
+    when node.kind == "Identifier" {
+        return llvm_codegen_load_slot(lowerer.codegen, node.slot, ty)
+    }
+    when node.kind == "Unary" {
+        entity operand = llvm_ast_expression(lowerer, node.a)
+        when node.s1 == "-" and operand.ty.kind == "number" {
+            return LlvmValue(llvm_codegen_checked_int(lowerer.codegen, "ssub", "0", operand.value), type_number())
+        }
+        when node.s1 == "-" and operand.ty.kind == "decimal" {
+            entity result = llvm_codegen_temp(lowerer.codegen)
+            llvm_codegen_emit(lowerer.codegen, result + " = fsub double 0.0, " + operand.value)
+            return LlvmValue(result, type_decimal())
+        }
+        when node.s1 == "not" {
+            entity result = llvm_codegen_temp(lowerer.codegen)
+            llvm_codegen_emit(lowerer.codegen, result + " = xor i1 " + operand.value + ", true")
+            return LlvmValue(result, type_boolean())
+        }
+        when node.s1 == "~" {
+            entity result = llvm_codegen_temp(lowerer.codegen)
+            llvm_codegen_emit(lowerer.codegen, result + " = xor i64 " + operand.value + ", -1")
+            return LlvmValue(result, type_number())
+        }
+        entity errors = lowerer.error
+        errors[0] = "Unary operator '" + node.s1 + "' is not implemented."
+        return LlvmValue("", type_error())
+    }
+    when node.kind == "Binary" {
+        when node.s1 == "and" or node.s1 == "or" {
+            return llvm_ast_short_circuit(lowerer, node.s1, node.a, node.b)
+        }
+        entity left = llvm_ast_expression(lowerer, node.a)
+        entity right = llvm_ast_expression(lowerer, node.b)
+        return llvm_codegen_binary(lowerer.codegen, node.s1, left.value, left.ty, right.value, right.ty, ty)
+    }
+    when node.kind == "Call" and node.callee_kind == "user" {
+        entity task_index = node.function_index - 1
+        entity task_info = lowerer.work.analyzer.tasks[task_index]
+        entity arguments: Text[] = []
+        entity at = 0
+        loop each node.many as argument_node {
+            entity argument = llvm_ast_expression(lowerer, argument_node)
+            entity target_type = task_info.param_types[at]
+            argument.value = llvm_codegen_coerce(lowerer.codegen, argument.value, argument.ty, target_type)
+            collections.push(arguments, llvm_codegen_ir_type(target_type) + " " + argument.value)
+            at += 1
+        }
+        entity name = "mutyx_task_" + core.to_text(node.function_index) + "_" + task_info.name
+        entity joined = collections.join(arguments, ", ")
+        when ty.kind == "void" {
+            llvm_codegen_emit(lowerer.codegen, "call void @" + name + "(" + joined + ")")
+            return LlvmValue("", type_void())
+        }
+        entity result = llvm_codegen_temp(lowerer.codegen)
+        llvm_codegen_emit(lowerer.codegen, result + " = call " + llvm_codegen_ir_type(ty) + " @" + name + "(" + joined + ")")
+        return LlvmValue(result, ty)
+    }
+    when node.kind == "Call" and node.callee_kind == "builtin" {
+        return llvm_ast_builtin_call(lowerer, expression, ty)
+    }
+    when node.kind == "Call" and node.callee_kind == "struct" {
+        entity info = lowerer.work.analyzer.structures[node.struct_index]
+        entity object = llvm_codegen_call_runtime(lowerer.codegen, "ptr", "mutyx_struct_new", ["i64 " + core.to_text(collections.length(info.fields))])
+        entity at = 0
+        loop each node.many as argument_node {
+            entity field_type = info.fields[at].ty
+            entity value = llvm_ast_expression(lowerer, argument_node)
+            value.value = llvm_codegen_coerce(lowerer.codegen, value.value, value.ty, field_type)
+            entity boxed = llvm_codegen_box_value(lowerer.codegen, value.value, field_type)
+            entity address = llvm_ast_field_ptr(lowerer, object, at)
+            llvm_codegen_emit(lowerer.codegen, "store i64 " + boxed + ", ptr " + address)
+            at += 1
+        }
+        return LlvmValue(object, ty)
+    }
+    when node.kind == "ListLiteral" {
+        entity element = builtin_type(ty.element)
+        when text.length(element.name) == 0 { element = structure_type(ty.element) }
+        entity kind = -1
+        when element.kind == "number" { kind = 0 }
+        elsewhen element.kind == "decimal" { kind = 1 }
+        elsewhen element.kind == "text" { kind = 2 }
+        elsewhen element.kind == "boolean" { kind = 3 }
+        elsewhen element.kind == "struct" { kind = 4 }
+        when kind < 0 {
+            entity errors = lowerer.error
+            errors[0] = "Lists of " + element.name + " are not implemented in the LLVM back end."
+            return LlvmValue("", type_error())
+        }
+        entity values = llvm_codegen_call_runtime(lowerer.codegen, "ptr", "mutyx_list_new", ["i64 " + core.to_text(collections.length(node.many)), "i64 " + core.to_text(kind)])
+        entity at = 0
+        loop each node.many as item {
+            entity value = llvm_ast_expression(lowerer, item)
+            value.value = llvm_codegen_coerce(lowerer.codegen, value.value, value.ty, element)
+            entity boxed = llvm_codegen_box_value(lowerer.codegen, value.value, element)
+            llvm_codegen_call_runtime(lowerer.codegen, "void", "mutyx_list_set", ["ptr " + values, "i64 " + core.to_text(at), "i64 " + boxed])
+            at += 1
+        }
+        return LlvmValue(values, ty)
+    }
+    when node.kind == "IndexAccess" {
+        entity values = llvm_ast_expression(lowerer, node.a)
+        entity index = llvm_ast_expression(lowerer, node.b)
+        entity raw = llvm_codegen_call_runtime(lowerer.codegen, "i64", "mutyx_list_get", ["ptr " + values.value, "i64 " + index.value])
+        return LlvmValue(llvm_codegen_unbox_value(lowerer.codegen, raw, ty), ty)
+    }
+    when node.kind == "MemberAccess" {
+        entity object = llvm_ast_expression(lowerer, node.a)
+        entity info_index = find_structure(lowerer.work.analyzer, llvm_ast_node_type(lowerer, node.a).name)
+        entity info = lowerer.work.analyzer.structures[info_index]
+        entity field_type = info.fields[node.field_index].ty
+        entity raw = llvm_codegen_temp(lowerer.codegen)
+        entity address = llvm_ast_field_ptr(lowerer, object.value, node.field_index)
+        llvm_codegen_emit(lowerer.codegen, raw + " = load i64, ptr " + address)
+        return LlvmValue(llvm_codegen_unbox_value(lowerer.codegen, raw, field_type), field_type)
+    }
+    entity errors = lowerer.error
+    errors[0] = "The LLVM back end does not implement " + node.kind + " expressions yet."
+    return LlvmValue("", type_error())
+}
+
+task llvm_ast_as(lowerer: LlvmAstLowerer, expression: Number, target: Type) -> LlvmValue {
+    entity value = llvm_ast_expression(lowerer, expression)
+    value.value = llvm_codegen_coerce(lowerer.codegen, value.value, value.ty, target)
+    value.ty = target
+    return value
+}
+
+task llvm_ast_to_text(lowerer: LlvmAstLowerer, value: LlvmValue) -> Text {
+    when value.ty.kind == "text" { return value.value }
+    when value.ty.kind == "number" {
+        return llvm_codegen_call_runtime(lowerer.codegen, "ptr", "mutyx_i64_to_text", ["i64 " + value.value])
+    }
+    when value.ty.kind == "decimal" {
+        return llvm_codegen_call_runtime(lowerer.codegen, "ptr", "mutyx_f64_to_text", ["double " + value.value])
+    }
+    when value.ty.kind == "boolean" {
+        entity widened = llvm_codegen_temp(lowerer.codegen)
+        llvm_codegen_emit(lowerer.codegen, widened + " = zext i1 " + value.value + " to i32")
+        return llvm_codegen_call_runtime(lowerer.codegen, "ptr", "mutyx_bool_to_text", ["i32 " + widened])
+    }
+    when value.ty.kind == "list" {
+        when value.ty.element_kind == "struct" {
+            entity helper = llvm_ast_struct_formatter(lowerer, value.ty.element)
+            return llvm_codegen_call_runtime(lowerer.codegen, "ptr", "mutyx_list_struct_to_text", ["ptr " + value.value, "ptr @" + helper])
+        }
+        return llvm_codegen_call_runtime(lowerer.codegen, "ptr", "mutyx_list_to_text", ["ptr " + value.value])
+    }
+    when value.ty.kind == "struct" {
+        entity helper = llvm_ast_struct_formatter(lowerer, value.ty.name)
+        entity result = llvm_codegen_temp(lowerer.codegen)
+        llvm_codegen_emit(lowerer.codegen, result + " = call ptr @" + helper + "(ptr " + value.value + ")")
+        return result
+    }
+    entity errors = lowerer.error
+    errors[0] = "Cannot convert " + value.ty.name + " to Text natively."
+    return ""
+}
+
+task llvm_ast_struct_formatter(lowerer: LlvmAstLowerer, structure_name: Text) -> Text {
+    entity names = lowerer.struct_format_names
+    entity name_index = collections.index_of(names, structure_name)
+    entity structures = lowerer.work.analyzer.structures
+    entity structure_index = find_structure(lowerer.work.analyzer, structure_name)
+    entity helper_name = "mutyx_struct_format_" + core.to_text(structure_index)
+    when name_index >= 0 { return helper_name }
+    collections.push(names, structure_name)
+    entity info = structures[structure_index]
+    entity saved_function = lowerer.codegen.current_function[0]
+    entity saved_locals = lowerer.codegen.max_locals[0]
+    llvm_codegen_begin(lowerer.codegen, helper_name, type_text(), ["ptr %source"], 1)
+    entity rendered = llvm_module_string_constant(lowerer.codegen.module, info.name + "(")
+    entity field_index = 0
+    loop each info.fields as field {
+        when field_index > 0 {
+            rendered = llvm_codegen_call_runtime(lowerer.codegen, "ptr", "mutyx_text_concat", ["ptr " + rendered, "ptr " + llvm_module_string_constant(lowerer.codegen.module, ", ")])
+        }
+        entity label = llvm_module_string_constant(lowerer.codegen.module, field.name + "=")
+        rendered = llvm_codegen_call_runtime(lowerer.codegen, "ptr", "mutyx_text_concat", ["ptr " + rendered, "ptr " + label])
+        entity address = llvm_codegen_temp(lowerer.codegen)
+        entity raw = llvm_codegen_temp(lowerer.codegen)
+        llvm_codegen_emit(lowerer.codegen, address + " = getelementptr i64, ptr %source, i64 " + core.to_text(field_index))
+        llvm_codegen_emit(lowerer.codegen, raw + " = load i64, ptr " + address + ", align 8")
+        entity field_type = field.ty
+        entity field_value = ""
+        when field_type.kind == "number" {
+            field_value = llvm_codegen_temp(lowerer.codegen)
+            llvm_codegen_emit(lowerer.codegen, field_value + " = call ptr @mutyx_i64_to_text(i64 " + raw + ")")
+        } elsewhen field_type.kind == "decimal" {
+            entity decimal = llvm_codegen_temp(lowerer.codegen)
+            field_value = llvm_codegen_temp(lowerer.codegen)
+            llvm_codegen_emit(lowerer.codegen, decimal + " = bitcast i64 " + raw + " to double")
+            llvm_codegen_emit(lowerer.codegen, field_value + " = call ptr @mutyx_f64_to_text(double " + decimal + ")")
+        } elsewhen field_type.kind == "boolean" {
+            entity boolean = llvm_codegen_temp(lowerer.codegen)
+            entity widened = llvm_codegen_temp(lowerer.codegen)
+            field_value = llvm_codegen_temp(lowerer.codegen)
+            llvm_codegen_emit(lowerer.codegen, boolean + " = icmp ne i64 " + raw + ", 0")
+            llvm_codegen_emit(lowerer.codegen, widened + " = zext i1 " + boolean + " to i32")
+            llvm_codegen_emit(lowerer.codegen, field_value + " = call ptr @mutyx_bool_to_text(i32 " + widened + ")")
+        } elsewhen field_type.kind == "text" {
+            entity pointer = llvm_codegen_temp(lowerer.codegen)
+            field_value = llvm_codegen_temp(lowerer.codegen)
+            llvm_codegen_emit(lowerer.codegen, pointer + " = inttoptr i64 " + raw + " to ptr")
+            llvm_codegen_emit(lowerer.codegen, field_value + " = call ptr @mutyx_text_quote(ptr " + pointer + ")")
+        } elsewhen field_type.kind == "list" {
+            entity pointer = llvm_codegen_temp(lowerer.codegen)
+            field_value = llvm_codegen_temp(lowerer.codegen)
+            llvm_codegen_emit(lowerer.codegen, pointer + " = inttoptr i64 " + raw + " to ptr")
+            when field_type.element_kind == "struct" {
+                entity nested = llvm_ast_struct_formatter(lowerer, field_type.element)
+                llvm_codegen_emit(lowerer.codegen, field_value + " = call ptr @mutyx_list_struct_to_text(ptr " + pointer + ", ptr @" + nested + ")")
+            } else {
+                llvm_codegen_emit(lowerer.codegen, field_value + " = call ptr @mutyx_list_to_text(ptr " + pointer + ")")
+            }
+        } elsewhen field_type.kind == "struct" {
+            entity pointer = llvm_codegen_temp(lowerer.codegen)
+            field_value = llvm_codegen_temp(lowerer.codegen)
+            entity nested = llvm_ast_struct_formatter(lowerer, field_type.name)
+            llvm_codegen_emit(lowerer.codegen, pointer + " = inttoptr i64 " + raw + " to ptr")
+            llvm_codegen_emit(lowerer.codegen, field_value + " = call ptr @" + nested + "(ptr " + pointer + ")")
+        } else {
+            field_value = llvm_module_string_constant(lowerer.codegen.module, "")
+        }
+        rendered = llvm_codegen_call_runtime(lowerer.codegen, "ptr", "mutyx_text_concat", ["ptr " + rendered, "ptr " + field_value])
+        field_index += 1
+    }
+    rendered = llvm_codegen_call_runtime(lowerer.codegen, "ptr", "mutyx_text_concat", ["ptr " + rendered, "ptr " + llvm_module_string_constant(lowerer.codegen.module, ")")])
+    llvm_codegen_terminate(lowerer.codegen, "ret ptr " + rendered)
+    entity current_function = lowerer.codegen.current_function
+    current_function[0] = saved_function
+    entity local_slots = lowerer.codegen.max_locals
+    local_slots[0] = saved_locals
+    return helper_name
+}
+
+task llvm_ast_builtin_call(lowerer: LlvmAstLowerer, expression: Number, return_type: Type) -> LlvmValue {
+    entity node = lowerer.work.analyzer.arena.nodes[expression]
+    entity qualified = lowerer.work.builtins[node.builtin_index]
+    when text.starts_with(qualified, "window.") {
+        return llvm_ast_window_call(lowerer, node, qualified)
+    }
+    when text.starts_with(qualified, "graphics3d.") {
+        return llvm_ast_graphics3d_call(lowerer, node, qualified)
+    }
+    when qualified == "core.to_text" {
+        return LlvmValue(llvm_ast_to_text(lowerer, llvm_ast_expression(lowerer, node.many[0])), type_text())
+    }
+    when qualified == "core.write" or qualified == "core.write_error" {
+        entity value = llvm_ast_to_text(lowerer, llvm_ast_expression(lowerer, node.many[0]))
+        entity runtime_name = "mutyx_write_text"
+        when qualified == "core.write_error" { runtime_name = "mutyx_write_error" }
+        llvm_codegen_call_runtime(lowerer.codegen, "void", runtime_name, ["ptr " + value])
+        return LlvmValue("", type_void())
+    }
+    when qualified == "core.read_line" {
+        return LlvmValue(llvm_codegen_call_runtime(lowerer.codegen, "ptr", "mutyx_read_line", []), type_text())
+    }
+    when qualified == "core.gc" { return LlvmValue("0", type_number()) }
+    when qualified == "core.to_number" {
+        entity value = llvm_ast_as(lowerer, node.many[0], type_text())
+        return LlvmValue(llvm_codegen_call_runtime(lowerer.codegen, "i64", "mutyx_parse_i64", ["ptr " + value.value]), type_number())
+    }
+    when qualified == "core.to_decimal" {
+        entity value = llvm_ast_as(lowerer, node.many[0], type_text())
+        return LlvmValue(llvm_codegen_call_runtime(lowerer.codegen, "double", "mutyx_parse_f64", ["ptr " + value.value]), type_decimal())
+    }
+    when qualified == "core.assert" {
+        entity condition = llvm_ast_as(lowerer, node.many[0], type_boolean())
+        entity message = llvm_ast_as(lowerer, node.many[1], type_text())
+        entity fail = llvm_codegen_new_block(lowerer.codegen, "assert.fail")
+        entity ok = llvm_codegen_new_block(lowerer.codegen, "assert.ok")
+        entity function = llvm_ast_function(lowerer)
+        llvm_codegen_terminate(lowerer.codegen, "br i1 " + condition.value + ", label %" + function.block_labels[ok] + ", label %" + function.block_labels[fail])
+        llvm_codegen_start_block(lowerer.codegen, fail)
+        llvm_codegen_call_runtime(lowerer.codegen, "void", "mutyx_assert_failed", ["ptr " + message.value])
+        llvm_codegen_terminate(lowerer.codegen, "unreachable")
+        llvm_codegen_start_block(lowerer.codegen, ok)
+        return LlvmValue("", type_void())
+    }
+    when qualified == "text.length" {
+        entity value = llvm_ast_as(lowerer, node.many[0], type_text())
+        return LlvmValue(llvm_codegen_call_runtime(lowerer.codegen, "i64", "mutyx_text_len", ["ptr " + value.value]), type_number())
+    }
+    when qualified == "text.trim" or qualified == "text.lower" or qualified == "text.upper" {
+        entity value = llvm_ast_as(lowerer, node.many[0], type_text())
+        entity runtime_name = "mutyx_text_trim"
+        when qualified == "text.lower" { runtime_name = "mutyx_text_lower" }
+        elsewhen qualified == "text.upper" { runtime_name = "mutyx_text_upper" }
+        return LlvmValue(llvm_codegen_call_runtime(lowerer.codegen, "ptr", runtime_name, ["ptr " + value.value]), type_text())
+    }
+    when qualified == "text.slice" {
+        entity value = llvm_ast_as(lowerer, node.many[0], type_text())
+        entity start = llvm_ast_as(lowerer, node.many[1], type_number())
+        entity end = llvm_ast_as(lowerer, node.many[2], type_number())
+        return LlvmValue(llvm_codegen_call_runtime(lowerer.codegen, "ptr", "mutyx_text_slice", ["ptr " + value.value, "i64 " + start.value, "i64 " + end.value]), type_text())
+    }
+    when qualified == "text.char_at" or qualified == "text.code_at" {
+        entity value = llvm_ast_as(lowerer, node.many[0], type_text())
+        entity index = llvm_ast_as(lowerer, node.many[1], type_number())
+        when qualified == "text.char_at" {
+            return LlvmValue(llvm_codegen_call_runtime(lowerer.codegen, "ptr", "mutyx_text_char_at", ["ptr " + value.value, "i64 " + index.value]), type_text())
+        }
+        return LlvmValue(llvm_codegen_call_runtime(lowerer.codegen, "i64", "mutyx_text_code_at", ["ptr " + value.value, "i64 " + index.value]), type_number())
+    }
+    when qualified == "text.starts_with" or qualified == "text.ends_with" or qualified == "text.contains" {
+        entity value = llvm_ast_as(lowerer, node.many[0], type_text())
+        entity other = llvm_ast_as(lowerer, node.many[1], type_text())
+        entity runtime_name = "mutyx_text_contains"
+        when qualified == "text.starts_with" { runtime_name = "mutyx_text_starts_with" }
+        elsewhen qualified == "text.ends_with" { runtime_name = "mutyx_text_ends_with" }
+        entity result = llvm_codegen_runtime_boolean(lowerer.codegen, runtime_name, ["ptr " + value.value, "ptr " + other.value])
+        return LlvmValue(result, type_boolean())
+    }
+    when qualified == "text.index_of" {
+        entity value = llvm_ast_as(lowerer, node.many[0], type_text())
+        entity other = llvm_ast_as(lowerer, node.many[1], type_text())
+        return LlvmValue(llvm_codegen_call_runtime(lowerer.codegen, "i64", "mutyx_text_index_of", ["ptr " + value.value, "ptr " + other.value]), type_number())
+    }
+    when qualified == "text.repeat" {
+        entity value = llvm_ast_as(lowerer, node.many[0], type_text())
+        entity count = llvm_ast_as(lowerer, node.many[1], type_number())
+        return LlvmValue(llvm_codegen_call_runtime(lowerer.codegen, "ptr", "mutyx_text_repeat", ["ptr " + value.value, "i64 " + count.value]), type_text())
+    }
+    when qualified == "text.replace" {
+        entity value = llvm_ast_as(lowerer, node.many[0], type_text())
+        entity old_value = llvm_ast_as(lowerer, node.many[1], type_text())
+        entity new_value = llvm_ast_as(lowerer, node.many[2], type_text())
+        return LlvmValue(llvm_codegen_call_runtime(lowerer.codegen, "ptr", "mutyx_text_replace", ["ptr " + value.value, "ptr " + old_value.value, "ptr " + new_value.value]), type_text())
+    }
+    when qualified == "text.split" {
+        entity value = llvm_ast_as(lowerer, node.many[0], type_text())
+        entity separator = llvm_ast_as(lowerer, node.many[1], type_text())
+        return LlvmValue(llvm_codegen_call_runtime(lowerer.codegen, "ptr", "mutyx_text_split", ["ptr " + value.value, "ptr " + separator.value]), return_type)
+    }
+    when qualified == "text.from_code" or qualified == "text.from_codes" or qualified == "core._text_from_codes" {
+        when qualified == "text.from_code" {
+            entity value = llvm_ast_as(lowerer, node.many[0], type_number())
+            return LlvmValue(llvm_codegen_call_runtime(lowerer.codegen, "ptr", "mutyx_text_from_code", ["i64 " + value.value]), type_text())
+        }
+        entity values = llvm_ast_expression(lowerer, node.many[0])
+        entity runtime_name = "mutyx_text_from_codes"
+        when qualified == "core._text_from_codes" { runtime_name = "mutyx_text_from_codes_utf8" }
+        return LlvmValue(llvm_codegen_call_runtime(lowerer.codegen, "ptr", runtime_name, ["ptr " + values.value]), type_text())
+    }
+    when qualified == "filesystem.exists" or qualified == "filesystem.is_directory" {
+        entity path = llvm_ast_as(lowerer, node.many[0], type_text())
+        entity runtime_name = "mutyx_file_exists"
+        when qualified == "filesystem.is_directory" { runtime_name = "mutyx_is_directory" }
+        return LlvmValue(llvm_codegen_runtime_boolean(lowerer.codegen, runtime_name, ["ptr " + path.value]), type_boolean())
+    }
+    when qualified == "filesystem.file_size" {
+        entity path = llvm_ast_as(lowerer, node.many[0], type_text())
+        return LlvmValue(llvm_codegen_call_runtime(lowerer.codegen, "i64", "mutyx_file_size", ["ptr " + path.value]), type_number())
+    }
+    when qualified == "filesystem.remove_file" {
+        entity path = llvm_ast_as(lowerer, node.many[0], type_text())
+        llvm_codegen_call_runtime(lowerer.codegen, "void", "mutyx_remove_file", ["ptr " + path.value])
+        return LlvmValue("", type_void())
+    }
+    when qualified == "filesystem.basename" {
+        entity path = llvm_ast_as(lowerer, node.many[0], type_text())
+        return LlvmValue(llvm_codegen_call_runtime(lowerer.codegen, "ptr", "mutyx_basename", ["ptr " + path.value]), type_text())
+    }
+    when qualified == "filesystem.join" {
+        entity left = llvm_ast_as(lowerer, node.many[0], type_text())
+        entity right = llvm_ast_as(lowerer, node.many[1], type_text())
+        return LlvmValue(llvm_codegen_call_runtime(lowerer.codegen, "ptr", "mutyx_path_join", ["ptr " + left.value, "ptr " + right.value]), type_text())
+    }
+    when qualified == "filesystem.read_text" or qualified == "filesystem.read_bytes" {
+        entity path = llvm_ast_as(lowerer, node.many[0], type_text())
+        entity runtime_name = "mutyx_read_text"
+        when qualified == "filesystem.read_bytes" { runtime_name = "mutyx_read_bytes" }
+        return LlvmValue(llvm_codegen_call_runtime(lowerer.codegen, "ptr", runtime_name, ["ptr " + path.value]), return_type)
+    }
+    when qualified == "filesystem.write_text" or qualified == "filesystem.write_bytes" {
+        entity path = llvm_ast_as(lowerer, node.many[0], type_text())
+        entity content = llvm_ast_expression(lowerer, node.many[1])
+        entity runtime_name = "mutyx_write_text_file"
+        when qualified == "filesystem.write_bytes" { runtime_name = "mutyx_write_bytes" }
+        llvm_codegen_call_runtime(lowerer.codegen, "void", runtime_name, ["ptr " + path.value, "ptr " + content.value])
+        return LlvmValue("", type_void())
+    }
+    when qualified == "networking.listen" or qualified == "networking.listen_public" {
+        entity port = llvm_ast_as(lowerer, node.many[0], type_number())
+        entity public = "0"
+        when qualified == "networking.listen_public" { public = "1" }
+        return LlvmValue(llvm_codegen_call_runtime(lowerer.codegen, "i64", "mutyx_net_listen", ["i64 " + port.value, "i64 " + public]), type_number())
+    }
+    when qualified == "networking.port" or qualified == "networking.accept" {
+        entity handle = llvm_ast_as(lowerer, node.many[0], type_number())
+        entity runtime_name = "mutyx_net_port"
+        when qualified == "networking.accept" { runtime_name = "mutyx_net_accept" }
+        return LlvmValue(llvm_codegen_call_runtime(lowerer.codegen, "i64", runtime_name, ["i64 " + handle.value]), type_number())
+    }
+    when qualified == "networking.connect" {
+        entity host = llvm_ast_as(lowerer, node.many[0], type_text())
+        entity port = llvm_ast_as(lowerer, node.many[1], type_number())
+        return LlvmValue(llvm_codegen_call_runtime(lowerer.codegen, "i64", "mutyx_net_connect", ["ptr " + host.value, "i64 " + port.value]), type_number())
+    }
+    when qualified == "networking.send" {
+        entity handle = llvm_ast_as(lowerer, node.many[0], type_number())
+        entity payload = llvm_ast_as(lowerer, node.many[1], type_text())
+        return LlvmValue(llvm_codegen_call_runtime(lowerer.codegen, "i64", "mutyx_net_send", ["i64 " + handle.value, "ptr " + payload.value]), type_number())
+    }
+    when qualified == "networking.recv" {
+        entity handle = llvm_ast_as(lowerer, node.many[0], type_number())
+        entity limit = llvm_ast_as(lowerer, node.many[1], type_number())
+        return LlvmValue(llvm_codegen_call_runtime(lowerer.codegen, "ptr", "mutyx_net_recv", ["i64 " + handle.value, "i64 " + limit.value]), type_text())
+    }
+    when qualified == "networking.address" {
+        entity handle = llvm_ast_as(lowerer, node.many[0], type_number())
+        return LlvmValue(llvm_codegen_call_runtime(lowerer.codegen, "ptr", "mutyx_net_address", ["i64 " + handle.value]), type_text())
+    }
+    when qualified == "networking.close" {
+        entity handle = llvm_ast_as(lowerer, node.many[0], type_number())
+        llvm_codegen_call_runtime(lowerer.codegen, "void", "mutyx_net_close", ["i64 " + handle.value])
+        return LlvmValue("", type_void())
+    }
+    when qualified == "collections.length" {
+        entity values = llvm_ast_expression(lowerer, node.many[0])
+        return LlvmValue(llvm_codegen_call_runtime(lowerer.codegen, "i64", "mutyx_list_len", ["ptr " + values.value]), type_number())
+    }
+    when qualified == "collections.clear" {
+        entity values = llvm_ast_expression(lowerer, node.many[0])
+        llvm_codegen_call_runtime(lowerer.codegen, "void", "mutyx_list_clear", ["ptr " + values.value])
+        return LlvmValue("", type_void())
+    }
+    when qualified == "collections.is_empty" {
+        entity values = llvm_ast_expression(lowerer, node.many[0])
+        return LlvmValue(llvm_codegen_runtime_boolean(lowerer.codegen, "mutyx_list_is_empty", ["ptr " + values.value]), type_boolean())
+    }
+    when qualified == "collections.push" {
+        entity values = llvm_ast_expression(lowerer, node.many[0])
+        entity element = builtin_type(llvm_ast_node_type(lowerer, node.many[0]).element)
+        when text.length(element.name) == 0 { element = structure_type(llvm_ast_node_type(lowerer, node.many[0]).element) }
+        entity value = llvm_ast_as(lowerer, node.many[1], element)
+        entity boxed = llvm_codegen_box_value(lowerer.codegen, value.value, element)
+        llvm_codegen_call_runtime(lowerer.codegen, "void", "mutyx_list_push", ["ptr " + values.value, "i64 " + boxed])
+        return LlvmValue("", type_void())
+    }
+    when qualified == "collections.sort_numbers" or qualified == "collections.sort_text" or qualified == "collections.reverse" or qualified == "collections.clear" {
+        entity values = llvm_ast_expression(lowerer, node.many[0])
+        entity runtime_name = "mutyx_list_reverse"
+        when qualified == "collections.sort_numbers" { runtime_name = "mutyx_list_sort_numbers" }
+        elsewhen qualified == "collections.sort_text" { runtime_name = "mutyx_list_sort_text" }
+        elsewhen qualified == "collections.clear" { runtime_name = "mutyx_list_clear" }
+        llvm_codegen_call_runtime(lowerer.codegen, "void", runtime_name, ["ptr " + values.value])
+        return LlvmValue("", type_void())
+    }
+    when qualified == "collections.contains" or qualified == "collections.index_of" {
+        entity values = llvm_ast_expression(lowerer, node.many[0])
+        entity list_type_value = llvm_ast_node_type(lowerer, node.many[0])
+        entity element = builtin_type(list_type_value.element)
+        when text.length(element.name) == 0 { element = structure_type(list_type_value.element) }
+        entity value = llvm_ast_as(lowerer, node.many[1], element)
+        entity boxed = llvm_codegen_box_value(lowerer.codegen, value.value, element)
+        entity kind = -1
+        when element.kind == "number" { kind = 0 }
+        elsewhen element.kind == "decimal" { kind = 1 }
+        elsewhen element.kind == "text" { kind = 2 }
+        elsewhen element.kind == "boolean" { kind = 3 }
+        elsewhen element.kind == "struct" { kind = 4 }
+        when qualified == "collections.contains" {
+            return LlvmValue(llvm_codegen_runtime_boolean(lowerer.codegen, "mutyx_list_contains", ["ptr " + values.value, "i64 " + boxed, "i64 " + core.to_text(kind)]), type_boolean())
+        }
+        return LlvmValue(llvm_codegen_call_runtime(lowerer.codegen, "i64", "mutyx_list_index_of", ["ptr " + values.value, "i64 " + boxed, "i64 " + core.to_text(kind)]), type_number())
+    }
+    when qualified == "collections.remove_at" {
+        entity values = llvm_ast_expression(lowerer, node.many[0])
+        entity index = llvm_ast_as(lowerer, node.many[1], type_number())
+        entity list_type_value = llvm_ast_node_type(lowerer, node.many[0])
+        entity element = builtin_type(list_type_value.element)
+        when text.length(element.name) == 0 { element = structure_type(list_type_value.element) }
+        entity raw = llvm_codegen_call_runtime(lowerer.codegen, "i64", "mutyx_list_remove_at", ["ptr " + values.value, "i64 " + index.value])
+        return LlvmValue(llvm_codegen_unbox_value(lowerer.codegen, raw, element), element)
+    }
+    when qualified == "collections.insert" {
+        entity values = llvm_ast_expression(lowerer, node.many[0])
+        entity index = llvm_ast_as(lowerer, node.many[1], type_number())
+        entity list_type_value = llvm_ast_node_type(lowerer, node.many[0])
+        entity element = builtin_type(list_type_value.element)
+        when text.length(element.name) == 0 { element = structure_type(list_type_value.element) }
+        entity value = llvm_ast_as(lowerer, node.many[2], element)
+        entity boxed = llvm_codegen_box_value(lowerer.codegen, value.value, element)
+        llvm_codegen_call_runtime(lowerer.codegen, "void", "mutyx_list_insert", ["ptr " + values.value, "i64 " + index.value, "i64 " + boxed])
+        return LlvmValue("", type_void())
+    }
+    when qualified == "collections.join" {
+        entity values = llvm_ast_expression(lowerer, node.many[0])
+        entity separator = llvm_ast_as(lowerer, node.many[1], type_text())
+        return LlvmValue(llvm_codegen_call_runtime(lowerer.codegen, "ptr", "mutyx_list_join", ["ptr " + values.value, "ptr " + separator.value]), type_text())
+    }
+    when qualified == "time.millis" or qualified == "time.now" {
+        entity runtime_name = "mutyx_now"
+        when qualified == "time.millis" { runtime_name = "mutyx_millis" }
+        return LlvmValue(llvm_codegen_call_runtime(lowerer.codegen, "i64", runtime_name, []), type_number())
+    }
+    when qualified == "time.iso8601" {
+        entity timestamp = llvm_ast_as(lowerer, node.many[0], type_number())
+        return LlvmValue(llvm_codegen_call_runtime(lowerer.codegen, "ptr", "mutyx_iso8601", ["i64 " + timestamp.value]), type_text())
+    }
+    when qualified == "time.sleep" {
+        entity duration = llvm_ast_as(lowerer, node.many[0], type_number())
+        llvm_codegen_call_runtime(lowerer.codegen, "void", "mutyx_sleep", ["i64 " + duration.value])
+        return LlvmValue("", type_void())
+    }
+    when qualified == "system.run" {
+        entity arguments = llvm_ast_expression(lowerer, node.many[0])
+        return LlvmValue(llvm_codegen_call_runtime(lowerer.codegen, "i64", "mutyx_system_run", ["ptr " + arguments.value]), type_number())
+    }
+    when qualified == "system.run_until" {
+        entity arguments = llvm_ast_expression(lowerer, node.many[0])
+        entity marker = llvm_ast_as(lowerer, node.many[1], type_text())
+        entity timeout = llvm_ast_as(lowerer, node.many[2], type_number())
+        return LlvmValue(llvm_codegen_call_runtime(lowerer.codegen, "i64", "mutyx_system_run_until", ["ptr " + arguments.value, "ptr " + marker.value, "i64 " + timeout.value]), type_number())
+    }
+    when qualified == "threads.spawn" {
+        when node.many[0] < 0 or node.many[1] < 0 { return llvm_ast_thread_unsupported(lowerer, node) }
+        entity name_node = lowerer.work.analyzer.arena.nodes[node.many[0]]
+        entity arguments_node = lowerer.work.analyzer.arena.nodes[node.many[1]]
+        entity arguments_literal = arguments_node.kind == "ListLiteral"
+        entity task_info = TaskInfo(-1, "", -1, [], [], type_error(), 0)
+        entity found = false
+        entity varying_arity = false
+        entity varying_types = false
+        entity typed_dispatch = false
+        entity dynamic_selector = ""
+        entity data_selector = ""
+        entity type_validator_name = ""
+        entity possible: TaskInfo[] = []
+        when name_node.kind == "TextLiteral" {
+            loop each lowerer.work.analyzer.tasks as candidate {
+                when candidate.name == name_node.s1 { task_info = candidate; found = true; break }
+            }
+            when found { collections.push(possible, task_info) }
+        } else {
+            loop each lowerer.work.analyzer.tasks as candidate {
+                when candidate.name != "__script__" {
+                    when not found { task_info = candidate; found = true }
+                    collections.push(possible, candidate)
+                }
+            }
+        }
+        loop each possible as candidate {
+            when collections.length(candidate.param_types) != collections.length(task_info.param_types) { varying_arity = true }
+            when collections.length(candidate.param_types) > collections.length(task_info.param_types) { task_info = candidate }
+        }
+        loop each possible as candidate {
+            when collections.length(candidate.param_types) == collections.length(task_info.param_types) {
+                entity param_index = 0
+                loop each candidate.param_types as candidate_type {
+                    when candidate_type.name != task_info.param_types[param_index].name { varying_types = true }
+                    param_index += 1
+                }
+            }
+        }
+        when varying_arity and varying_types { return llvm_ast_thread_unsupported(lowerer, node) }
+        typed_dispatch = varying_types and not varying_arity
+        entity argument_list = ""
+        entity name_value = LlvmValue("", type_error())
+        entity data = "null"
+        when found and arguments_literal and not varying_arity and collections.length(task_info.param_types) != collections.length(arguments_node.many) { return llvm_ast_thread_unsupported(lowerer, node) }
+        when found and not arguments_literal and not varying_arity and not typed_dispatch {
+            entity argument_type = llvm_ast_node_type(lowerer, node.many[1])
+            when argument_type.kind != "list" { return llvm_ast_thread_unsupported(lowerer, node) }
+            loop each task_info.param_types as param_type {
+                when argument_type.element != param_type.name { return llvm_ast_thread_unsupported(lowerer, node) }
+            }
+            entity list_value = llvm_ast_expression(lowerer, node.many[1])
+            argument_list = list_value.value
+            llvm_codegen_call_runtime(lowerer.codegen, "void", "mutyx_thread_validate_arguments", ["ptr " + argument_list, "i64 " + core.to_text(collections.length(task_info.param_types)), "ptr " + llvm_module_string_constant(lowerer.codegen.module, task_info.name)])
+        }
+        when varying_arity {
+            when not arguments_literal {
+                entity argument_type = llvm_ast_node_type(lowerer, node.many[1])
+                when argument_type.kind != "list" { return llvm_ast_thread_unsupported(lowerer, node) }
+                loop each possible as candidate {
+                    loop each candidate.param_types as param_type {
+                        when argument_type.element != param_type.name { return llvm_ast_thread_unsupported(lowerer, node) }
+                    }
+                }
+            }
+            dynamic_selector = llvm_ast_thread_selector(lowerer.codegen, possible)
+            entity selector_index = collections.length(lowerer.codegen.module.functions) - 1
+            entity arity_name = "mutyx_thread_arity_" + core.to_text(selector_index)
+            llvm_ast_thread_arity_selector(lowerer.codegen, possible, arity_name)
+            entity argument_type = type_error()
+            when arguments_literal {
+                when collections.length(arguments_node.many) > collections.length(task_info.param_types) { return llvm_ast_thread_unsupported(lowerer, node) }
+                entity element_type = task_info.param_types[0]
+                entity kind = -1
+                when element_type.kind == "number" { kind = 0 }
+                elsewhen element_type.kind == "decimal" { kind = 1 }
+                elsewhen element_type.kind == "text" { kind = 2 }
+                elsewhen element_type.kind == "boolean" { kind = 3 }
+                elsewhen element_type.kind == "struct" { kind = 4 }
+                when kind < 0 { return llvm_ast_thread_unsupported(lowerer, node) }
+                argument_list = llvm_codegen_call_runtime(lowerer.codegen, "ptr", "mutyx_list_new", ["i64 " + core.to_text(collections.length(arguments_node.many)), "i64 " + core.to_text(kind)])
+                entity argument_index = 0
+                loop each arguments_node.many as argument_node {
+                    entity value = llvm_ast_as(lowerer, argument_node, element_type)
+                    entity boxed = llvm_codegen_box_value(lowerer.codegen, value.value, element_type)
+                    llvm_codegen_call_runtime(lowerer.codegen, "void", "mutyx_list_set", ["ptr " + argument_list, "i64 " + core.to_text(argument_index), "i64 " + boxed])
+                    argument_index += 1
+                }
+                argument_type = list_type(element_type)
+            } else {
+                argument_type = llvm_ast_node_type(lowerer, node.many[1])
+                entity list_value = llvm_ast_expression(lowerer, node.many[1])
+                argument_list = list_value.value
+            }
+            name_value = llvm_ast_as(lowerer, node.many[0], type_text())
+            entity expected = llvm_codegen_temp(lowerer.codegen)
+            llvm_codegen_emit(lowerer.codegen, expected + " = call i64 @" + arity_name + "(ptr " + name_value.value + ")")
+            llvm_codegen_call_runtime(lowerer.codegen, "void", "mutyx_thread_validate_arguments", ["ptr " + argument_list, "i64 " + expected, "ptr " + name_value.value])
+        }
+        when typed_dispatch {
+            dynamic_selector = llvm_ast_thread_selector(lowerer.codegen, possible)
+            entity selector_index = collections.length(lowerer.codegen.module.functions) - 1
+            data_selector = "mutyx_thread_data_" + core.to_text(selector_index)
+            llvm_ast_thread_data_selector(lowerer.codegen, data_selector, possible)
+            type_validator_name = "mutyx_thread_types_" + core.to_text(selector_index)
+            entity source_types: Type[] = []
+            when arguments_literal {
+                loop each arguments_node.many as argument_node {
+                    entity argument_info = lowerer.work.analyzer.arena.nodes[argument_node]
+                    when argument_info.kind != "NumberLiteral" and argument_info.kind != "TextLiteral" and argument_info.kind != "BooleanLiteral" and argument_info.kind != "Identifier" { return llvm_ast_thread_unsupported(lowerer, node) }
+                    collections.push(source_types, llvm_ast_node_type(lowerer, argument_node))
+                }
+            } else {
+                entity argument_type = llvm_ast_node_type(lowerer, node.many[1])
+                when argument_type.kind != "list" { return llvm_ast_thread_unsupported(lowerer, node) }
+                entity element_type = builtin_type(argument_type.element)
+                when element_type.kind == "error" { element_type = structure_type(argument_type.element) }
+                loop each task_info.param_types as unused_param {
+                    collections.push(source_types, element_type)
+                }
+                entity list_value = llvm_ast_expression(lowerer, node.many[1])
+                argument_list = list_value.value
+            }
+            entity mismatches: Number[] = []
+            loop each possible as candidate {
+                entity mismatch = -1
+                entity position = 0
+                loop each candidate.param_types as param_type {
+                    when source_types[position].name != param_type.name and mismatch < 0 { mismatch = position }
+                    position += 1
+                }
+                collections.push(mismatches, mismatch)
+            }
+            llvm_ast_thread_type_validator(lowerer.codegen, type_validator_name, possible, mismatches, source_types)
+            name_value = llvm_ast_as(lowerer, node.many[0], type_text())
+            when not arguments_literal {
+                llvm_codegen_call_runtime(lowerer.codegen, "void", "mutyx_thread_validate_arguments", ["ptr " + argument_list, "i64 " + core.to_text(collections.length(task_info.param_types)), "ptr " + name_value.value])
+            }
+            llvm_codegen_emit(lowerer.codegen, "call void @" + type_validator_name + "(ptr " + name_value.value + ")")
+            entity data_values: Text[] = []
+            entity candidate_index = 0
+            loop each possible as candidate {
+                when mismatches[candidate_index] >= 0 {
+                    collections.push(data_values, "null")
+                } else {
+                    entity task_data = llvm_codegen_call_runtime(lowerer.codegen, "ptr", "mutyx_alloc", ["i64 " + core.to_text(collections.length(task_info.param_types) * 8)])
+                    entity index = 0
+                    loop each candidate.param_types as param_type {
+                        entity value = ""
+                        when arguments_literal {
+                            value = llvm_ast_as(lowerer, arguments_node.many[index], param_type).value
+                        } else {
+                            entity boxed = llvm_codegen_call_runtime(lowerer.codegen, "i64", "mutyx_list_get", ["ptr " + argument_list, "i64 " + core.to_text(index)])
+                            value = llvm_codegen_unbox_value(lowerer.codegen, boxed, source_types[index])
+                        }
+                        value = llvm_ast_thread_clone_argument(lowerer, value, param_type)
+                        entity raw = llvm_codegen_box_value(lowerer.codegen, value, param_type)
+                        entity address = llvm_codegen_temp(lowerer.codegen)
+                        llvm_codegen_emit(lowerer.codegen, address + " = getelementptr i64, ptr " + task_data + ", i64 " + core.to_text(index))
+                        llvm_codegen_emit(lowerer.codegen, "store i64 " + raw + ", ptr " + address + ", align 8")
+                        index += 1
+                    }
+                    collections.push(data_values, task_data)
+                }
+                candidate_index += 1
+            }
+            entity selector_arguments: Text[] = ["ptr " + name_value.value]
+            loop each data_values as task_data_value { collections.push(selector_arguments, "ptr " + task_data_value) }
+            data = llvm_codegen_temp(lowerer.codegen)
+            llvm_codegen_emit(lowerer.codegen, data + " = call ptr @" + data_selector + "(" + collections.join(selector_arguments, ", ") + ")")
+        }
+        when varying_arity {
+            entity list_value_type = llvm_ast_node_type(lowerer, node.many[1])
+            when arguments_literal { list_value_type = list_type(task_info.param_types[0]) }
+            entity copied_arguments = llvm_ast_thread_clone_argument(lowerer, argument_list, list_value_type)
+            data = llvm_codegen_call_runtime(lowerer.codegen, "ptr", "mutyx_list_data", ["ptr " + copied_arguments])
+        }
+        when found and collections.length(task_info.param_types) > 0 and not varying_arity and not typed_dispatch {
+            loop each task_info.param_types as param_type {
+                when param_type.kind == "list" and param_type.element_kind != "number" and param_type.element_kind != "decimal" and param_type.element_kind != "text" and param_type.element_kind != "boolean" and param_type.element_kind != "struct" { return llvm_ast_thread_unsupported(lowerer, node) }
+            }
+            data = llvm_codegen_call_runtime(lowerer.codegen, "ptr", "mutyx_alloc", ["i64 " + core.to_text(collections.length(task_info.param_types) * 8)])
+            entity index = 0
+            loop each task_info.param_types as param_type {
+                entity value = ""
+                when arguments_literal {
+                    entity argument_node = arguments_node.many[index]
+                    value = llvm_ast_as(lowerer, argument_node, param_type).value
+                } else {
+                    entity boxed = llvm_codegen_call_runtime(lowerer.codegen, "i64", "mutyx_list_get", ["ptr " + argument_list, "i64 " + core.to_text(index)])
+                    value = boxed
+                    when param_type.kind == "decimal" {
+                        value = llvm_codegen_temp(lowerer.codegen)
+                        llvm_codegen_emit(lowerer.codegen, value + " = bitcast i64 " + boxed + " to double")
+                    } elsewhen param_type.kind == "boolean" {
+                        value = llvm_codegen_temp(lowerer.codegen)
+                        llvm_codegen_emit(lowerer.codegen, value + " = trunc i64 " + boxed + " to i1")
+                    } elsewhen param_type.kind == "text" or param_type.kind == "list" or param_type.kind == "struct" {
+                        value = llvm_codegen_temp(lowerer.codegen)
+                        llvm_codegen_emit(lowerer.codegen, value + " = inttoptr i64 " + boxed + " to ptr")
+                    }
+                }
+                value = llvm_ast_thread_clone_argument(lowerer, value, param_type)
+                entity raw = value
+                when param_type.kind == "decimal" {
+                    raw = llvm_codegen_temp(lowerer.codegen)
+                    llvm_codegen_emit(lowerer.codegen, raw + " = bitcast double " + value + " to i64")
+                } elsewhen param_type.kind == "boolean" {
+                    raw = llvm_codegen_temp(lowerer.codegen)
+                    llvm_codegen_emit(lowerer.codegen, raw + " = zext i1 " + value + " to i64")
+                } elsewhen param_type.kind == "text" or param_type.kind == "list" or param_type.kind == "struct" {
+                    raw = llvm_codegen_temp(lowerer.codegen)
+                    llvm_codegen_emit(lowerer.codegen, raw + " = ptrtoint ptr " + value + " to i64")
+                }
+                entity address = llvm_codegen_temp(lowerer.codegen)
+                llvm_codegen_emit(lowerer.codegen, address + " = getelementptr i64, ptr " + data + ", i64 " + core.to_text(index))
+                llvm_codegen_emit(lowerer.codegen, "store i64 " + raw + ", ptr " + address + ", align 8")
+                index += 1
+            }
+        }
+        entity callback = "null"
+        when name_node.kind == "TextLiteral" and found { callback = "@mutyx_thread_entry_" + core.to_text(task_info.function_index) }
+        when name_node.kind != "TextLiteral" {
+            when not varying_arity and not typed_dispatch { name_value = llvm_ast_as(lowerer, node.many[0], type_text()) }
+            entity selector = dynamic_selector
+            when text.length(selector) == 0 { selector = llvm_ast_thread_selector(lowerer.codegen, possible) }
+            entity callback_value = llvm_codegen_temp(lowerer.codegen)
+            llvm_codegen_emit(lowerer.codegen, callback_value + " = call ptr @" + selector + "(ptr " + name_value.value + ")")
+            callback = callback_value
+        }
+        entity handle = llvm_codegen_call_runtime(lowerer.codegen, "i64", "mutyx_thread_spawn", ["ptr " + callback, "ptr " + data, "ptr " + name_value.value])
+        return LlvmValue(handle, type_number())
+    }
+    when qualified == "threads.join_number" or qualified == "threads.join_text" or qualified == "threads.join_decimal" or qualified == "threads.join_boolean" {
+        entity handle = llvm_ast_as(lowerer, node.many[0], type_number())
+        when qualified == "threads.join_decimal" {
+            entity bits = llvm_codegen_call_runtime(lowerer.codegen, "i64", "mutyx_thread_join_decimal", ["i64 " + handle.value])
+            entity value = llvm_codegen_temp(lowerer.codegen)
+            llvm_codegen_emit(lowerer.codegen, value + " = bitcast i64 " + bits + " to double")
+            return LlvmValue(value, type_decimal())
+        }
+        entity expected = 0
+        when qualified == "threads.join_text" { expected = 2 }
+        elsewhen qualified == "threads.join_boolean" { expected = 3 }
+        entity raw = llvm_codegen_call_runtime(lowerer.codegen, "i64", "mutyx_thread_join_result", ["i64 " + handle.value, "i64 " + core.to_text(expected)])
+        when qualified == "threads.join_number" { return LlvmValue(raw, type_number()) }
+        entity result = llvm_codegen_temp(lowerer.codegen)
+        when qualified == "threads.join_text" {
+            llvm_codegen_emit(lowerer.codegen, result + " = inttoptr i64 " + raw + " to ptr")
+            return LlvmValue(result, type_text())
+        }
+        llvm_codegen_emit(lowerer.codegen, result + " = icmp ne i64 " + raw + ", 0")
+        return LlvmValue(result, type_boolean())
+    }
+    when qualified == "threads.wait" {
+        entity handle = llvm_ast_as(lowerer, node.many[0], type_number())
+        llvm_codegen_call_runtime(lowerer.codegen, "void", "mutyx_thread_wait", ["i64 " + handle.value])
+        return LlvmValue("", type_void())
+    }
+    when qualified == "threads.done" {
+        entity handle = llvm_ast_as(lowerer, node.many[0], type_number())
+        entity raw = llvm_codegen_call_runtime(lowerer.codegen, "i64", "mutyx_thread_done", ["i64 " + handle.value])
+        entity result = llvm_codegen_temp(lowerer.codegen)
+        llvm_codegen_emit(lowerer.codegen, result + " = icmp ne i64 " + raw + ", 0")
+        return LlvmValue(result, type_boolean())
+    }
+    when qualified == "threads.cpu_count" {
+        return LlvmValue(llvm_codegen_call_runtime(lowerer.codegen, "i64", "mutyx_cpu_count", []), type_number())
+    }
+    when qualified == "system.process_stdout" { return LlvmValue(llvm_codegen_call_runtime(lowerer.codegen, "ptr", "mutyx_process_stdout", []), type_text()) }
+    when qualified == "system.process_stderr" { return LlvmValue(llvm_codegen_call_runtime(lowerer.codegen, "ptr", "mutyx_process_stderr", []), type_text()) }
+    when qualified == "system.process_started" { return LlvmValue(llvm_codegen_runtime_boolean(lowerer.codegen, "mutyx_process_started", []), type_boolean()) }
+    when qualified == "system.args" {
+        return LlvmValue(llvm_codegen_call_runtime(lowerer.codegen, "ptr", "mutyx_args", []), return_type)
+    }
+    when qualified == "system.read_key" { return LlvmValue(llvm_codegen_call_runtime(lowerer.codegen, "ptr", "mutyx_read_key", []), type_text()) }
+    when qualified == "system.os" { return LlvmValue(llvm_codegen_call_runtime(lowerer.codegen, "ptr", "mutyx_os", []), type_text()) }
+    when qualified == "system.arch" { return LlvmValue(llvm_codegen_call_runtime(lowerer.codegen, "ptr", "mutyx_arch", []), type_text()) }
+    when qualified == "system.runtime" { return LlvmValue(llvm_codegen_call_runtime(lowerer.codegen, "ptr", "mutyx_runtime_version", []), type_text()) }
+    when qualified == "system.env" {
+        entity name = llvm_ast_as(lowerer, node.many[0], type_text())
+        return LlvmValue(llvm_codegen_call_runtime(lowerer.codegen, "ptr", "mutyx_env", ["ptr " + name.value]), type_text())
+    }
+    when qualified == "system.exit" {
+        entity code = llvm_ast_as(lowerer, node.many[0], type_number())
+        llvm_codegen_call_runtime(lowerer.codegen, "void", "mutyx_exit", ["i64 " + code.value])
+        return LlvmValue("", type_void())
+    }
+    when qualified == "math.pi" { return LlvmValue("3.141592653589793", type_decimal()) }
+    when qualified == "math.sqrt" {
+        entity value = llvm_ast_as(lowerer, node.many[0], type_decimal())
+        llvm_codegen_guard_negative_decimal(lowerer.codegen, value.value)
+        llvm_module_declare(lowerer.codegen.module, "double", "llvm.sqrt.f64", ["double"])
+        entity result = llvm_codegen_temp(lowerer.codegen)
+        llvm_codegen_emit(lowerer.codegen, result + " = call double @llvm.sqrt.f64(double " + value.value + ")")
+        return LlvmValue(result, type_decimal())
+    }
+    when qualified == "math.pow" {
+        entity left = llvm_ast_as(lowerer, node.many[0], type_decimal())
+        entity right = llvm_ast_as(lowerer, node.many[1], type_decimal())
+        return LlvmValue(llvm_codegen_call_runtime(lowerer.codegen, "double", "mutyx_pow", ["double " + left.value, "double " + right.value]), type_decimal())
+    }
+    when qualified == "math.float_bits" {
+        entity value = llvm_ast_as(lowerer, node.many[0], type_decimal())
+        return LlvmValue(llvm_codegen_call_runtime(lowerer.codegen, "i64", "mutyx_float_bits", ["double " + value.value]), type_number())
+    }
+    when qualified == "math.bits_float" {
+        entity value = llvm_ast_as(lowerer, node.many[0], type_number())
+        return LlvmValue(llvm_codegen_call_runtime(lowerer.codegen, "double", "mutyx_bits_float", ["i64 " + value.value]), type_decimal())
+    }
+    when qualified == "math.floor" or qualified == "math.ceil" or qualified == "math.round" {
+        entity value = llvm_ast_as(lowerer, node.many[0], type_decimal())
+        entity runtime_name = "mutyx_floor"
+        when qualified == "math.ceil" { runtime_name = "mutyx_ceil" }
+        elsewhen qualified == "math.round" { runtime_name = "mutyx_round" }
+        return LlvmValue(llvm_codegen_call_runtime(lowerer.codegen, "i64", runtime_name, ["double " + value.value]), type_number())
+    }
+    when qualified == "math.abs" or qualified == "math.min" or qualified == "math.max" {
+        entity left = llvm_ast_as(lowerer, node.many[0], type_number())
+        entity name = "llvm.abs.i64"
+        entity parameters: Text[] = ["i64", "i1"]
+        entity arguments: Text[] = ["i64 " + left.value, "i1 false"]
+        when qualified == "math.min" or qualified == "math.max" {
+            entity right = llvm_ast_as(lowerer, node.many[1], type_number())
+            name = "llvm.smin.i64"
+            when qualified == "math.max" { name = "llvm.smax.i64" }
+            parameters = ["i64", "i64"]
+            arguments = ["i64 " + left.value, "i64 " + right.value]
+        }
+        llvm_module_declare(lowerer.codegen.module, "i64", name, parameters)
+        entity result = llvm_codegen_temp(lowerer.codegen)
+        llvm_codegen_emit(lowerer.codegen, result + " = call i64 @" + name + "(" + collections.join(arguments, ", ") + ")")
+        return LlvmValue(result, type_number())
+    }
+    when qualified == "random.seed" or qualified == "random.int" or qualified == "random.decimal" or qualified == "random.bool" {
+        when qualified == "random.seed" {
+            entity seed = llvm_ast_as(lowerer, node.many[0], type_number())
+            llvm_codegen_call_runtime(lowerer.codegen, "void", "mutyx_random_seed", ["i64 " + seed.value])
+            return LlvmValue("", type_void())
+        }
+        when qualified == "random.int" {
+            entity low = llvm_ast_as(lowerer, node.many[0], type_number())
+            entity high = llvm_ast_as(lowerer, node.many[1], type_number())
+            return LlvmValue(llvm_codegen_call_runtime(lowerer.codegen, "i64", "mutyx_random_int", ["i64 " + low.value, "i64 " + high.value]), type_number())
+        }
+        when qualified == "random.decimal" { return LlvmValue(llvm_codegen_call_runtime(lowerer.codegen, "double", "mutyx_random_decimal", []), type_decimal()) }
+        return LlvmValue(llvm_codegen_runtime_boolean(lowerer.codegen, "mutyx_random_bool", []), type_boolean())
+    }
+    when qualified == "system.is_console" or qualified == "system.stdout_is_console" {
+        entity runtime_name = "mutyx_is_console"
+        when qualified == "system.stdout_is_console" { runtime_name = "mutyx_is_stdout_console" }
+        entity raw = llvm_codegen_call_runtime(lowerer.codegen, "i32", runtime_name, [])
+        entity flag = llvm_codegen_temp(lowerer.codegen)
+        llvm_codegen_emit(lowerer.codegen, flag + " = icmp ne i32 " + raw + ", 0")
+        return LlvmValue(flag, type_boolean())
+    }
+    when qualified == "system.console_width" or qualified == "system.console_height" {
+        entity runtime_name = "mutyx_console_width"
+        when qualified == "system.console_height" { runtime_name = "mutyx_console_height" }
+        entity raw = llvm_codegen_call_runtime(lowerer.codegen, "i32", runtime_name, [])
+        entity widened = llvm_codegen_temp(lowerer.codegen)
+        llvm_codegen_emit(lowerer.codegen, widened + " = sext i32 " + raw + " to i64")
+        return LlvmValue(widened, type_number())
+    }
+    when qualified == "system.blit" {
+        entity pixels = llvm_ast_expression(lowerer, node.many[0])
+        entity width = llvm_ast_as(lowerer, node.many[1], type_number())
+        entity height = llvm_ast_as(lowerer, node.many[2], type_number())
+        llvm_codegen_call_runtime(lowerer.codegen, "void", "mutyx_blit", ["ptr " + pixels.value, "i64 " + width.value, "i64 " + height.value])
+        return LlvmValue("", type_void())
+    }
+    when qualified == "system.blit_cells" {
+        entity codes = llvm_ast_expression(lowerer, node.many[0])
+        entity styles = llvm_ast_expression(lowerer, node.many[1])
+        entity width = llvm_ast_as(lowerer, node.many[2], type_number())
+        entity height = llvm_ast_as(lowerer, node.many[3], type_number())
+        llvm_codegen_call_runtime(lowerer.codegen, "void", "mutyx_blit_cells", ["ptr " + codes.value, "ptr " + styles.value, "i64 " + width.value, "i64 " + height.value])
+        return LlvmValue("", type_void())
+    }
+    entity errors = lowerer.error
+    errors[0] = "'" + qualified + "' is not implemented in the LLVM back end yet."
+    entity module = lowerer.codegen.module
+    entity error_line = module.error_line
+    error_line[0] = node.line
+    entity error_column = module.error_column
+    error_column[0] = node.column
+    entity error_suggestion = module.error_suggestion
+    error_suggestion[0] = llvm_ast_unsupported_builtin_suggestion()
+    return LlvmValue("", type_error())
+}
+
+task llvm_ast_thread_clone_struct(lowerer: LlvmAstLowerer, name: Text) -> Text {
+    entity index = 0
+    entity structure_info = StructureInfo(-1, "", [])
+    entity found = false
+    loop each lowerer.work.analyzer.structures as candidate {
+        when candidate.name == name { structure_info = candidate; found = true; break }
+        index += 1
+    }
+    when not found { return "" }
+    entity helper_name = "mutyx_thread_clone_struct_" + core.to_text(index)
+    loop each lowerer.thread_clone_names as existing {
+        when existing == name { return helper_name }
+    }
+    collections.push(lowerer.thread_clone_names, name)
+    entity codegen = lowerer.codegen
+    entity saved_function = codegen.current_function[0]
+    entity saved_max_locals = codegen.max_locals[0]
+    llvm_codegen_begin(codegen, helper_name, type_text(), ["ptr %source"], 1)
+    entity allocation_size = collections.length(structure_info.fields) * 8
+    when allocation_size < 8 { allocation_size = 8 }
+    entity clone = llvm_codegen_call_runtime(codegen, "ptr", "mutyx_alloc", ["i64 " + core.to_text(allocation_size)])
+    entity field_index = 0
+    loop each structure_info.fields as field {
+        entity address = llvm_codegen_temp(codegen)
+        entity raw = llvm_codegen_temp(codegen)
+        llvm_codegen_emit(codegen, address + " = getelementptr i64, ptr %source, i64 " + core.to_text(field_index))
+        llvm_codegen_emit(codegen, raw + " = load i64, ptr " + address + ", align 8")
+        entity field_type = field.ty
+        when field_type.kind == "struct" {
+            entity pointer = llvm_codegen_temp(codegen)
+            llvm_codegen_emit(codegen, pointer + " = inttoptr i64 " + raw + " to ptr")
+            entity nested_helper = llvm_ast_thread_clone_struct(lowerer, field_type.name)
+            entity copied = llvm_codegen_temp(codegen)
+            llvm_codegen_emit(codegen, copied + " = call ptr @" + nested_helper + "(ptr " + pointer + ")")
+            raw = llvm_codegen_temp(codegen)
+            llvm_codegen_emit(codegen, raw + " = ptrtoint ptr " + copied + " to i64")
+        } elsewhen field_type.kind == "list" {
+            entity pointer = llvm_codegen_temp(codegen)
+            llvm_codegen_emit(codegen, pointer + " = inttoptr i64 " + raw + " to ptr")
+            entity copied = ""
+            when field_type.element_kind == "struct" {
+                entity nested_helper = llvm_ast_thread_clone_struct(lowerer, field_type.element)
+                copied = llvm_codegen_call_runtime(codegen, "ptr", "mutyx_list_clone_with", ["ptr " + pointer, "ptr @" + nested_helper])
+            } else {
+                copied = llvm_codegen_call_runtime(codegen, "ptr", "mutyx_list_clone", ["ptr " + pointer])
+            }
+            raw = llvm_codegen_temp(codegen)
+            llvm_codegen_emit(codegen, raw + " = ptrtoint ptr " + copied + " to i64")
+        }
+        entity destination = llvm_codegen_temp(codegen)
+        llvm_codegen_emit(codegen, destination + " = getelementptr i64, ptr " + clone + ", i64 " + core.to_text(field_index))
+        llvm_codegen_emit(codegen, "store i64 " + raw + ", ptr " + destination + ", align 8")
+        field_index += 1
+    }
+    llvm_codegen_terminate(codegen, "ret ptr " + clone)
+    entity current = codegen.current_function
+    current[0] = saved_function
+    entity max_locals = codegen.max_locals
+    max_locals[0] = saved_max_locals
+    return helper_name
+}
+
+task llvm_ast_thread_clone_argument(lowerer: LlvmAstLowerer, value: Text, ty: Type) -> Text {
+    when ty.kind == "struct" {
+        entity helper = llvm_ast_thread_clone_struct(lowerer, ty.name)
+        entity copied = llvm_codegen_temp(lowerer.codegen)
+        llvm_codegen_emit(lowerer.codegen, copied + " = call ptr @" + helper + "(ptr " + value + ")")
+        return copied
+    }
+    when ty.kind == "list" {
+        when ty.element_kind == "struct" {
+            entity helper = llvm_ast_thread_clone_struct(lowerer, ty.element)
+            return llvm_codegen_call_runtime(lowerer.codegen, "ptr", "mutyx_list_clone_with", ["ptr " + value, "ptr @" + helper])
+        }
+        return llvm_codegen_call_runtime(lowerer.codegen, "ptr", "mutyx_list_clone", ["ptr " + value])
+    }
+    return value
+}
+
+task llvm_ast_thread_selector(codegen: LlvmCodegen, possible: TaskInfo[]) -> Text {
+    entity helper_name = "mutyx_thread_select_" + core.to_text(collections.length(codegen.module.functions))
+    entity saved_function = codegen.current_function[0]
+    entity saved_max_locals = codegen.max_locals[0]
+    llvm_codegen_begin(codegen, helper_name, type_text(), ["ptr %name"], 1)
+    entity selected = "null"
+    loop each possible as task_info {
+        entity literal = llvm_module_string_constant(codegen.module, task_info.name)
+        entity compared = llvm_codegen_call_runtime(codegen, "i64", "mutyx_text_cmp", ["ptr %name", "ptr " + literal])
+        entity matched = llvm_codegen_temp(codegen)
+        llvm_codegen_emit(codegen, matched + " = icmp eq i64 " + compared + ", 0")
+        entity next = llvm_codegen_temp(codegen)
+        llvm_codegen_emit(codegen, next + " = select i1 " + matched + ", ptr @mutyx_thread_entry_" + core.to_text(task_info.function_index) + ", ptr " + selected)
+        selected = next
+    }
+    llvm_codegen_terminate(codegen, "ret ptr " + selected)
+    entity current = codegen.current_function
+    current[0] = saved_function
+    entity max_locals = codegen.max_locals
+    max_locals[0] = saved_max_locals
+    return helper_name
+}
+
+task llvm_ast_thread_arity_selector(codegen: LlvmCodegen, possible: TaskInfo[], helper_name: Text) {
+    entity saved_function = codegen.current_function[0]
+    entity saved_max_locals = codegen.max_locals[0]
+    llvm_codegen_begin(codegen, helper_name, type_number(), ["ptr %name"], 1)
+    entity selected = "-1"
+    loop each possible as task_info {
+        entity literal = llvm_module_string_constant(codegen.module, task_info.name)
+        entity compared = llvm_codegen_call_runtime(codegen, "i64", "mutyx_text_cmp", ["ptr %name", "ptr " + literal])
+        entity matched = llvm_codegen_temp(codegen)
+        llvm_codegen_emit(codegen, matched + " = icmp eq i64 " + compared + ", 0")
+        entity next = llvm_codegen_temp(codegen)
+        llvm_codegen_emit(codegen, next + " = select i1 " + matched + ", i64 " + core.to_text(collections.length(task_info.param_types)) + ", i64 " + selected)
+        selected = next
+    }
+    llvm_codegen_terminate(codegen, "ret i64 " + selected)
+    entity current = codegen.current_function
+    current[0] = saved_function
+    entity max_locals = codegen.max_locals
+    max_locals[0] = saved_max_locals
+}
+
+task llvm_ast_thread_data_selector(codegen: LlvmCodegen, helper_name: Text, possible: TaskInfo[]) {
+    entity parameters: Text[] = ["ptr %name"]
+    entity index = 0
+    loop each possible as unused_task {
+        collections.push(parameters, "ptr %data" + core.to_text(index))
+        index += 1
+    }
+    entity saved_function = codegen.current_function[0]
+    entity saved_max_locals = codegen.max_locals[0]
+    llvm_codegen_begin(codegen, helper_name, type_text(), parameters, 1)
+    entity selected = "null"
+    index = 0
+    loop each possible as task_info {
+        entity literal = llvm_module_string_constant(codegen.module, task_info.name)
+        entity compared = llvm_codegen_call_runtime(codegen, "i64", "mutyx_text_cmp", ["ptr %name", "ptr " + literal])
+        entity matched = llvm_codegen_temp(codegen)
+        llvm_codegen_emit(codegen, matched + " = icmp eq i64 " + compared + ", 0")
+        entity next = llvm_codegen_temp(codegen)
+        llvm_codegen_emit(codegen, next + " = select i1 " + matched + ", ptr %data" + core.to_text(index) + ", ptr " + selected)
+        selected = next
+        index += 1
+    }
+    llvm_codegen_terminate(codegen, "ret ptr " + selected)
+    entity current = codegen.current_function
+    current[0] = saved_function
+    entity max_locals = codegen.max_locals
+    max_locals[0] = saved_max_locals
+}
+
+task llvm_ast_thread_type_validator(codegen: LlvmCodegen, helper_name: Text, possible: TaskInfo[], mismatches: Number[], source_types: Type[]) {
+    entity saved_function = codegen.current_function[0]
+    entity saved_max_locals = codegen.max_locals[0]
+    llvm_codegen_begin(codegen, helper_name, type_void(), ["ptr %name"], 1)
+    entity check_block = 0
+    entity candidate_index = 0
+    loop each possible as task_info {
+        llvm_codegen_start_block(codegen, check_block)
+        entity literal = llvm_module_string_constant(codegen.module, task_info.name)
+        entity compared = llvm_codegen_call_runtime(codegen, "i64", "mutyx_text_cmp", ["ptr %name", "ptr " + literal])
+        entity matched = llvm_codegen_temp(codegen)
+        llvm_codegen_emit(codegen, matched + " = icmp eq i64 " + compared + ", 0")
+        entity task_block = llvm_codegen_new_block(codegen, "task" + core.to_text(candidate_index))
+        entity next_block = llvm_codegen_new_block(codegen, "check")
+        entity function = codegen.module.functions[codegen.current_function[0]]
+        entity labels = function.block_labels
+        llvm_codegen_terminate(codegen, "br i1 " + matched + ", label %" + labels[task_block] + ", label %" + labels[next_block])
+        llvm_codegen_start_block(codegen, task_block)
+        when mismatches[candidate_index] >= 0 {
+            entity mismatch = mismatches[candidate_index]
+            entity expected = task_info.param_types[mismatch]
+            entity actual = source_types[mismatch]
+            llvm_codegen_call_runtime(codegen, "void", "mutyx_thread_argument_type_fail", ["ptr %name", "i64 " + core.to_text(mismatch), "ptr " + llvm_module_string_constant(codegen.module, expected.name), "ptr " + llvm_module_string_constant(codegen.module, actual.name)])
+            llvm_codegen_terminate(codegen, "unreachable")
+        } else {
+            llvm_codegen_terminate(codegen, "ret void")
+        }
+        check_block = next_block
+        candidate_index += 1
+    }
+    llvm_codegen_start_block(codegen, check_block)
+    llvm_codegen_terminate(codegen, "ret void")
+    entity current = codegen.current_function
+    current[0] = saved_function
+    entity max_locals = codegen.max_locals
+    max_locals[0] = saved_max_locals
+}
+
+task llvm_ast_thread_unsupported(lowerer: LlvmAstLowerer, node: Node) -> LlvmValue {
+    entity errors = lowerer.error
+    errors[0] = "Dynamic LLVM thread dispatch supports different arities when argument types share the same type at every shared position; incompatible parameter types and unsupported argument lists are not implemented."
+    return LlvmValue("", type_error())
+}
+
+task llvm_ast_thread_adapter(codegen: LlvmCodegen, task_info: TaskInfo) {
+    entity adapter_name = "mutyx_thread_entry_" + core.to_text(task_info.function_index)
+    llvm_codegen_begin(codegen, adapter_name, type_void(), ["ptr %record"], 1)
+    entity task_name = "mutyx_task_" + core.to_text(task_info.function_index) + "_" + task_info.name
+    entity call_arguments: Text[] = []
+    when collections.length(task_info.param_types) > 0 {
+        entity data = llvm_codegen_call_runtime(codegen, "ptr", "mutyx_thread_data", ["ptr %record"])
+        entity index = 0
+        loop each task_info.param_types as param_type {
+            entity address = llvm_codegen_temp(codegen)
+            entity raw = llvm_codegen_temp(codegen)
+            llvm_codegen_emit(codegen, address + " = getelementptr i64, ptr " + data + ", i64 " + core.to_text(index))
+            llvm_codegen_emit(codegen, raw + " = load i64, ptr " + address + ", align 8")
+            entity value = raw
+            when param_type.kind == "decimal" {
+                value = llvm_codegen_temp(codegen)
+                llvm_codegen_emit(codegen, value + " = bitcast i64 " + raw + " to double")
+            } elsewhen param_type.kind == "boolean" {
+                value = llvm_codegen_temp(codegen)
+                llvm_codegen_emit(codegen, value + " = trunc i64 " + raw + " to i1")
+            } elsewhen param_type.kind == "text" or param_type.kind == "list" or param_type.kind == "struct" {
+                value = llvm_codegen_temp(codegen)
+                llvm_codegen_emit(codegen, value + " = inttoptr i64 " + raw + " to ptr")
+            }
+            collections.push(call_arguments, llvm_codegen_ir_type(param_type) + " " + value)
+            index += 1
+        }
+    }
+    entity call_args = collections.join(call_arguments, ", ")
+    when task_info.return_type.kind == "void" {
+        llvm_codegen_emit(codegen, "call void @" + task_name + "(" + call_args + ")")
+        entity void_name = llvm_module_string_constant(codegen.module, "Void")
+        llvm_codegen_call_runtime(codegen, "void", "mutyx_thread_set_result", ["ptr %record", "i64 0", "i64 4", "ptr " + void_name])
+    } else {
+        entity ir_type = llvm_codegen_ir_type(task_info.return_type)
+        entity value = llvm_codegen_temp(codegen)
+        llvm_codegen_emit(codegen, value + " = call " + ir_type + " @" + task_name + "(" + call_args + ")")
+        entity boxed = value
+        entity kind = 0
+        when task_info.return_type.kind == "decimal" {
+            boxed = llvm_codegen_temp(codegen)
+            llvm_codegen_emit(codegen, boxed + " = bitcast double " + value + " to i64")
+            kind = 1
+        } elsewhen task_info.return_type.kind == "boolean" {
+            boxed = llvm_codegen_temp(codegen)
+            llvm_codegen_emit(codegen, boxed + " = zext i1 " + value + " to i64")
+            kind = 3
+        } elsewhen task_info.return_type.kind == "text" or task_info.return_type.kind == "list" or task_info.return_type.kind == "struct" {
+            boxed = llvm_codegen_temp(codegen)
+            llvm_codegen_emit(codegen, boxed + " = ptrtoint ptr " + value + " to i64")
+            when task_info.return_type.kind == "text" { kind = 2 }
+            elsewhen task_info.return_type.kind == "list" { kind = 5 }
+            else { kind = 6 }
+        }
+        entity result_name = llvm_module_string_constant(codegen.module, task_info.return_type.name)
+        llvm_codegen_call_runtime(codegen, "void", "mutyx_thread_set_result", ["ptr %record", "i64 " + boxed, "i64 " + core.to_text(kind), "ptr " + result_name])
+    }
+    llvm_codegen_terminate(codegen, "ret void")
+}
+
+task llvm_ast_unsupported_builtin_suggestion() -> Text {
+    entity supported: Text[] = [
+        "core.to_text", "core.write", "core.write_error", "core.read_line", "core.to_number", "core.to_decimal", "core.assert", "core.gc",
+        "text.length", "text.trim", "text.slice", "text.char_at", "text.starts_with", "text.ends_with", "text.contains", "text.index_of", "text.split", "text.repeat", "text.lower", "text.upper", "text.replace",
+        "collections.length", "collections.clear", "collections.contains", "collections.index_of", "collections.is_empty", "collections.push", "collections.sort_numbers", "collections.sort_text", "collections.remove_at", "collections.insert", "collections.reverse", "collections.join",
+        "text.code_at", "text.from_code", "text.from_codes", "core._text_from_codes",
+        "filesystem.exists", "filesystem.is_directory", "filesystem.file_size", "filesystem.remove_file", "filesystem.basename", "filesystem.join", "filesystem.read_text", "filesystem.write_text", "filesystem.write_bytes", "filesystem.read_bytes",
+        "system.blit", "system.blit_cells", "networking.listen", "networking.listen_public", "networking.port", "networking.accept", "networking.connect", "networking.send", "networking.recv", "networking.address", "networking.close",
+        "math.abs", "math.min", "math.max", "math.pi", "math.floor", "math.ceil", "math.round", "math.float_bits", "math.bits_float", "math.sqrt", "math.pow",
+        "random.seed", "random.int", "random.decimal", "random.bool", "time.millis", "time.now", "time.iso8601", "time.sleep",
+        "system.read_key", "system.is_console", "system.stdout_is_console", "system.console_width", "system.console_height", "system.env", "system.os", "system.arch", "system.runtime", "system.args", "system.run", "system.run_until", "threads.cpu_count", "threads.spawn", "threads.join_number", "threads.join_decimal", "threads.join_boolean", "threads.join_text", "threads.wait", "threads.done", "system.process_stdout", "system.process_stderr", "system.process_started", "system.exit",
+        "window.open", "window.close", "window.frameless", "window.opacity", "window.drag", "window.fill", "window.round", "window.ring", "window.line", "window.text", "window.text_width", "window.text_height", "window.present", "window.event", "window.mouse_x", "window.mouse_y", "window.closed", "window.visible",
+        "graphics3d.open", "graphics3d.begin_model", "graphics3d.end_model", "graphics3d.cube", "graphics3d.begin_frame", "graphics3d.camera", "graphics3d.draw_model", "graphics3d.hud_box", "graphics3d.hud_text", "graphics3d.present"
+    ]
+    return "Supported builtins: " + collections.join(supported, ", ") + ". Managed mode (`mutyx run`) supports the whole standard library."
+}
+
+task llvm_ast_graphics3d_call(lowerer: LlvmAstLowerer, node: Node, qualified: Text) -> LlvmValue {
+    entity name = "mutyx_graphics3d_open"
+    entity arguments: Text[] = []
+    when qualified == "graphics3d.begin_model" { name = "mutyx_graphics3d_begin_model" }
+    elsewhen qualified == "graphics3d.end_model" { name = "mutyx_graphics3d_end_model" }
+    elsewhen qualified == "graphics3d.draw_model" { name = "mutyx_graphics3d_draw_model" }
+    elsewhen qualified == "graphics3d.present" { name = "mutyx_graphics3d_present" }
+    elsewhen qualified == "graphics3d.hud_text" {
+        name = "mutyx_graphics3d_hud_text"
+        entity label = llvm_ast_as(lowerer, node.many[2], type_text())
+        entity x = llvm_ast_as(lowerer, node.many[0], type_number())
+        entity y = llvm_ast_as(lowerer, node.many[1], type_number())
+        entity colour = llvm_ast_as(lowerer, node.many[3], type_number())
+        arguments = ["ptr " + label.value, "i64 " + x.value, "i64 " + y.value, "i64 " + colour.value]
+    } else {
+        when qualified == "graphics3d.cube" { name = "mutyx_graphics3d_cube" }
+        elsewhen qualified == "graphics3d.begin_frame" { name = "mutyx_graphics3d_begin_frame" }
+        elsewhen qualified == "graphics3d.camera" { name = "mutyx_graphics3d_camera" }
+        elsewhen qualified == "graphics3d.hud_box" { name = "mutyx_graphics3d_hud_box" }
+        loop each node.many as item {
+            entity value = llvm_ast_as(lowerer, item, type_number())
+            collections.push(arguments, "i64 " + value.value)
+        }
+    }
+    llvm_codegen_call_runtime(lowerer.codegen, "void", name, arguments)
+    return LlvmValue("", type_void())
+}
+
+task llvm_ast_window_call(lowerer: LlvmAstLowerer, node: Node, qualified: Text) -> LlvmValue {
+    when qualified == "window.event" { return LlvmValue(llvm_codegen_call_runtime(lowerer.codegen, "ptr", "mutyx_window_event", []), type_text()) }
+    when qualified == "window.mouse_x" { return LlvmValue(llvm_codegen_call_runtime(lowerer.codegen, "i64", "mutyx_window_mouse_x", []), type_number()) }
+    when qualified == "window.mouse_y" { return LlvmValue(llvm_codegen_call_runtime(lowerer.codegen, "i64", "mutyx_window_mouse_y", []), type_number()) }
+    when qualified == "window.closed" or qualified == "window.visible" {
+        entity name = "mutyx_window_closed"
+        when qualified == "window.visible" { name = "mutyx_window_visible" }
+        return LlvmValue(llvm_codegen_runtime_boolean(lowerer.codegen, name, []), type_boolean())
+    }
+    when qualified == "window.present" or qualified == "window.close" or qualified == "window.drag" {
+        entity name = "mutyx_window_present"
+        when qualified == "window.close" { name = "mutyx_window_close" }
+        elsewhen qualified == "window.drag" { name = "mutyx_window_drag" }
+        llvm_codegen_call_runtime(lowerer.codegen, "void", name, [])
+        return LlvmValue("", type_void())
+    }
+    entity name = "mutyx_window_fill"
+    entity arguments: Text[] = []
+    when qualified == "window.open" {
+        name = "mutyx_window_open"
+        entity title = llvm_ast_as(lowerer, node.many[0], type_text())
+        collections.push(arguments, "ptr " + title.value)
+        entity width = llvm_ast_as(lowerer, node.many[1], type_number())
+        entity height = llvm_ast_as(lowerer, node.many[2], type_number())
+        collections.push(arguments, "i64 " + width.value)
+        collections.push(arguments, "i64 " + height.value)
+    } elsewhen qualified == "window.text" {
+        name = "mutyx_window_text"
+        entity x = llvm_ast_as(lowerer, node.many[0], type_number())
+        entity y = llvm_ast_as(lowerer, node.many[1], type_number())
+        entity value = llvm_ast_as(lowerer, node.many[2], type_text())
+        entity size = llvm_ast_as(lowerer, node.many[3], type_number())
+        entity weight = llvm_ast_as(lowerer, node.many[4], type_number())
+        entity colour = llvm_ast_as(lowerer, node.many[5], type_number())
+        arguments = ["ptr " + value.value, "i64 " + x.value, "i64 " + y.value, "i64 " + size.value, "i64 " + weight.value, "i64 " + colour.value]
+    } elsewhen qualified == "window.text_width" {
+        name = "mutyx_window_text_width"
+        entity value = llvm_ast_as(lowerer, node.many[0], type_text())
+        entity size = llvm_ast_as(lowerer, node.many[1], type_number())
+        entity weight = llvm_ast_as(lowerer, node.many[2], type_number())
+        arguments = ["ptr " + value.value, "i64 " + size.value, "i64 " + weight.value]
+        return LlvmValue(llvm_codegen_call_runtime(lowerer.codegen, "i64", name, arguments), type_number())
+    } elsewhen qualified == "window.text_height" {
+        name = "mutyx_window_text_height"
+        entity size = llvm_ast_as(lowerer, node.many[0], type_number())
+        entity weight = llvm_ast_as(lowerer, node.many[1], type_number())
+        arguments = ["i64 " + size.value, "i64 " + weight.value]
+        return LlvmValue(llvm_codegen_call_runtime(lowerer.codegen, "i64", name, arguments), type_number())
+    } else {
+        when qualified == "window.frameless" { name = "mutyx_window_frameless" }
+        elsewhen qualified == "window.opacity" { name = "mutyx_window_opacity" }
+        elsewhen qualified == "window.round" { name = "mutyx_window_round" }
+        elsewhen qualified == "window.ring" { name = "mutyx_window_ring" }
+        elsewhen qualified == "window.line" { name = "mutyx_window_line" }
+        entity at = 0
+        loop each node.many as item {
+            entity value = llvm_ast_as(lowerer, item, type_number())
+            collections.push(arguments, "i64 " + value.value)
+            at += 1
+        }
+    }
+    llvm_codegen_call_runtime(lowerer.codegen, "void", name, arguments)
+    return LlvmValue("", type_void())
+}
+
+task llvm_ast_short_circuit(lowerer: LlvmAstLowerer, op: Text, left_node: Number, right_node: Number) -> LlvmValue {
+    entity left = llvm_ast_expression(lowerer, left_node)
+    entity rhs_block = llvm_codegen_new_block(lowerer.codegen, "logic.rhs")
+    entity short_block = llvm_codegen_new_block(lowerer.codegen, "logic.short")
+    entity end = llvm_codegen_new_block(lowerer.codegen, "logic.end")
+    entity function = llvm_ast_function(lowerer)
+    entity short_value = "false"
+    when op == "and" {
+        llvm_codegen_terminate(lowerer.codegen, "br i1 " + left.value + ", label %" + function.block_labels[rhs_block] + ", label %" + function.block_labels[short_block])
+    } else {
+        short_value = "true"
+        llvm_codegen_terminate(lowerer.codegen, "br i1 " + left.value + ", label %" + function.block_labels[short_block] + ", label %" + function.block_labels[rhs_block])
+    }
+    llvm_codegen_start_block(lowerer.codegen, rhs_block)
+    entity right = llvm_ast_expression(lowerer, right_node)
+    entity rhs_end = function.current[0]
+    llvm_codegen_terminate(lowerer.codegen, "br label %" + function.block_labels[end])
+    llvm_codegen_start_block(lowerer.codegen, short_block)
+    llvm_codegen_terminate(lowerer.codegen, "br label %" + function.block_labels[end])
+    llvm_codegen_start_block(lowerer.codegen, end)
+    entity result = llvm_codegen_temp(lowerer.codegen)
+    llvm_codegen_emit(lowerer.codegen, result + " = phi i1 [ " + right.value + ", %" + function.block_labels[rhs_end] + " ], [ " + short_value + ", %" + function.block_labels[short_block] + " ]")
+    return LlvmValue(result, type_boolean())
+}
+
+task llvm_ast_print(lowerer: LlvmAstLowerer, value: LlvmValue) {
+    when value.ty.kind == "number" {
+        llvm_codegen_call_runtime(lowerer.codegen, "void", "mutyx_print_i64", ["i64 " + value.value])
+        return
+    }
+    when value.ty.kind == "decimal" {
+        llvm_codegen_call_runtime(lowerer.codegen, "void", "mutyx_print_f64", ["double " + value.value])
+        return
+    }
+    when value.ty.kind == "boolean" {
+        entity widened = llvm_codegen_temp(lowerer.codegen)
+        llvm_codegen_emit(lowerer.codegen, widened + " = zext i1 " + value.value + " to i32")
+        llvm_codegen_call_runtime(lowerer.codegen, "void", "mutyx_print_bool", ["i32 " + widened])
+        return
+    }
+    when value.ty.kind == "text" {
+        llvm_codegen_call_runtime(lowerer.codegen, "void", "mutyx_print_text", ["ptr " + value.value])
+        return
+    }
+    when value.ty.kind == "list" {
+        when value.ty.element_kind == "struct" {
+            entity rendered = llvm_ast_to_text(lowerer, value)
+            llvm_codegen_call_runtime(lowerer.codegen, "void", "mutyx_print_text", ["ptr " + rendered])
+            return
+        }
+        llvm_codegen_call_runtime(lowerer.codegen, "void", "mutyx_print_list", ["ptr " + value.value])
+        return
+    }
+    when value.ty.kind == "struct" {
+        entity rendered = llvm_ast_to_text(lowerer, value)
+        llvm_codegen_call_runtime(lowerer.codegen, "void", "mutyx_print_text", ["ptr " + rendered])
+        return
+    }
+    entity errors = lowerer.error
+    errors[0] = "Displaying the structure " + value.ty.name + " is not implemented natively."
+}
+
+task llvm_ast_block(lowerer: LlvmAstLowerer, block: Number) {
+    when block < 0 { return }
+    loop each lowerer.work.analyzer.arena.nodes[block].many as statement {
+        llvm_ast_statement(lowerer, statement)
+    }
+}
+
+task llvm_ast_statement(lowerer: LlvmAstLowerer, statement: Number) {
+    entity node = lowerer.work.analyzer.arena.nodes[statement]
+    llvm_function_ensure_block(llvm_ast_function(lowerer))
+    llvm_function_comment(llvm_ast_function(lowerer), "line " + core.to_text(node.line))
+    when node.kind == "EntityDecl" or node.kind == "Assignment" {
+        entity target = llvm_ast_node_type(lowerer, statement)
+        entity value = llvm_ast_expression(lowerer, node.a)
+        when node.kind == "Assignment" and node.s2 != "=" {
+            entity current = llvm_codegen_load_slot(lowerer.codegen, node.slot, target)
+            entity operation = text.char_at(node.s2, 0)
+            value = llvm_codegen_binary(lowerer.codegen, operation, current.value, target, value.value, value.ty, target)
+        } else {
+            value.value = llvm_codegen_coerce(lowerer.codegen, value.value, value.ty, target)
+            value.ty = target
+        }
+        llvm_codegen_store_slot(lowerer.codegen, node.slot, value.value, target)
+        return
+    }
+    when node.kind == "DisplayStmt" {
+        llvm_ast_print(lowerer, llvm_ast_expression(lowerer, node.a))
+        return
+    }
+    when node.kind == "IndexAssignment" {
+        entity value_type = llvm_ast_node_type(lowerer, statement)
+        entity values = llvm_codegen_load_slot(lowerer.codegen, node.slot, list_type(value_type))
+        entity index = llvm_ast_expression(lowerer, node.a)
+        entity value = llvm_ast_expression(lowerer, node.b)
+        value.value = llvm_codegen_coerce(lowerer.codegen, value.value, value.ty, value_type)
+        entity boxed = llvm_codegen_box_value(lowerer.codegen, value.value, value_type)
+        llvm_codegen_call_runtime(lowerer.codegen, "void", "mutyx_list_set", ["ptr " + values.value, "i64 " + index.value, "i64 " + boxed])
+        return
+    }
+    when node.kind == "FieldAssignment" {
+        entity target = lowerer.work.analyzer.arena.nodes[node.a]
+        entity target_type = llvm_ast_node_type(lowerer, node.a)
+        entity structure_index = find_structure(lowerer.work.analyzer, target_type.name)
+        entity info = lowerer.work.analyzer.structures[structure_index]
+        entity field_type = info.fields[node.field_index].ty
+        entity object = llvm_ast_expression(lowerer, node.a)
+        entity value = LlvmValue("", field_type)
+        when node.s2 == "=" {
+            value = llvm_ast_expression(lowerer, node.b)
+            value.value = llvm_codegen_coerce(lowerer.codegen, value.value, value.ty, field_type)
+        } else {
+            entity raw = llvm_codegen_temp(lowerer.codegen)
+            entity address = llvm_ast_field_ptr(lowerer, object.value, node.field_index)
+            llvm_codegen_emit(lowerer.codegen, raw + " = load i64, ptr " + address)
+            entity current = llvm_codegen_unbox_value(lowerer.codegen, raw, field_type)
+            entity right = llvm_ast_expression(lowerer, node.b)
+            right.value = llvm_codegen_coerce(lowerer.codegen, right.value, right.ty, field_type)
+            value = llvm_codegen_binary(lowerer.codegen, text.char_at(node.s2, 0), current, field_type, right.value, field_type, field_type)
+        }
+        entity boxed = llvm_codegen_box_value(lowerer.codegen, value.value, field_type)
+        entity destination = llvm_ast_field_ptr(lowerer, object.value, node.field_index)
+        llvm_codegen_emit(lowerer.codegen, "store i64 " + boxed + ", ptr " + destination)
+        return
+    }
+    when node.kind == "ReturnStmt" {
+        when node.a < 0 {
+            llvm_codegen_terminate(lowerer.codegen, "ret void")
+            return
+        }
+        entity value = llvm_ast_expression(lowerer, node.a)
+        entity target = lowerer.current_return[0]
+        value.value = llvm_codegen_coerce(lowerer.codegen, value.value, value.ty, target)
+        llvm_codegen_terminate(lowerer.codegen, "ret " + llvm_codegen_ir_type(target) + " " + value.value)
+        return
+    }
+    when node.kind == "ExpressionStmt" {
+        entity ignored = llvm_ast_expression(lowerer, node.a)
+        return
+    }
+    when node.kind == "Block" {
+        llvm_ast_block(lowerer, statement)
+        return
+    }
+    when node.kind == "WhenStmt" {
+        llvm_ast_when(lowerer, statement)
+        return
+    }
+    when node.kind == "LoopStmt" {
+        llvm_ast_loop(lowerer, statement)
+        return
+    }
+    when node.kind == "EachLoopStmt" {
+        llvm_ast_each_loop(lowerer, statement)
+        return
+    }
+    when node.kind == "BreakStmt" {
+        entity labels = lowerer.break_labels
+        when collections.length(labels) > 0 {
+            llvm_codegen_terminate(lowerer.codegen, "br label %" + labels[collections.length(labels) - 1])
+        }
+        return
+    }
+    when node.kind == "ContinueStmt" {
+        entity labels = lowerer.continue_labels
+        when collections.length(labels) > 0 {
+            llvm_codegen_terminate(lowerer.codegen, "br label %" + labels[collections.length(labels) - 1])
+        }
+        return
+    }
+    entity errors = lowerer.error
+    errors[0] = "The LLVM back end does not implement " + node.kind + " statements yet."
+}
+
+task llvm_ast_when(lowerer: LlvmAstLowerer, statement: Number) {
+    entity end = llvm_codegen_new_block(lowerer.codegen, "when.end")
+    entity pending = -1
+    loop each lowerer.work.analyzer.arena.nodes[statement].many as branch_index {
+        entity branch = lowerer.work.analyzer.arena.nodes[branch_index]
+        when branch.a < 0 {
+            llvm_ast_block(lowerer, branch.b)
+            when not llvm_function_terminated(llvm_ast_function(lowerer)) {
+                llvm_codegen_terminate(lowerer.codegen, "br label %" + llvm_ast_function(lowerer).block_labels[end])
+            }
+            pending = -1
+            break
+        }
+        entity condition = llvm_ast_expression(lowerer, branch.a)
+        entity then_block = llvm_codegen_new_block(lowerer.codegen, "when.then")
+        entity next_block = llvm_codegen_new_block(lowerer.codegen, "when.next")
+        entity function = llvm_ast_function(lowerer)
+        llvm_codegen_terminate(lowerer.codegen, "br i1 " + condition.value + ", label %" + function.block_labels[then_block] + ", label %" + function.block_labels[next_block])
+        llvm_codegen_start_block(lowerer.codegen, then_block)
+        llvm_ast_block(lowerer, branch.b)
+        when not llvm_function_terminated(llvm_ast_function(lowerer)) {
+            llvm_codegen_terminate(lowerer.codegen, "br label %" + function.block_labels[end])
+        }
+        llvm_codegen_start_block(lowerer.codegen, next_block)
+        pending = next_block
+    }
+    when pending >= 0 and not llvm_function_terminated(llvm_ast_function(lowerer)) {
+        llvm_codegen_terminate(lowerer.codegen, "br label %" + llvm_ast_function(lowerer).block_labels[end])
+    }
+    llvm_codegen_start_block(lowerer.codegen, end)
+}
+
+task llvm_ast_loop(lowerer: LlvmAstLowerer, statement: Number) {
+    entity node = lowerer.work.analyzer.arena.nodes[statement]
+    entity function = llvm_ast_function(lowerer)
+    entity break_stack = lowerer.break_labels
+    entity continue_stack = lowerer.continue_labels
+    when node.a >= 0 {
+        entity count = llvm_ast_expression(lowerer, node.a)
+        count.value = llvm_codegen_coerce(lowerer.codegen, count.value, count.ty, type_number())
+        llvm_codegen_store_slot(lowerer.codegen, node.counter_slot, count.value, type_number())
+        entity condition = llvm_codegen_new_block(lowerer.codegen, "loop.cond")
+        entity body = llvm_codegen_new_block(lowerer.codegen, "loop.body")
+        entity step = llvm_codegen_new_block(lowerer.codegen, "loop.step")
+        entity end = llvm_codegen_new_block(lowerer.codegen, "loop.end")
+        llvm_codegen_terminate(lowerer.codegen, "br label %" + function.block_labels[condition])
+        llvm_codegen_start_block(lowerer.codegen, condition)
+        entity current = llvm_codegen_load_slot(lowerer.codegen, node.counter_slot, type_number())
+        entity positive = llvm_codegen_temp(lowerer.codegen)
+        llvm_codegen_emit(lowerer.codegen, positive + " = icmp sgt i64 " + current.value + ", 0")
+        llvm_codegen_terminate(lowerer.codegen, "br i1 " + positive + ", label %" + function.block_labels[body] + ", label %" + function.block_labels[end])
+        collections.push(break_stack, function.block_labels[end])
+        collections.push(continue_stack, function.block_labels[step])
+        llvm_codegen_start_block(lowerer.codegen, body)
+        llvm_ast_block(lowerer, node.b)
+        collections.remove_at(break_stack, collections.length(break_stack) - 1)
+        collections.remove_at(continue_stack, collections.length(continue_stack) - 1)
+        when not llvm_function_terminated(function) { llvm_codegen_terminate(lowerer.codegen, "br label %" + function.block_labels[step]) }
+        llvm_codegen_start_block(lowerer.codegen, step)
+        entity before = llvm_codegen_load_slot(lowerer.codegen, node.counter_slot, type_number())
+        entity decremented = llvm_codegen_checked_int(lowerer.codegen, "ssub", before.value, "1")
+        llvm_codegen_store_slot(lowerer.codegen, node.counter_slot, decremented, type_number())
+        llvm_codegen_terminate(lowerer.codegen, "br label %" + function.block_labels[condition])
+        llvm_codegen_start_block(lowerer.codegen, end)
+        return
+    }
+    entity body = llvm_codegen_new_block(lowerer.codegen, "loop.body")
+    entity end = llvm_codegen_new_block(lowerer.codegen, "loop.end")
+    llvm_codegen_terminate(lowerer.codegen, "br label %" + function.block_labels[body])
+    collections.push(break_stack, function.block_labels[end])
+    collections.push(continue_stack, function.block_labels[body])
+    llvm_codegen_start_block(lowerer.codegen, body)
+    llvm_ast_block(lowerer, node.b)
+    collections.remove_at(break_stack, collections.length(break_stack) - 1)
+    collections.remove_at(continue_stack, collections.length(continue_stack) - 1)
+    when not llvm_function_terminated(function) { llvm_codegen_terminate(lowerer.codegen, "br label %" + function.block_labels[body]) }
+    llvm_codegen_start_block(lowerer.codegen, end)
+}
+
+task llvm_ast_each_loop(lowerer: LlvmAstLowerer, statement: Number) {
+    entity node = lowerer.work.analyzer.arena.nodes[statement]
+    entity iterable_type = llvm_ast_node_type(lowerer, node.a)
+    entity element = builtin_type(iterable_type.element)
+    when text.length(element.name) == 0 { element = structure_type(iterable_type.element) }
+    entity values = llvm_ast_expression(lowerer, node.a)
+    llvm_codegen_store_slot(lowerer.codegen, node.list_slot, values.value, iterable_type)
+    llvm_codegen_store_slot(lowerer.codegen, node.index_slot, "0", type_number())
+    entity function = llvm_ast_function(lowerer)
+    entity condition = llvm_codegen_new_block(lowerer.codegen, "each.cond")
+    entity body = llvm_codegen_new_block(lowerer.codegen, "each.body")
+    entity step = llvm_codegen_new_block(lowerer.codegen, "each.step")
+    entity end = llvm_codegen_new_block(lowerer.codegen, "each.end")
+    llvm_codegen_terminate(lowerer.codegen, "br label %" + function.block_labels[condition])
+    llvm_codegen_start_block(lowerer.codegen, condition)
+    entity cursor = llvm_codegen_load_slot(lowerer.codegen, node.index_slot, type_number())
+    entity items = llvm_codegen_load_slot(lowerer.codegen, node.list_slot, iterable_type)
+    entity length = llvm_codegen_call_runtime(lowerer.codegen, "i64", "mutyx_list_len", ["ptr " + items.value])
+    entity more = llvm_codegen_temp(lowerer.codegen)
+    llvm_codegen_emit(lowerer.codegen, more + " = icmp slt i64 " + cursor.value + ", " + length)
+    llvm_codegen_terminate(lowerer.codegen, "br i1 " + more + ", label %" + function.block_labels[body] + ", label %" + function.block_labels[end])
+    llvm_codegen_start_block(lowerer.codegen, body)
+    entity raw = llvm_codegen_call_runtime(lowerer.codegen, "i64", "mutyx_list_get", ["ptr " + items.value, "i64 " + cursor.value])
+    entity value = llvm_codegen_unbox_value(lowerer.codegen, raw, element)
+    llvm_codegen_store_slot(lowerer.codegen, node.item_slot, value, element)
+    collections.push(lowerer.break_labels, function.block_labels[end])
+    collections.push(lowerer.continue_labels, function.block_labels[step])
+    llvm_ast_block(lowerer, node.b)
+    entity breaks = lowerer.break_labels
+    collections.remove_at(breaks, collections.length(breaks) - 1)
+    entity continues = lowerer.continue_labels
+    collections.remove_at(continues, collections.length(continues) - 1)
+    when not llvm_function_terminated(function) { llvm_codegen_terminate(lowerer.codegen, "br label %" + function.block_labels[step]) }
+    llvm_codegen_start_block(lowerer.codegen, step)
+    entity before = llvm_codegen_load_slot(lowerer.codegen, node.index_slot, type_number())
+    entity next = llvm_codegen_checked_int(lowerer.codegen, "sadd", before.value, "1")
+    llvm_codegen_store_slot(lowerer.codegen, node.index_slot, next, type_number())
+    llvm_codegen_terminate(lowerer.codegen, "br label %" + function.block_labels[condition])
+    llvm_codegen_start_block(lowerer.codegen, end)
+}
+
+task llvm_ast_render_functions(module: LlvmModule) -> Text {
+    entity rows: Text[] = []
+    loop each module.functions as function {
+        collections.push(rows, llvm_function_render(function))
+    }
+    return collections.join(rows, "\n")
+}
+
+task llvm_ast_lower_work(work: Work, source_name: Text, triple: Text) -> LlvmModule {
+    entity module = llvm_module_new(source_name, triple)
+    collections.push(module.comments, "; backend: MutyX LLVM back end (managed front end, native output)")
+    llvm_declare_runtime_signatures(module)
+    entity codegen = llvm_codegen_new(module)
+    entity lowerer = llvm_ast_lowerer_new(work, codegen)
+    llvm_codegen_begin(codegen, "mutyx_main", type_void(), [], work.script.max_slot)
+    loop each work.analyzer.arena.nodes[work.root].many as statement {
+        entity node = work.analyzer.arena.nodes[statement]
+        when node.kind != "TaskDecl" and node.kind != "StructureDecl" and node.kind != "IncludeStmt" {
+            llvm_ast_statement(lowerer, statement)
+        }
+    }
+    when not llvm_function_terminated(llvm_ast_function(lowerer)) {
+        llvm_codegen_terminate(codegen, "ret void")
+    }
+    entity current_return = lowerer.current_return
+    loop each work.analyzer.tasks as task_info {
+        entity task_node = work.analyzer.arena.nodes[task_info.decl]
+        entity parameters: Text[] = []
+        entity at = 0
+        loop each task_info.param_types as parameter_type {
+            collections.push(parameters, llvm_codegen_ir_type(parameter_type) + " %p" + core.to_text(at))
+            at += 1
+        }
+        llvm_codegen_begin(codegen, "mutyx_task_" + core.to_text(task_info.function_index) + "_" + task_info.name, task_info.return_type, parameters, task_info.max_locals)
+        current_return[0] = task_info.return_type
+        at = 0
+        loop each task_node.many as parameter {
+            entity parameter_node = work.analyzer.arena.nodes[parameter]
+            llvm_codegen_store_slot(codegen, parameter_node.slot, "%p" + core.to_text(at), task_info.param_types[at])
+            at += 1
+        }
+        llvm_ast_block(lowerer, task_node.a)
+        when not llvm_function_terminated(llvm_ast_function(lowerer)) {
+            when task_info.return_type.kind == "void" { llvm_codegen_terminate(codegen, "ret void") }
+            else {
+                entity errors = lowerer.error
+                errors[0] = "Task '" + task_info.name + "' reached the end without returning."
+            }
+        }
+        llvm_ast_thread_adapter(codegen, task_info)
+    }
+    when text.length(lowerer.error[0]) > 0 {
+        entity errors = module.error
+        errors[0] = lowerer.error[0]
+    }
+    return module
+}

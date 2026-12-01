@@ -1,0 +1,43 @@
+# ---------------------------------------------------------------------
+#  bootstrap/pathsdump.mtyx - run the path helpers over a JSON case list
+# ---------------------------------------------------------------------
+#  MUTYX_PATH_CASES names a JSON array of path strings.  For each one the
+#  driver prints, with '|' separators:
+#
+#    "P|<path>"       the case itself
+#    "D|<path_dir>"
+#    "B|<path_base>"
+#    "E|<path_extension>"
+#    "S|<path_stem>"
+#    "X|<path_with_extension(path, \".mtyxc\")>"
+#    "J0..J4|"        path_join("", p), ("dir", p), ("dir/", p), ("/", p),
+#                     (p, "")
+#
+#  tests/test_paths_port.py computes the same rows with Python's posixpath.
+# ---------------------------------------------------------------------
+
+include core
+include filesystem
+include system
+include text
+
+include "json.mtyx"
+include "paths.mtyx"
+
+entity document = json_parse(filesystem.read_text(system.env("MUTYX_PATH_CASES")))
+entity cases = document.nodes[document.root].children
+
+loop each cases as node {
+    entity path = document.nodes[node].text
+    display "P|" + path
+    display "D|" + path_dir(path)
+    display "B|" + path_base(path)
+    display "E|" + path_extension(path)
+    display "S|" + path_stem(path)
+    display "X|" + path_with_extension(path, ".mtyxc")
+    display "J0|" + path_join("", path)
+    display "J1|" + path_join("dir", path)
+    display "J2|" + path_join("dir/", path)
+    display "J3|" + path_join("/", path)
+    display "J4|" + path_join(path, "")
+}

@@ -12,10 +12,174 @@ from __future__ import annotations
 
 import os
 import platform
+import subprocess
 import sys
+import threading
 
 from compiler.diagnostics import MTX_ARGUMENT_ERROR
 from .registry import StdlibError, builtin
+
+
+@builtin("system", "run", ["Text[]"], "Number")
+def _run(vm, args):
+    """Run an argument vector without a shell.
+
+    Returns the child's exit code, or -1 if the process could not be started.
+    Output and the launch flag are read through the three process result
+    builtins. For an explicit executable path, its directory is prepended to
+    PATH so clang can find adjacent linker tools.
+    """
+    command = [
+        item.value if hasattr(item, "value") else str(item)
+        for item in getattr(args[0], "items", args[0])
+    ]
+    if not command or not command[0]:
+        raise StdlibError("MTX4011", "system.run expects a non-empty command.")
+    vm._system_process_stdout = ""
+    vm._system_process_stderr = ""
+    vm._system_process_started = False
+    flush = getattr(vm, "flush_output", None)
+    if flush is not None:
+        flush()
+    environment = os.environ.copy()
+    # Preserve normal PATH lookup for a bare command name. For an explicit
+    # executable path (the LLVM driver passes clang's discovered path), add
+    # its directory so clang can locate its adjacent lld binary.
+    has_explicit_path = (
+        bool(os.path.dirname(command[0]))
+        or os.sep in command[0]
+        or os.path.isfile(command[0])
+    )
+    if os.altsep:
+        has_explicit_path = has_explicit_path or os.altsep in command[0]
+    if has_explicit_path:
+        executable_directory = os.path.dirname(os.path.abspath(command[0]))
+        existing_path = environment.get("PATH", "")
+        environment["PATH"] = (
+            executable_directory + os.pathsep + existing_path
+            if existing_path
+            else executable_directory
+        )
+    try:
+        completed = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=environment,
+        )
+    except OSError as exc:
+        vm._system_process_stderr = str(exc)
+        return -1
+    vm._system_process_stdout = completed.stdout or ""
+    vm._system_process_stderr = completed.stderr or ""
+    vm._system_process_started = True
+    return completed.returncode
+
+
+@builtin("system", "run_until", ["Text[]", "Text", "Number"], "Number")
+def _run_until(vm, args):
+    """Capture a child until a marker appears or the timeout expires.
+
+    Child stdout and stderr are merged, matching the Systems QEMU boot harness.
+    The return value is zero on marker detection, -1 on timeout or launch
+    failure; captured output and the launch flag use the process result APIs.
+    """
+    command = [
+        item.value if hasattr(item, "value") else str(item)
+        for item in getattr(args[0], "items", args[0])
+    ]
+    marker = args[1].value if hasattr(args[1], "value") else str(args[1])
+    timeout_ms = args[2]
+    if not command or not command[0]:
+        raise StdlibError("MTX4011", "system.run_until expects a non-empty command.")
+    if timeout_ms < 0:
+        raise StdlibError("MTX4011", "system.run_until timeout must be non-negative.")
+    vm._system_process_stdout = ""
+    vm._system_process_stderr = ""
+    vm._system_process_started = False
+    flush = getattr(vm, "flush_output", None)
+    if flush is not None:
+        flush()
+    environment = os.environ.copy()
+    has_explicit_path = (
+        bool(os.path.dirname(command[0]))
+        or os.sep in command[0]
+        or os.path.isfile(command[0])
+    )
+    if os.altsep:
+        has_explicit_path = has_explicit_path or os.altsep in command[0]
+    if has_explicit_path:
+        executable_directory = os.path.dirname(os.path.abspath(command[0]))
+        existing_path = environment.get("PATH", "")
+        environment["PATH"] = (
+            executable_directory + os.pathsep + existing_path
+            if existing_path
+            else executable_directory
+        )
+    try:
+        process = subprocess.Popen(
+            command,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            env=environment,
+            bufsize=0,
+        )
+    except OSError as exc:
+        vm._system_process_stderr = str(exc)
+        return -1
+    vm._system_process_started = True
+    chunks: list[bytes] = []
+    finished = threading.Event()
+    expected = marker.encode("utf-8")
+
+    def read_output() -> None:
+        assert process.stdout is not None
+        while True:
+            try:
+                chunk = os.read(process.stdout.fileno(), 4096)
+            except OSError:
+                break
+            if not chunk:
+                break
+            chunks.append(chunk)
+            if expected and expected in b"".join(chunks):
+                finished.set()
+                break
+        finished.set()
+
+    reader = threading.Thread(target=read_output, daemon=True)
+    reader.start()
+    marker_seen = finished.wait(timeout_ms / 1000) and (
+        not expected or expected in b"".join(chunks)
+    )
+    if process.poll() is None:
+        process.kill()
+    try:
+        process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        pass
+    reader.join(timeout=2)
+    if process.stdout is not None:
+        process.stdout.close()
+    vm._system_process_stdout = b"".join(chunks).decode("utf-8", errors="replace")
+    return 0 if marker_seen else -1
+
+
+@builtin("system", "process_stdout", [], "Text")
+def _process_stdout(vm, args):
+    return getattr(vm, "_system_process_stdout", "")
+
+
+@builtin("system", "process_stderr", [], "Text")
+def _process_stderr(vm, args):
+    return getattr(vm, "_system_process_stderr", "")
+
+
+@builtin("system", "process_started", [], "Boolean")
+def _process_started(vm, args):
+    return bool(getattr(vm, "_system_process_started", False))
 
 
 def render_frame(frame, width: int, height: int) -> str:
@@ -115,6 +279,15 @@ def _is_console(vm, args):
         return False
 
 
+@builtin("system", "stdout_is_console", [], "Boolean")
+def _stdout_is_console(vm, args):
+    """True when standard output is attached to a terminal."""
+    try:
+        return bool(sys.stdout.isatty())
+    except (AttributeError, ValueError):
+        return False
+
+
 @builtin("system", "read_key", [], "Text")
 def _read_key(vm, args):
     """One waiting key as a lower-case name, or "" when nothing is pressed.
@@ -191,6 +364,12 @@ def _console_height(vm, args):
 @builtin("system", "os", [], "Text")
 def _os(vm, args):
     return platform.system()
+
+
+@builtin("system", "args", [], "Text[]")
+def _args(vm, args):
+    """The arguments after the program file, as the host passed them."""
+    return list(getattr(vm, "arguments", ()) or ())
 
 
 @builtin("system", "arch", [], "Text")

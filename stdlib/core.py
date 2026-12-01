@@ -37,6 +37,31 @@ def _to_text(vm, args):
     return _render(vm, args[0])
 
 
+@builtin("core", "_text_from_codes", ["Number[]"], "Text")
+def _text_from_codes(vm, args):
+    """Decode a bytecode Text constant from Unicode code points.
+
+    This internal bridge is used by the managed loader. Public text.from_codes
+    remains ASCII-only so it stays consistent with the native runtime.
+    """
+    values = getattr(args[0], "items", args[0])
+    chars = []
+    for value in values:
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, int)
+            or value < 0
+            or value > 0x10FFFF
+            or 0xD800 <= value <= 0xDFFF
+        ):
+            raise StdlibError(
+                MTX_ARGUMENT_ERROR,
+                "core._text_from_codes requires Unicode scalar values.",
+            )
+        chars.append(chr(value))
+    return "".join(chars)
+
+
 @builtin("core", "to_number", ["Text"], "Number")
 def _to_number(vm, args):
     text = args[0].strip()
@@ -80,6 +105,16 @@ def _write(vm, args):
     """Write a value without a trailing newline (prompts, progress output)."""
     vm.write(_render(vm, args[0]))
     flush = getattr(vm, "flush_output", None)
+    if flush is not None:
+        flush()
+    return None
+
+
+@builtin("core", "write_error", ["Text"], "Void")
+def _write_error(vm, args):
+    """Write text to standard error without a trailing newline."""
+    vm.write_error(args[0])
+    flush = getattr(vm, "flush_error", None)
     if flush is not None:
         flush()
     return None

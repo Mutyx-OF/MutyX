@@ -1,0 +1,384 @@
+# ---------------------------------------------------------------------
+#  bootstrap/json.mtyx - a JSON reader for the bootstrap
+# ---------------------------------------------------------------------
+#  compiler/bytecode.py stores its metadata and debug sections as JSON
+#  (`json.dumps(..., sort_keys=True, ensure_ascii=False, separators=(",",":"))`),
+#  so a MutyX bytecode decoder needs to read JSON.  MutyX's standard library
+#  has none, so this is a small reader built on the same arena idea as the
+#  AST: `JNode` values live in one array and children are indices.
+#
+#  Supported: objects, arrays, strings (with \" \\ \/ \b \f \n \r \t and
+#  \uXXXX, including surrogate pairs), integers, and the literals
+#  true/false/null.  A fractional or exponent number is parsed and its token
+#  kept in `raw`, but its value is not converted: MutyX cannot build a Decimal
+#  from an arbitrary JSON number, and the bytecode sections use integers only.
+#
+#  Object children are stored as alternating key, value, key, value ... in
+#  source order, so duplicate keys survive (a JSON object with duplicate keys
+#  is undefined; Python keeps the last).
+#
+#  Error positions are byte offsets into the document.  Python's json module
+#  reports a different, sometimes further, position for the same malformed
+#  document, so tests/test_json_port.py compares validity, not position.
+# ---------------------------------------------------------------------
+
+include collections
+include core
+include text
+
+structure JNode {
+    kind: Text,
+    text: Text,
+    raw: Text,
+    children: Number[]
+}
+
+structure Json {
+    nodes: JNode[],
+    root: Number,
+    ok: Boolean,
+    error: Text,
+    position: Number
+}
+
+structure JsonParser {
+    source: Text,
+    position: Number,
+    length: Number,
+    nodes: JNode[],
+    ok: Boolean,
+    error: Text
+}
+
+task json_parse(source: Text) -> Json {
+    entity parser = JsonParser(source, 0, text.length(source), [], true, "")
+    skip_space(parser)
+    entity root = parse_value(parser)
+    when parser.ok {
+        skip_space(parser)
+        when parser.position < parser.length {
+            fail(parser, "Unexpected trailing characters.")
+        }
+    }
+    return Json(parser.nodes, root, parser.ok, parser.error, parser.position)
+}
+
+task fail(parser: JsonParser, message: Text) {
+    when parser.ok {
+        parser.ok = false
+        parser.error = message
+    }
+}
+
+task add_node(parser: JsonParser, kind: Text, value: Text, raw: Text) -> Number {
+    entity children: Number[] = []
+    collections.push(parser.nodes, JNode(kind, value, raw, children))
+    return collections.length(parser.nodes) - 1
+}
+
+task char_at(parser: JsonParser, index: Number) -> Number {
+    when index < 0 or index >= parser.length {
+        return -1
+    }
+    return text.code_at(parser.source, index)
+}
+
+task skip_space(parser: JsonParser) {
+    loop {
+        entity code = char_at(parser, parser.position)
+        when code != 32 and code != 9 and code != 10 and code != 13 {
+            break
+        }
+        parser.position = parser.position + 1
+    }
+}
+
+# -- values ------------------------------------------------------------
+
+task parse_value(parser: JsonParser) -> Number {
+    when not parser.ok {
+        return -1
+    }
+    entity code = char_at(parser, parser.position)
+    when code == 123 {
+        return parse_object(parser)
+    }
+    when code == 91 {
+        return parse_array(parser)
+    }
+    when code == 34 {
+        entity value = parse_string(parser)
+        when not parser.ok {
+            return -1
+        }
+        return add_node(parser, "string", value, "")
+    }
+    when code == 116 {
+        return parse_literal(parser, "true", "bool", "true")
+    }
+    when code == 102 {
+        return parse_literal(parser, "false", "bool", "false")
+    }
+    when code == 110 {
+        return parse_literal(parser, "null", "null", "")
+    }
+    when code == 45 or (code >= 48 and code <= 57) {
+        return parse_number(parser)
+    }
+    fail(parser, "Expected a JSON value.")
+    return -1
+}
+
+task parse_literal(parser: JsonParser, word: Text, kind: Text, value: Text) -> Number {
+    when parser.position + text.length(word) > parser.length {
+        fail(parser, "Unexpected end of input.")
+        return -1
+    }
+    entity actual = text.slice(parser.source, parser.position, parser.position + text.length(word))
+    when actual != word {
+        fail(parser, "Invalid JSON literal.")
+        return -1
+    }
+    parser.position = parser.position + text.length(word)
+    return add_node(parser, kind, value, "")
+}
+
+task parse_object(parser: JsonParser) -> Number {
+    parser.position = parser.position + 1
+    entity node = add_node(parser, "object", "", "")
+    skip_space(parser)
+    when char_at(parser, parser.position) == 125 {
+        parser.position = parser.position + 1
+        return node
+    }
+    loop {
+        skip_space(parser)
+        when char_at(parser, parser.position) != 34 {
+            fail(parser, "Expected a string key in an object.")
+            return node
+        }
+        entity key = parse_string(parser)
+        when not parser.ok {
+            return node
+        }
+        entity key_node = add_node(parser, "key", key, "")
+        collections.push(parser.nodes[node].children, key_node)
+        skip_space(parser)
+        when char_at(parser, parser.position) != 58 {
+            fail(parser, "Expected ':' after an object key.")
+            return node
+        }
+        parser.position = parser.position + 1
+        skip_space(parser)
+        entity value = parse_value(parser)
+        when not parser.ok {
+            return node
+        }
+        collections.push(parser.nodes[node].children, value)
+        skip_space(parser)
+        entity code = char_at(parser, parser.position)
+        when code == 44 {
+            parser.position = parser.position + 1
+        } elsewhen code == 125 {
+            parser.position = parser.position + 1
+            return node
+        } else {
+            fail(parser, "Expected ',' or '}' in an object.")
+            return node
+        }
+    }
+    return node
+}
+
+task parse_array(parser: JsonParser) -> Number {
+    parser.position = parser.position + 1
+    entity node = add_node(parser, "array", "", "")
+    skip_space(parser)
+    when char_at(parser, parser.position) == 93 {
+        parser.position = parser.position + 1
+        return node
+    }
+    loop {
+        skip_space(parser)
+        entity value = parse_value(parser)
+        when not parser.ok {
+            return node
+        }
+        collections.push(parser.nodes[node].children, value)
+        skip_space(parser)
+        entity code = char_at(parser, parser.position)
+        when code == 44 {
+            parser.position = parser.position + 1
+        } elsewhen code == 93 {
+            parser.position = parser.position + 1
+            return node
+        } else {
+            fail(parser, "Expected ',' or ']' in an array.")
+            return node
+        }
+    }
+    return node
+}
+
+task json_is_digit(code: Number) -> Boolean {
+    return code >= 48 and code <= 57
+}
+
+task parse_number(parser: JsonParser) -> Number {
+    entity start = parser.position
+    when char_at(parser, parser.position) == 45 {
+        parser.position = parser.position + 1
+    }
+    when not json_is_digit(char_at(parser, parser.position)) {
+        fail(parser, "Invalid number.")
+        return -1
+    }
+    # A leading zero may not be followed by another digit.
+    when char_at(parser, parser.position) == 48 {
+        parser.position = parser.position + 1
+        when json_is_digit(char_at(parser, parser.position)) {
+            fail(parser, "Numbers may not have leading zeros.")
+            return -1
+        }
+    } else {
+        loop {
+            when not json_is_digit(char_at(parser, parser.position)) {
+                break
+            }
+            parser.position = parser.position + 1
+        }
+    }
+
+    entity fractional = false
+    when char_at(parser, parser.position) == 46 {
+        fractional = true
+        parser.position = parser.position + 1
+        when not json_is_digit(char_at(parser, parser.position)) {
+            fail(parser, "Invalid fraction in a number.")
+            return -1
+        }
+        loop {
+            when not json_is_digit(char_at(parser, parser.position)) {
+                break
+            }
+            parser.position = parser.position + 1
+        }
+    }
+    entity code = char_at(parser, parser.position)
+    when code == 101 or code == 69 {
+        fractional = true
+        parser.position = parser.position + 1
+        entity sign = char_at(parser, parser.position)
+        when sign == 43 or sign == 45 {
+            parser.position = parser.position + 1
+        }
+        when not json_is_digit(char_at(parser, parser.position)) {
+            fail(parser, "Invalid exponent in a number.")
+            return -1
+        }
+        loop {
+            when not json_is_digit(char_at(parser, parser.position)) {
+                break
+            }
+            parser.position = parser.position + 1
+        }
+    }
+
+    entity raw = text.slice(parser.source, start, parser.position)
+    when fractional {
+        return add_node(parser, "number", "", raw)
+    }
+    return add_node(parser, "number", core.to_text(core.to_number(raw)), "")
+}
+
+# -- strings -----------------------------------------------------------
+
+task hex_value(code: Number) -> Number {
+    when code >= 48 and code <= 57 {
+        return code - 48
+    }
+    when code >= 65 and code <= 70 {
+        return code - 55
+    }
+    when code >= 97 and code <= 102 {
+        return code - 87
+    }
+    return -1
+}
+
+task hex_quad(parser: JsonParser) -> Number {
+    entity value = 0
+    entity index = 0
+    loop 4 {
+        entity digit = hex_value(char_at(parser, parser.position))
+        when digit < 0 {
+            fail(parser, "Invalid \\u escape.")
+            return -1
+        }
+        value = value * 16 + digit
+        parser.position = parser.position + 1
+        index += 1
+    }
+    return value
+}
+
+task parse_string(parser: JsonParser) -> Text {
+    parser.position = parser.position + 1
+    # Plain characters are copied as a slice rather than rebuilt with
+    # text.from_code, which is ASCII-only; slicing is how the lexer carries
+    # non-ASCII identifiers, so literal non-ASCII JSON strings work.
+    entity start = parser.position
+    entity out = ""
+    loop {
+        when parser.position >= parser.length {
+            fail(parser, "Unterminated string.")
+            return out
+        }
+        entity code = char_at(parser, parser.position)
+        parser.position = parser.position + 1
+        when code == 34 {
+            return out + text.slice(parser.source, start, parser.position - 1)
+        }
+        when code == 92 {
+            out = out + text.slice(parser.source, start, parser.position - 1)
+            entity escape = char_at(parser, parser.position)
+            parser.position = parser.position + 1
+            when escape == 34 or escape == 92 or escape == 47 {
+                out = out + text.from_code(escape)
+            } elsewhen escape == 98 {
+                out = out + text.from_code(8)
+            } elsewhen escape == 102 {
+                out = out + text.from_code(12)
+            } elsewhen escape == 110 {
+                out = out + text.from_code(10)
+            } elsewhen escape == 114 {
+                out = out + text.from_code(13)
+            } elsewhen escape == 116 {
+                out = out + text.from_code(9)
+            } elsewhen escape == 117 {
+                entity first = hex_quad(parser)
+                when not parser.ok {
+                    return out
+                }
+                # text.from_code accepts ASCII 1..127 only, so an escape above
+                # that cannot be built.  The bytecode metadata is ASCII; this
+                # is reported rather than silently mangled.
+                when first < 1 or first > 127 {
+                    fail(parser, "\\u escapes above ASCII 127 are not supported.")
+                    return out
+                }
+                out = out + text.from_code(first)
+            } else {
+                fail(parser, "Unknown escape sequence.")
+                return out
+            }
+            start = parser.position
+        } else {
+            when code < 32 {
+                fail(parser, "Control character in a string.")
+                return out
+            }
+        }
+    }
+    return out
+}

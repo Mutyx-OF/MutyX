@@ -94,6 +94,10 @@ Parentheses override precedence. Examples:
 
 `and`/`or` evaluate the right operand only when needed.
 
+`==` and `!=` require the same type (numeric operands may mix only
+Number/Decimal). Lists and structures are reference values, so comparing them
+compares *references*: `p == p` is true, `P(1) == P(1)` is false.
+
 Bitwise operators follow C precedence (`a & b == 0` compares first, `a << 2 + 1`
 adds first) and work on the signed 64-bit representation:
 
@@ -264,7 +268,9 @@ Rules:
 * **Only declarations are shared.** A top-level `entity` in an included file is
   not visible to the includer and never runs; export a value with a task
   (`task player_height() -> Number { return 56 }`) or pass it as an argument.
-* **Bounded.** Includes nested deeper than 16 levels are `MTX1014`.
+* **Bounded.** Includes nested deeper than 16 levels are `MTX1014`, and a
+  source nested too deeply for the compiler to analyse (thousands of nested
+  parentheses, or one expression with thousands of operators) is `MTX1015`.
 * A missing or unreadable file is `MTX3001`, naming the `include` line.
 
 Because expansion happens before semantic analysis, both backends see exactly
@@ -272,9 +278,9 @@ the same program: `mutyx run` and `mutyx llvm build` need no separate handling
 for includes and their output stays identical.
 
 Implemented modules: `core`, `math`, `text`, `time`, `random`, `filesystem`,
-`system`, `collections` and `networking` (TCP, managed mode only - see
-`docs/networking.md`). Nothing is registered as planned: a module either exists
-or including it is `MTX2003`, and no stub functions exist.
+`system`, `collections`, `threads`, `networking` (TCP, managed mode only - see
+`docs/networking.md`) and `window`. Nothing is registered as planned: a module
+either exists or including it is `MTX2003`, and no stub functions exist.
 
 ### 4.9 `structure` — record types
 
@@ -344,6 +350,7 @@ core.to_decimal(value: Text) -> Decimal
 core.assert(condition: Boolean, message: Text) -> Void
 core.gc() -> Number
 core.write(value: Any) -> Void            # print without a trailing newline, then flush
+core.write_error(value: Text) -> Void     # the same for standard error
 core.read_line() -> Text                  # read one line of input; "" at end of input
 
 math.abs(x: Number) -> Number
@@ -355,6 +362,8 @@ math.floor(x: Decimal) -> Number
 math.ceil(x: Decimal) -> Number
 math.round(x: Decimal) -> Number
 math.pi() -> Decimal
+math.float_bits(x: Decimal) -> Number      # IEEE-754 double as a signed 64-bit pattern
+math.bits_float(bits: Number) -> Decimal   # inverse of float_bits
 
 text.length(t: Text) -> Number
 text.upper(t: Text) -> Text
@@ -368,7 +377,7 @@ text.slice(t: Text, start: Number, end: Number) -> Text  # [start, end), MTX4009
 text.replace(t: Text, old: Text, new: Text) -> Text
 text.repeat(t: Text, count: Number) -> Text
 text.char_at(t: Text, index: Number) -> Text        # MTX4009 when out of range
-text.code_at(t: Text, index: Number) -> Number      # ASCII code of the character, MTX4009 when out of range
+text.code_at(t: Text, index: Number) -> Number      # Unicode code point at the character index; MTX4009 when out of range
 text.from_code(code: Number) -> Text               # one ASCII character, MTX4011 outside 1..127
 text.from_codes(codes: Number[]) -> Text           # the same for a list, one allocation, MTX4011 outside 1..127
 text.split(t: Text, separator: Text) -> Text[]      # MTX4011 for an empty separator
@@ -386,8 +395,18 @@ collections.sort_numbers(values: Number[]) -> Void
 collections.sort_text(values: Text[]) -> Void
 collections.clear(values: Any[]) -> Void
 
+threads.spawn(name: Text, args: Any[]) -> Number   # run task 'name' on an OS thread
+threads.join_number(handle: Number) -> Number      # wait and return the result
+threads.join_text(handle: Number) -> Text
+threads.join_decimal(handle: Number) -> Decimal
+threads.join_boolean(handle: Number) -> Boolean
+threads.wait(handle: Number) -> Void                # wait, discard the result
+threads.done(handle: Number) -> Boolean
+threads.cpu_count() -> Number
+
 time.now() -> Number            # Unix seconds
 time.millis() -> Number         # Unix milliseconds
+time.iso8601(seconds: Number) -> Text    # UTC, e.g. "1970-01-01T00:00:00+00:00"
 time.sleep(millis: Number) -> Void
 
 random.seed(value: Number) -> Void
@@ -396,6 +415,7 @@ random.decimal() -> Decimal
 random.bool() -> Boolean
 
 filesystem.read_bytes(path: Text) -> Number[]       # bytes 0..255, 5 MiB limit, MTX4006
+filesystem.write_bytes(path: Text, data: Number[]) -> Void  # MTX4011 outside 0..255
 filesystem.read_text(path: Text) -> Text
 filesystem.write_text(path: Text, content: Text) -> Void
 filesystem.exists(path: Text) -> Boolean
@@ -409,6 +429,9 @@ system.os() -> Text
 system.arch() -> Text
 system.runtime() -> Text
 system.env(name: Text) -> Text
+system.args() -> Text[]                   # arguments after the program file
+system.run(argv: Text[]) -> Number         # shell-free child process
+system.run_until(argv: Text[], marker: Text, timeout_ms: Number) -> Number  # bounded merged-output capture
 system.console_width() -> Number          # visible console columns, 80 when redirected
 system.console_height() -> Number         # visible console rows, 24 when redirected
 system.exit(code: Number) -> Void
@@ -441,12 +464,18 @@ window.drag() -> Void                     # move a borderless window
 * Numbers are signed 64-bit; overflow raises `MTX4003`.
 * `/` always produces a Decimal and raises `MTX4001` for a zero divisor.
 * `%` on Numbers uses floored division semantics (sign of the divisor).
-* Text is immutable and heap allocated; concatenation allocates.
+* Text is immutable and heap allocated; concatenation allocates a new value
+  in O(1) (the VM stores a lazy rope and flattens it on first use), so building
+  a Text with `s = s + part` in a loop is linear in the result's length.
 * Interactive programs read line-based input with `core.read_line`; the
   returned Text never includes the line terminator, and `""` means end of input.
   `core.write` prints without a newline (useful for prompts) and flushes.
 * `random` is seeded from the operating system; `random.seed` makes a run
   reproducible.
+* `threads.spawn` runs a task on another operating-system thread with its own
+  heap and VM; values cross the boundary by value, so threads never share
+  mutable state. Joining returns the task's result or re-raises its runtime
+  error. See `docs/threads.md`.
 * Recursion is limited to 1024 frames (`MTX4008`).
 
 ## 7. Diagnostics

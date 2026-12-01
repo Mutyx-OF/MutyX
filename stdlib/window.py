@@ -27,7 +27,8 @@ Events
 ``"enter"``, ``"escape"``, ``"tab"``, ``"space"``, ``"left"``/``"right"``/
 ``"up"``/``"down"``, ``"delete"``, a letter or a digit.  ``window.mouse_x`` and
 ``window.mouse_y`` are the pointer position, ``window.closed`` is true once the
-window manager asked to close the window.
+window manager asked to close the window. Mouse-wheel events are reported as
+``"wheelup"`` or ``"wheeldown"``.
 
 Headless
 --------
@@ -608,6 +609,16 @@ def _open_window(title: str, width: int, height: int) -> None:
         state["drag"] = None
         _queue("release")
 
+    def on_wheel(event) -> str:
+        delta = int(getattr(event, "delta", 0))
+        if delta:
+            _queue("wheelup" if delta > 0 else "wheeldown")
+        return "break"
+
+    def on_wheel_button(event) -> str:
+        _queue("wheelup" if int(getattr(event, "num", 0)) == 4 else "wheeldown")
+        return "break"
+
     def on_close() -> None:
         state["closed"] = True
 
@@ -615,6 +626,9 @@ def _open_window(title: str, width: int, height: int) -> None:
     root.bind("<Motion>", on_motion)
     root.bind("<Button-1>", on_click)
     root.bind("<ButtonRelease-1>", on_release)
+    root.bind("<MouseWheel>", on_wheel)
+    root.bind("<Button-4>", on_wheel_button)
+    root.bind("<Button-5>", on_wheel_button)
     root.protocol("WM_DELETE_WINDOW", on_close)
     try:
         root.update_idletasks()

@@ -1,0 +1,12 @@
+include text
+
+# Repeat a 10 000-character Text to 20 000 characters, 1 000 times.
+entity s = text.repeat("ab", 5000)
+entity total = 0
+loop 1000 {
+    entity t = text.repeat(s, 2)
+    total += text.length(t)
+}
+display total
+display text.length(s)
+display text.slice(s, 0, 6)

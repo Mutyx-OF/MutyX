@@ -1,0 +1,18 @@
+# ---------------------------------------------------------------------
+#  bootstrap/source.mtyx - source-file decoding at the compiler boundary
+# ---------------------------------------------------------------------
+#  Python's compiler reads UTF-8 with an optional leading BOM. The ordinary
+#  filesystem.read_text builtin remains a plain UTF-8 text read; compiler
+#  source files use this helper to match compiler.pipeline.read_source.
+# ---------------------------------------------------------------------
+
+include filesystem
+include text
+
+task read_source_file(path: Text) -> Text {
+    entity source = filesystem.read_text(path)
+    when text.length(source) > 0 and text.code_at(source, 0) == 65279 {
+        return text.slice(source, 1, text.length(source))
+    }
+    return source
+}

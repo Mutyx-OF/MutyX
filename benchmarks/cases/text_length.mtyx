@@ -1,0 +1,13 @@
+include text
+
+# 100 000 length reads on a 200 000-character Text (must be O(1) per read).
+entity s = ""
+loop 100000 {
+    s = s + "ab"
+}
+entity total = 0
+loop 100000 {
+    total += text.length(s)
+}
+display total
+display text.length(s)

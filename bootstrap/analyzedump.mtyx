@@ -1,0 +1,108 @@
+# ---------------------------------------------------------------------
+#  bootstrap/analyzedump.mtyx - full analysis of each source
+# ---------------------------------------------------------------------
+#  Reads the file list from MUTYX_ANALYZE_FILES (newline separated) and, for
+#  each source, prints:
+#
+#    "=== <path>"
+#    "STRUCT|name|field:Type,..."            pass 1, in declaration order
+#    "TASK|index|name|p:Type,...|Return"
+#    "MODULE|name"
+#    "SCRIPT|max_locals"
+#    "TASKMAX|index|max_locals"
+#    "BUILTIN|index|qualified_name"           registration order
+#    "AN|position|type|slot|callee|fi|bi|si|field|cs|ls|is|it|params"
+#    "SERR|CODE|line|column"                  every diagnostic, in order
+#
+#  The AN lines use the same breadth-first numbering as the AST dump, so the
+#  Python harness can compare node for node.
+# ---------------------------------------------------------------------
+
+include collections
+include core
+include filesystem
+include system
+include text
+
+include "includes.mtyx"
+include "analyze.mtyx"
+
+task dump_file(path: Text) {
+    display "=== " + path
+    entity source = filesystem.read_text(path)
+    entity arena = arena_new()
+    entity lex = lexer_tokenize(source)
+    entity parser = parser_new_in(arena, lex.tokens)
+    entity root = p_program(parser)
+    entity expander = expander_new(arena)
+    entity expanded = expand_file_includes(expander, root, path, path_dir(path))
+
+    entity analyzer = analyzer_new(arena)
+    analyze_pass1(analyzer, expanded)
+    entity work = work_new(analyzer, expanded)
+    analyze_all(work)
+
+    loop each analyzer.structures as info {
+        entity fields = ""
+        entity index = 0
+        loop collections.length(info.fields) {
+            when index > 0 {
+                fields = fields + ","
+            }
+            fields = fields + info.fields[index].name + ":" + info.fields[index].ty.name
+            index += 1
+        }
+        display "STRUCT|" + info.name + "|" + fields
+    }
+
+    loop each analyzer.tasks as info {
+        entity params = ""
+        entity index = 0
+        loop collections.length(info.param_names) {
+            when index > 0 {
+                params = params + ","
+            }
+            params = params + info.param_names[index] + ":" + info.param_types[index].name
+            index += 1
+        }
+        display "TASK|" + core.to_text(info.function_index) + "|" + info.name + "|" + params + "|" + info.return_type.name
+    }
+
+    loop each analyzer.included as module {
+        display "MODULE|" + module
+    }
+
+    display "SCRIPT|" + core.to_text(work.script.max_slot)
+
+    entity task_index = 0
+    loop collections.length(analyzer.tasks) {
+        display "TASKMAX|" + core.to_text(analyzer.tasks[task_index].function_index) + "|" + core.to_text(analyzer.tasks[task_index].max_locals)
+        task_index += 1
+    }
+
+    entity builtin_index = 0
+    loop collections.length(work.builtins) {
+        display "BUILTIN|" + core.to_text(builtin_index) + "|" + work.builtins[builtin_index]
+        builtin_index += 1
+    }
+
+    entity order = walk_order(work)
+    entity position = 0
+    loop each order as node_index {
+        entity node = analyzer.arena.nodes[node_index]
+        display "AN|" + core.to_text(position) + "|" + node.ty_name + "|" + core.to_text(node.slot) + "|" + node.callee_kind + "|" + core.to_text(node.function_index) + "|" + core.to_text(node.builtin_index) + "|" + core.to_text(node.struct_index) + "|" + core.to_text(node.field_index) + "|" + core.to_text(node.counter_slot) + "|" + core.to_text(node.list_slot) + "|" + core.to_text(node.index_slot) + "|" + core.to_text(node.item_slot) + "|" + node.param_types
+        position += 1
+    }
+
+    loop each analyzer.errors as row {
+        entity parts = text.split(row, "|")
+        display "SERR|" + parts[0] + "|" + parts[1] + "|" + parts[2]
+    }
+}
+
+entity files = text.split(system.env("MUTYX_ANALYZE_FILES"), "\n")
+loop each files as path {
+    when text.length(path) > 0 {
+        dump_file(path)
+    }
+}

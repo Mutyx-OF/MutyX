@@ -1,0 +1,161 @@
+# ---------------------------------------------------------------------
+#  bootstrap/bytedump.mtyx - load and verify each .mtyxc image
+# ---------------------------------------------------------------------
+#  Reads the file list from MUTYX_BYTES_FILES.  For every image:
+#
+#    "=== <path>"
+#    "ERR|<code>"                     the first BytecodeFormatError, or
+#    "OK",
+#    "H|format major.minor|runtime major.minor|flags|entry|code|metadata|debug",
+#    "K|index|tag|payload"            tag is number/decimal/text/bool; a
+#                                     Decimal is its IEEE-754 bit pattern and
+#                                     a Text is its code points joined by '.'
+#    "F|index|name|kind|params;|returns|offset|length|locals|stack"
+#    "D|offset:line,offset:line,..."
+#    "I|function|offset|opcode|operand count|first|second"
+#
+#  The order matches tests/test_bytecode_port.py, which computes the same
+#  rows from Python's BytecodeProgram.
+# ---------------------------------------------------------------------
+
+include collections
+include core
+include filesystem
+include math
+include system
+include text
+
+include "bytecode.mtyx"
+
+task codes_of(codes: Number[]) -> Text {
+    entity out = ""
+    entity index = 0
+    loop collections.length(codes) {
+        when index > 0 {
+            out = out + "."
+        }
+        out = out + core.to_text(codes[index])
+        index += 1
+    }
+    return out
+}
+
+task join_types(types: Text[]) -> Text {
+    entity out = ""
+    entity index = 0
+    loop each types as type_name {
+        when index > 0 {
+            out = out + ";"
+        }
+        out = out + type_name
+        index += 1
+    }
+    return out
+}
+
+task dump_constant(constant: Constant, index: Number) {
+    entity prefix = "K|" + core.to_text(index) + "|"
+    when constant.tag == "text" {
+        display prefix + "text|" + codes_of(constant.codes)
+        return
+    }
+    when constant.tag == "bool" {
+        entity flag = "false"
+        when constant.flag {
+            flag = "true"
+        }
+        display prefix + "bool|" + flag
+        return
+    }
+    display prefix + constant.tag + "|" + core.to_text(constant.number)
+}
+
+task dump_function(image: Image, index: Number) {
+    entity function = image.functions[index]
+    display "F|"
+        + core.to_text(index)
+        + "|" + function.name
+        + "|" + core.to_text(function.kind)
+        + "|" + join_types(function.params)
+        + "|" + function.returns
+        + "|" + core.to_text(function.offset)
+        + "|" + core.to_text(function.length)
+        + "|" + core.to_text(function.locals)
+        + "|" + core.to_text(function.stack)
+}
+
+task dump_instructions(image: Image, index: Number) {
+    entity block = decode_code(image, image.functions[index])
+    when not image.ok {
+        return
+    }
+    entity at = 0
+    loop collections.length(block.offsets) {
+        display "I|"
+            + core.to_text(index)
+            + "|" + core.to_text(block.offsets[at])
+            + "|" + core.to_text(block.opcodes[at])
+            + "|" + core.to_text(block.counts[at])
+            + "|" + core.to_text(block.first[at])
+            + "|" + core.to_text(block.second[at])
+        at += 1
+    }
+}
+
+task dump_image(image: Image) {
+    display "H|"
+        + core.to_text(image.format_major) + "." + core.to_text(image.format_minor)
+        + "|" + core.to_text(image.runtime_major) + "." + core.to_text(image.runtime_minor)
+        + "|" + core.to_text(image.flags)
+        + "|" + core.to_text(image.entry)
+        + "|" + core.to_text(collections.length(image.code))
+        + "|" + core.to_text(image.metadata_size)
+        + "|" + core.to_text(image.debug_size)
+
+    entity index = 0
+    loop each image.constants as constant {
+        dump_constant(constant, index)
+        index += 1
+    }
+    index = 0
+    loop each image.functions as function {
+        dump_function(image, index)
+        index += 1
+    }
+
+    entity pairs = math.floor(collections.length(image.debug_lines) / 2)
+    entity out = ""
+    index = 0
+    loop pairs {
+        when index > 0 {
+            out = out + ","
+        }
+        out = out + core.to_text(image.debug_lines[index * 2])
+            + ":" + core.to_text(image.debug_lines[index * 2 + 1])
+        index += 1
+    }
+    display "D|" + out
+
+    index = 0
+    loop collections.length(image.functions) {
+        dump_instructions(image, index)
+        index += 1
+    }
+}
+
+entity files = text.split(system.env("MUTYX_BYTES_FILES"), "\n")
+loop each files as path {
+    when text.length(path) > 0 {
+        display "=== " + path
+        entity data = filesystem.read_bytes(path)
+        entity meta = json_parse("{}")
+        entity debug = json_parse("{}")
+        entity image = load_image(data, meta, debug)
+        when image.ok {
+            display "OK"
+            dump_image(image)
+        } else {
+            display "ERR|" + image.error
+        }
+    }
+}

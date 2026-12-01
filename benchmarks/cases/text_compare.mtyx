@@ -1,0 +1,15 @@
+entity a = ""
+entity b = ""
+loop 2000 {
+    a = a + "ab"
+    b = b + "ab"
+}
+entity equal = 0
+loop 20000 {
+    when a == b {
+        equal += 1
+    }
+}
+display equal
+display a == b
+display a != b

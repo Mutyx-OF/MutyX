@@ -1,0 +1,445 @@
+# ---------------------------------------------------------------------
+#  bootstrap/listing.mtyx - the bytecode listing (cli.py's `inspect` body)
+# ---------------------------------------------------------------------
+#  Ports ``BytecodeProgram.disassemble`` and its helpers from
+#  compiler/bytecode.py:
+#
+#    function #N name (script|task, arity=A, returns=T, locals=L, stack=S)
+#      0000  CONST          const[0] = 'Hello'                ; line 1
+#
+#  Every column is formatted the way Python's f-strings format it: the
+#  offset is zero-padded to four digits, the opcode name is padded to 14,
+#  the operands to 28 (padding only, never truncation), and the line comes
+#  from ``line_for_offset`` - the last debug entry at or before the offset.
+#  The trailing spaces that leaves on a row with no operands are part of the
+#  output, exactly as Python prints them.
+#
+#  ``_render_operands`` is ported branch for branch: a constant is rendered
+#  with Python's ``repr``, a jump target as ``to 0032``, a call as
+#  ``fn#2 argc=1``, a builtin by its metadata name, a display/conversion by
+#  its type code, a structure by its metadata name and the rest as their
+#  operands joined by ", ".
+#
+#  Text constants are carried as code points (bootstrap/bytecode.mtyx).
+#  ``unicode.mtyx`` mirrors Python's Unicode ``str.isprintable`` classification
+#  so printable non-ASCII characters are literal and non-printable characters
+#  receive the same-width ``\xNN``/``\uNNNN``/``\UNNNNNNNN`` escape. ASCII
+#  constants match byte for byte, including the quote Python picks
+#  when a text contains both ' and ", the \\ \" \t \n \r escapes and the
+#  \xNN form for the other control characters.  A Decimal constant is the
+#  stored IEEE-754 pattern (the code generator keys the pool by
+#  ``math.float_bits``) turned back into a Decimal, so ``core.to_text``
+#  prints the same ``repr`` Python does.
+# ---------------------------------------------------------------------
+
+include collections
+include core
+include math
+include text
+
+include "bytecode.mtyx"
+include "unicode.mtyx"
+
+# -- padding and numbers -----------------------------------------------
+
+task listing_hex_byte(value: Number) -> Text {
+    entity digits = "0123456789abcdef"
+    entity high = (value >> 4) & 15
+    entity low = value & 15
+    return text.slice(digits, high, high + 1) + text.slice(digits, low, low + 1)
+}
+
+#: ``{value:<width}`` - pad on the right, never truncate.
+task listing_pad(value: Text, width: Number) -> Text {
+    entity pad = width - text.length(value)
+    when pad <= 0 {
+        return value
+    }
+    return value + text.repeat(" ", pad)
+}
+
+#: ``{value:0<width>d}`` - a byte offset, always four digits in practice.
+task listing_zero_pad(value: Number, width: Number) -> Text {
+    entity digits = core.to_text(value)
+    entity pad = width - text.length(digits)
+    when pad <= 0 {
+        return digits
+    }
+    return text.repeat("0", pad) + digits
+}
+
+# -- Python's repr -----------------------------------------------------
+
+#: The escape Python's ``repr`` uses for a code point it cannot hold.
+task listing_unicode(code: Number) -> Text {
+    when code < 256 {
+        return "\\x" + listing_hex_byte(code)
+    }
+    when code < 65536 {
+        return "\\u" + listing_hex_byte((code >> 8) & 255) + listing_hex_byte(code & 255)
+    }
+    return "\\U"
+        + listing_hex_byte((code >> 24) & 255)
+        + listing_hex_byte((code >> 16) & 255)
+        + listing_hex_byte((code >> 8) & 255)
+        + listing_hex_byte(code & 255)
+}
+
+#: ``repr(value)`` for a Text constant, from its code points.
+#:
+#: Python quotes with ' unless the text contains a ' and no ", in which case
+#: it quotes with ".  Only \\ \" \t \n \r are spelled out; every other
+#: control character (and DEL) is \xNN, and printable ASCII is itself.
+task listing_repr_text(codes: Number[], nonprintable: Number[]) -> Text {
+    entity has_single = false
+    entity has_double = false
+    loop each codes as code {
+        when code == 39 {
+            has_single = true
+        }
+        when code == 34 {
+            has_double = true
+        }
+    }
+    entity quote = 39
+    when has_single and not has_double {
+        quote = 34
+    }
+    entity out = ""
+    loop each codes as code {
+        when code == 92 {
+            out = out + "\\\\"
+        } elsewhen code == quote {
+            out = out + "\\" + text.from_code(quote)
+        } elsewhen code == 9 {
+            out = out + "\\t"
+        } elsewhen code == 10 {
+            out = out + "\\n"
+        } elsewhen code == 13 {
+            out = out + "\\r"
+        } elsewhen not unicode_is_printable(code, nonprintable) {
+            out = out + listing_unicode(code)
+        } elsewhen code <= 126 {
+            out = out + text.from_code(code)
+        } else {
+            out = out + core._text_from_codes([code])
+        }
+    }
+    return text.from_code(quote) + out + text.from_code(quote)
+}
+
+#: ``repr`` of one constant pool entry.
+task listing_constant(constant: Constant, nonprintable: Number[]) -> Text {
+    when constant.tag == "text" {
+        return listing_repr_text(constant.codes, nonprintable)
+    }
+    when constant.tag == "bool" {
+        when constant.flag {
+            return "True"
+        }
+        return "False"
+    }
+    when constant.tag == "decimal" {
+        return core.to_text(math.bits_float(constant.number))
+    }
+    return core.to_text(constant.number)
+}
+
+# -- opcode names (runtime/instructions.py) ----------------------------
+
+task op_name(opcode: Number) -> Text {
+    when opcode == 0 {
+        return "NOP"
+    }
+    when opcode == 1 {
+        return "CONST"
+    }
+    when opcode == 2 {
+        return "LOAD"
+    }
+    when opcode == 3 {
+        return "STORE"
+    }
+    when opcode == 4 {
+        return "POP"
+    }
+    when opcode == 5 {
+        return "DUP"
+    }
+    when opcode == 16 {
+        return "ADD"
+    }
+    when opcode == 17 {
+        return "SUB"
+    }
+    when opcode == 18 {
+        return "MUL"
+    }
+    when opcode == 19 {
+        return "DIV"
+    }
+    when opcode == 20 {
+        return "MOD"
+    }
+    when opcode == 21 {
+        return "NEG"
+    }
+    when opcode == 22 {
+        return "BAND"
+    }
+    when opcode == 23 {
+        return "BOR"
+    }
+    when opcode == 24 {
+        return "BXOR"
+    }
+    when opcode == 25 {
+        return "SHL"
+    }
+    when opcode == 26 {
+        return "SHR"
+    }
+    when opcode == 27 {
+        return "BNOT"
+    }
+    when opcode == 32 {
+        return "NOT"
+    }
+    when opcode == 48 {
+        return "EQ"
+    }
+    when opcode == 49 {
+        return "NE"
+    }
+    when opcode == 50 {
+        return "LT"
+    }
+    when opcode == 51 {
+        return "LE"
+    }
+    when opcode == 52 {
+        return "GT"
+    }
+    when opcode == 53 {
+        return "GE"
+    }
+    when opcode == 64 {
+        return "JUMP"
+    }
+    when opcode == 65 {
+        return "JUMP_IF_FALSE"
+    }
+    when opcode == 66 {
+        return "JUMP_IF_TRUE"
+    }
+    when opcode == 80 {
+        return "CALL"
+    }
+    when opcode == 81 {
+        return "CALL_BUILTIN"
+    }
+    when opcode == 82 {
+        return "RET"
+    }
+    when opcode == 83 {
+        return "HALT"
+    }
+    when opcode == 96 {
+        return "DISPLAY"
+    }
+    when opcode == 97 {
+        return "CONVERT"
+    }
+    when opcode == 112 {
+        return "NEW_LIST"
+    }
+    when opcode == 113 {
+        return "NEW_STRUCT"
+    }
+    when opcode == 114 {
+        return "GETFIELD"
+    }
+    when opcode == 115 {
+        return "SETFIELD"
+    }
+    when opcode == 116 {
+        return "INDEX_GET"
+    }
+    when opcode == 117 {
+        return "INDEX_SET"
+    }
+    when opcode == 118 {
+        return "LEN"
+    }
+    return "?"
+}
+
+# -- metadata lookups --------------------------------------------------
+
+task listing_meta_string(image: Image, meta: Json, key: Text) -> Text {
+    entity node = json_member(meta, image.metadata_root, key)
+    when not json_string(meta, node) {
+        return ""
+    }
+    return meta.nodes[node].text
+}
+
+task listing_meta_strings(image: Image, meta: Json, key: Text) -> Text[] {
+    entity values: Text[] = []
+    entity node = json_member(meta, image.metadata_root, key)
+    when not json_array(meta, node) {
+        return values
+    }
+    loop each meta.nodes[node].children as item {
+        collections.push(values, meta.nodes[item].text)
+    }
+    return values
+}
+
+#: ``metadata["structs"][index]["name"]``, or "?".
+task listing_structure(image: Image, meta: Json, index: Number) -> Text {
+    entity node = json_member(meta, image.metadata_root, "structs")
+    when not json_array(meta, node) {
+        return "?"
+    }
+    entity entries = meta.nodes[node].children
+    when index < 0 or index >= collections.length(entries) {
+        return "?"
+    }
+    entity name_node = json_member(meta, entries[index], "name")
+    when not json_string(meta, name_node) {
+        return "?"
+    }
+    return meta.nodes[name_node].text
+}
+
+#: ``CODE_TYPE_NAMES.get(code, "?")``.
+task listing_type(code: Number) -> Text {
+    entity name = type_code_name(code)
+    when text.length(name) == 0 {
+        return "?"
+    }
+    return name
+}
+
+# -- the listing -------------------------------------------------------
+
+task listing_operands(image: Image, meta: Json, builtins: Text[], nonprintable: Number[], block: Bytecode, at: Number) -> Text {
+    entity opcode = block.opcodes[at]
+    entity first = block.first[at]
+    entity second = block.second[at]
+    when opcode == 1 {
+        when first >= collections.length(image.constants) {
+            return "const[" + core.to_text(first) + "] = <bad>"
+        }
+        return "const[" + core.to_text(first) + "] = " + listing_constant(image.constants[first], nonprintable)
+    }
+    when opcode == 2 or opcode == 3 {
+        return "slot " + core.to_text(first)
+    }
+    when opcode == 64 or opcode == 65 or opcode == 66 {
+        return "to " + listing_zero_pad(first, 4)
+    }
+    when opcode == 80 {
+        return "fn#" + core.to_text(first) + " argc=" + core.to_text(second)
+    }
+    when opcode == 81 {
+        entity name = "<bad>"
+        when first < collections.length(builtins) {
+            name = builtins[first]
+        }
+        return name + " argc=" + core.to_text(second)
+    }
+    when opcode == 96 {
+        return "type " + listing_type(first)
+    }
+    when opcode == 97 {
+        return "to " + listing_type(first)
+    }
+    when opcode == 112 {
+        return "count " + core.to_text(first)
+    }
+    when opcode == 113 {
+        return "structure " + listing_structure(image, meta, first)
+    }
+    when opcode == 114 or opcode == 115 {
+        return "field " + core.to_text(first)
+    }
+    when opcode == 118 {
+        return "list length"
+    }
+    entity count = block.counts[at]
+    when count == 0 {
+        return ""
+    }
+    when count == 1 {
+        return core.to_text(first)
+    }
+    return core.to_text(first) + ", " + core.to_text(second)
+}
+
+#: ``line_for_offset``: the last debug entry at or before *offset*.
+task listing_line(image: Image, offset: Number) -> Number {
+    entity lines = math.floor(collections.length(image.debug_lines) / 2)
+    entity line = 0
+    entity index = 0
+    loop lines {
+        when image.debug_lines[index * 2] <= offset {
+            line = image.debug_lines[index * 2 + 1]
+        } else {
+            break
+        }
+        index += 1
+    }
+    return line
+}
+
+#: Appends one function's header and instruction rows to *rows*.
+task listing_function(image: Image, meta: Json, builtins: Text[], nonprintable: Number[], index: Number, rows: Text[]) {
+    entity function = image.functions[index]
+    entity kind = "task"
+    when function.kind == 0 {
+        kind = "script"
+    }
+    collections.push(
+        rows,
+        "function #" + core.to_text(index) + " " + function.name
+            + " (" + kind
+            + ", arity=" + core.to_text(collections.length(function.params))
+            + ", returns=" + function.returns
+            + ", locals=" + core.to_text(function.locals)
+            + ", stack=" + core.to_text(function.stack) + ")"
+    )
+    entity block = decode_code(image, function)
+    when not image.ok {
+        return
+    }
+    entity at = 0
+    loop collections.length(block.offsets) {
+        entity offset = block.offsets[at]
+        collections.push(
+            rows,
+            "  " + listing_zero_pad(offset, 4)
+                + "  " + listing_pad(op_name(block.opcodes[at]), 14)
+                + " " + listing_pad(listing_operands(image, meta, builtins, nonprintable, block, at), 28)
+                + " ; line " + core.to_text(listing_line(image, offset))
+        )
+        at += 1
+    }
+}
+
+#: ``BytecodeProgram.disassemble(function_index)``; *only* is -1 for every
+#: function (Python's ``None``).
+task listing_text(image: Image, meta: Json, only: Number) -> Text {
+    entity builtins = listing_meta_strings(image, meta, "builtins")
+    entity nonprintable = unicode_nonprintable_ranges()
+    entity rows: Text[] = []
+    entity index = 0
+    loop collections.length(image.functions) {
+        when only < 0 or index == only {
+            listing_function(image, meta, builtins, nonprintable, index, rows)
+        }
+        index += 1
+    }
+    return collections.join(rows, "\n")
+}

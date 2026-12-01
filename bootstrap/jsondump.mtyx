@@ -1,0 +1,97 @@
+# ---------------------------------------------------------------------
+#  bootstrap/jsondump.mtyx - parse each JSON file and dump its structure
+# ---------------------------------------------------------------------
+#  Reads the file list from MUTYX_JSON_FILES.  For every document:
+#
+#    "=== <path>"
+#    "OK|<root kind>"          or "ERR" when the document is not valid JSON
+#    "V|object|"               then, per entry, "V|key|<codes>" and the value
+#    "V|array|"                then its elements
+#    "V|string|<codes>"        code points joined by '.', "" for empty
+#    "V|number|<value>"        canonical integer text
+#    "V|bool|true|false"
+#    "V|null|"
+#
+#  The traversal is pre-order and mirrors the Python expectation exactly.
+# ---------------------------------------------------------------------
+
+include collections
+include core
+include filesystem
+include math
+include system
+include text
+
+include "json.mtyx"
+
+task codes_of(value: Text) -> Text {
+    entity out = ""
+    entity index = 0
+    loop text.length(value) {
+        when index > 0 {
+            out = out + "."
+        }
+        out = out + core.to_text(text.code_at(value, index))
+        index += 1
+    }
+    return out
+}
+
+task dump_node(document: Json, index: Number) {
+    entity node = document.nodes[index]
+    when node.kind == "object" {
+        display "V|object|"
+        entity position = 0
+        entity pairs = math.floor(collections.length(node.children) / 2)
+        loop pairs {
+            entity key_index = node.children[position]
+            entity value_index = node.children[position + 1]
+            display "V|key|" + codes_of(document.nodes[key_index].text)
+            dump_node(document, value_index)
+            position = position + 2
+        }
+        return
+    }
+    when node.kind == "array" {
+        display "V|array|"
+        loop each node.children as child {
+            dump_node(document, child)
+        }
+        return
+    }
+    when node.kind == "string" {
+        display "V|string|" + codes_of(node.text)
+        return
+    }
+    when node.kind == "number" {
+        entity value = node.text
+        when text.length(value) == 0 {
+            value = node.raw
+        }
+        display "V|number|" + value
+        return
+    }
+    when node.kind == "bool" {
+        display "V|bool|" + node.text
+        return
+    }
+    display "V|null|"
+}
+
+task dump_file(path: Text) {
+    display "=== " + path
+    entity document = json_parse(filesystem.read_text(path))
+    when not document.ok {
+        display "ERR"
+        return
+    }
+    display "OK|" + document.nodes[document.root].kind
+    dump_node(document, document.root)
+}
+
+entity files = text.split(system.env("MUTYX_JSON_FILES"), "\n")
+loop each files as path {
+    when text.length(path) > 0 {
+        dump_file(path)
+    }
+}

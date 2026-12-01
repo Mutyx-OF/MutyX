@@ -1,0 +1,142 @@
+# ---------------------------------------------------------------------
+#  bootstrap/diagdump.mtyx - render diagnostics built from a JSON case list
+# ---------------------------------------------------------------------
+#  MUTYX_DIAG_CASES names a JSON file:
+#
+#    {"source": "<text shared by the bag>",
+#     "cases": [{"kind": "error" | "warning" | "custom", ...}]}
+#
+#  The driver builds one DiagnosticBag over the same source with
+#  tests/test_diagnostics_port.py and prints
+#
+#    P|<line>   bag.render(color=False), one row per line
+#    C|<line>   bag.render(color=True)
+#    E|<line>   bag.render_errors(color=False)
+#    F|<code>   the first error's code ("" when there is none)
+#    H|<true>   whether the bag has errors
+#
+#  so the test can compare the model, the block format, the source-line quote
+#  and the ANSI colors against compiler/diagnostics.py without a fixture
+#  duplicated in two languages.
+# ---------------------------------------------------------------------
+
+include collections
+include core
+include filesystem
+include math
+include system
+include text
+
+include "json.mtyx"
+include "diagnostics.mtyx"
+
+#: ``bytecode.mtyx`` has the same helper for the metadata; this driver does not
+#: include the bytecode port (and cannot declare the name twice).
+task document_member(document: Json, node: Number, key: Text) -> Number {
+    when node < 0 or node >= collections.length(document.nodes) {
+        return -1
+    }
+    when document.nodes[node].kind != "object" {
+        return -1
+    }
+    entity children = document.nodes[node].children
+    entity found = -1
+    entity pairs = math.floor(collections.length(children) / 2)
+    entity index = 0
+    loop pairs {
+        entity key_node = children[index * 2]
+        when document.nodes[key_node].text == key {
+            found = children[index * 2 + 1]
+        }
+        index += 1
+    }
+    return found
+}
+
+task field_text(document: Json, node: Number, key: Text) -> Text {
+    entity at = document_member(document, node, key)
+    when at < 0 {
+        return ""
+    }
+    when document.nodes[at].kind == "null" {
+        return ""
+    }
+    return document.nodes[at].text
+}
+
+task field_number(document: Json, node: Number, key: Text, fallback: Number) -> Number {
+    entity at = document_member(document, node, key)
+    when at < 0 {
+        return fallback
+    }
+    when document.nodes[at].kind != "number" {
+        return fallback
+    }
+    return core.to_number(document.nodes[at].text)
+}
+
+task dump_rows(prefix: Text, rendered: Text) {
+    loop each text.split(rendered, "\n") as line {
+        display prefix + "|" + line
+    }
+}
+
+entity document = json_parse(filesystem.read_text(system.env("MUTYX_DIAG_CASES")))
+entity root = document.root
+entity source = field_text(document, root, "source")
+entity bag = bag_new("main.mtyx", source)
+
+entity cases_node = document_member(document, root, "cases")
+when cases_node >= 0 {
+    loop each document.nodes[cases_node].children as node {
+        entity kind = field_text(document, node, "kind")
+        entity code = field_text(document, node, "code")
+        entity message = field_text(document, node, "message")
+        entity line = field_number(document, node, "line", 1)
+        entity column = field_number(document, node, "column", 1)
+        entity suggestion = field_text(document, node, "suggestion")
+        entity note = field_text(document, node, "note")
+        entity phase = field_text(document, node, "phase")
+        when text.length(phase) == 0 {
+            phase = "COMPILER"
+        }
+        entity severity = field_text(document, node, "severity")
+        when text.length(severity) == 0 {
+            severity = "ERROR"
+        }
+        when kind == "warning" {
+            bag_warning(bag, code, message, line, column, suggestion, phase)
+        } elsewhen kind == "custom" {
+            entity diag = Diag(
+                code,
+                message,
+                line,
+                column,
+                field_text(document, node, "file"),
+                suggestion,
+                severity,
+                phase,
+                note
+            )
+            bag_add(bag, diag)
+        } else {
+            bag_error(bag, code, message, line, column, suggestion, phase, note)
+        }
+    }
+}
+
+dump_rows("P", bag_render(bag, false))
+dump_rows("C", bag_render(bag, true))
+dump_rows("E", bag_render_errors(bag, false))
+
+entity first = bag_first_error(bag)
+entity first_code = ""
+when first >= 0 {
+    first_code = bag.diagnostics[first].code
+}
+display "F|" + first_code
+when bag_has_errors(bag) {
+    display "H|true"
+} else {
+    display "H|false"
+}

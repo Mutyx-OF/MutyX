@@ -1,0 +1,600 @@
+# Common x86 instruction encoders from systems.backend.assembler.NativeAssembler.
+# The caller owns the byte vector, like the native CodeBuffer's code section.
+include collections
+include core
+
+structure SystemsAsmSymbol {
+    name: Text,
+    offset: Number,
+    section: Text
+}
+
+structure SystemsAsmFixup {
+    offset: Number,
+    label: Text,
+    addend: Number,
+    kind: Text,
+    section: Text
+}
+
+structure SystemsAsmState {
+    code: Number[],
+    data: Number[],
+    symbols: SystemsAsmSymbol[],
+    fixups: SystemsAsmFixup[]
+}
+
+structure SystemsAsmResult {
+    ok: Boolean,
+    message: Text,
+    code: Number[],
+    data: Number[]
+}
+
+structure SystemsAsmRelocation {
+    section: Text,
+    offset: Number,
+    symbol: Text,
+    addend: Number,
+    kind: Text
+}
+
+structure SystemsAsmObjectResult {
+    ok: Boolean,
+    message: Text,
+    code: Number[],
+    data: Number[],
+    relocations: SystemsAsmRelocation[]
+}
+
+task systems_asm_new() -> SystemsAsmState {
+    return SystemsAsmState([], [], [], [])
+}
+
+task systems_asm_find_symbol(symbols: SystemsAsmSymbol[], name: Text, section: Text) -> Number {
+    entity index = 0
+    loop each symbols as symbol {
+        when symbol.name == name and symbol.section == section { return index }
+        index += 1
+    }
+    return -1
+}
+
+task systems_asm_label(state: SystemsAsmState, name: Text) -> Void {
+    core.assert(systems_asm_find_symbol(state.symbols, name, "code") < 0, "code label '" + name + "' is defined twice")
+    collections.push(state.symbols, SystemsAsmSymbol(name, collections.length(state.code), "code"))
+}
+
+task systems_asm_data_label(state: SystemsAsmState, name: Text) -> Void {
+    core.assert(systems_asm_find_symbol(state.symbols, name, "data") < 0, "data label '" + name + "' is defined twice")
+    collections.push(state.symbols, SystemsAsmSymbol(name, collections.length(state.data), "data"))
+}
+
+task systems_asm_align_data(state: SystemsAsmState, alignment: Number) -> Void {
+    core.assert(alignment > 0 and (alignment & (alignment - 1)) == 0, "alignment must be a power of two")
+    entity padding = (alignment - collections.length(state.data) % alignment) % alignment
+    loop padding {
+        collections.push(state.data, 0)
+    }
+}
+
+task systems_asm_emit_data(state: SystemsAsmState, bytes: Number[]) -> Void {
+    loop each bytes as value { systems_asm_append_u8(state.code, value) }
+}
+
+task systems_asm_data_bytes(state: SystemsAsmState, bytes: Number[]) -> Void {
+    loop each bytes as value { systems_asm_append_u8(state.data, value) }
+}
+
+task systems_asm_data_dword(state: SystemsAsmState, value: Number) -> Void {
+    entity bits = value & 4294967295
+    collections.push(state.data, bits & 255)
+    collections.push(state.data, (bits >> 8) & 255)
+    collections.push(state.data, (bits >> 16) & 255)
+    collections.push(state.data, (bits >> 24) & 255)
+}
+
+task systems_asm_data_qword(state: SystemsAsmState, value: Number) -> Void {
+    core.assert(value >= -9223372036854775808, "value does not fit in 64 bits")
+    systems_asm_append_u64(state.data, value)
+}
+
+task systems_asm_add_fixup(state: SystemsAsmState, section: Text, label: Text, addend: Number, kind: Text) -> Void {
+    entity offset = 0
+    when section == "code" {
+        offset = collections.length(state.code)
+        loop 4 { collections.push(state.code, 0) }
+    } else {
+        offset = collections.length(state.data)
+        loop 4 { collections.push(state.data, 0) }
+    }
+    collections.push(state.fixups, SystemsAsmFixup(offset, label, addend, kind, section))
+}
+
+task systems_asm_rel32(state: SystemsAsmState, label: Text, addend: Number) -> Void {
+    systems_asm_add_fixup(state, "code", label, addend, "rel32")
+}
+
+task systems_asm_abs32(state: SystemsAsmState, label: Text, addend: Number) -> Void {
+    systems_asm_add_fixup(state, "code", label, addend, "abs32")
+}
+
+task systems_asm_mov_reg_abs(state: SystemsAsmState, register: Number, label: Text, addend: Number) -> Void {
+    collections.push(state.code, 184 + register)
+    systems_asm_abs32(state, label, addend)
+}
+
+task systems_asm_load_global(state: SystemsAsmState, register: Number, label: Text, addend: Number, wide: Boolean) -> Void {
+    when wide {
+        collections.push(state.code, 72)
+        collections.push(state.code, 139)
+        collections.push(state.code, (register << 3) | 4)
+        collections.push(state.code, 37)
+    } else {
+        collections.push(state.code, 139)
+        collections.push(state.code, (register << 3) | 5)
+    }
+    systems_asm_abs32(state, label, addend)
+}
+
+task systems_asm_store_global(state: SystemsAsmState, register: Number, label: Text, addend: Number, wide: Boolean) -> Void {
+    when wide {
+        collections.push(state.code, 72)
+        collections.push(state.code, 137)
+        collections.push(state.code, (register << 3) | 4)
+        collections.push(state.code, 37)
+    } else {
+        collections.push(state.code, 137)
+        collections.push(state.code, (register << 3) | 5)
+    }
+    systems_asm_abs32(state, label, addend)
+}
+
+task systems_asm_data_dword_label(state: SystemsAsmState, label: Text, addend: Number) -> Void {
+    systems_asm_add_fixup(state, "data", label, addend, "abs32")
+}
+
+task systems_asm_jmp_label(state: SystemsAsmState, label: Text, addend: Number) -> Void {
+    collections.push(state.code, 233)
+    systems_asm_rel32(state, label, addend)
+}
+
+task systems_asm_jcc_label(state: SystemsAsmState, condition: Text, label: Text, addend: Number) -> Void {
+    collections.push(state.code, 15)
+    collections.push(state.code, 128 + systems_asm_condition_code(condition))
+    systems_asm_rel32(state, label, addend)
+}
+
+task systems_asm_call_label(state: SystemsAsmState, label: Text, addend: Number) -> Void {
+    collections.push(state.code, 232)
+    systems_asm_rel32(state, label, addend)
+}
+
+task systems_asm_resolve(state: SystemsAsmState, code_base: Number) -> SystemsAsmResult {
+    entity code: Number[] = []
+    entity data: Number[] = []
+    loop each state.code as value { collections.push(code, value) }
+    loop each state.data as value { collections.push(data, value) }
+    entity data_base = code_base + collections.length(state.code)
+    loop each state.fixups as fixup {
+        entity symbol_index = systems_asm_find_symbol(state.symbols, fixup.label, "code")
+        entity target = 0
+        when symbol_index >= 0 {
+            target = code_base + state.symbols[symbol_index].offset + fixup.addend
+        } else {
+            symbol_index = systems_asm_find_symbol(state.symbols, fixup.label, "data")
+            when symbol_index >= 0 {
+                target = data_base + state.symbols[symbol_index].offset + fixup.addend
+            } else {
+                return SystemsAsmResult(false, "unresolved label '" + fixup.label + "'", [], [])
+            }
+        }
+        entity patch_offset = fixup.offset
+        entity base = code_base
+        entity output = code
+        when fixup.section == "data" {
+            base = data_base
+            output = data
+        } elsewhen fixup.section != "code" {
+            return SystemsAsmResult(false, "unknown section '" + fixup.section + "'", [], [])
+        }
+        entity value = target
+        when fixup.kind == "rel32" {
+            value = target - (base + fixup.offset + 4)
+        } elsewhen fixup.kind != "abs32" {
+            return SystemsAsmResult(false, "unknown relocation kind '" + fixup.kind + "'", [], [])
+        }
+        when (fixup.kind == "rel32" and (value < -2147483648 or value > 2147483647))
+            or (fixup.kind == "abs32" and (value < 0 or value > 4294967295)) {
+            return SystemsAsmResult(false, "fixup value does not fit in 32 bits", [], [])
+        }
+        entity bits = value & 4294967295
+        output[patch_offset] = bits & 255
+        output[patch_offset + 1] = (bits >> 8) & 255
+        output[patch_offset + 2] = (bits >> 16) & 255
+        output[patch_offset + 3] = (bits >> 24) & 255
+    }
+    return SystemsAsmResult(true, "", code, data)
+}
+
+task systems_asm_assemble_object(state: SystemsAsmState) -> SystemsAsmObjectResult {
+    entity code: Number[] = []
+    entity data: Number[] = []
+    entity relocations: SystemsAsmRelocation[] = []
+    loop each state.code as value { collections.push(code, value) }
+    loop each state.data as value { collections.push(data, value) }
+    loop each state.fixups as fixup {
+        when fixup.kind == "rel32" and fixup.section == "code" {
+            entity symbol_index = systems_asm_find_symbol(state.symbols, fixup.label, "code")
+            when symbol_index >= 0 {
+                entity target = state.symbols[symbol_index].offset + fixup.addend
+                entity value = target - (fixup.offset + 4)
+                when value < -2147483648 or value > 2147483647 {
+                    return SystemsAsmObjectResult(false, "fixup value does not fit in 32 bits", [], [], [])
+                }
+                entity bits = value & 4294967295
+                code[fixup.offset] = bits & 255
+                code[fixup.offset + 1] = (bits >> 8) & 255
+                code[fixup.offset + 2] = (bits >> 16) & 255
+                code[fixup.offset + 3] = (bits >> 24) & 255
+            } else {
+                collections.push(relocations, SystemsAsmRelocation("code", fixup.offset, fixup.label, fixup.addend, fixup.kind))
+            }
+        } elsewhen fixup.section == "code" {
+            collections.push(relocations, SystemsAsmRelocation("code", fixup.offset, fixup.label, fixup.addend, fixup.kind))
+        } elsewhen fixup.section == "data" {
+            collections.push(relocations, SystemsAsmRelocation("data", fixup.offset, fixup.label, fixup.addend, fixup.kind))
+        } else {
+            return SystemsAsmObjectResult(false, "unknown section '" + fixup.section + "'", [], [], [])
+        }
+    }
+    return SystemsAsmObjectResult(true, "", code, data, relocations)
+}
+
+task systems_asm_append_u8(output: Number[], value: Number) -> Void {
+    core.assert(value >= -128 and value <= 255, "value does not fit in a byte")
+    collections.push(output, value & 255)
+}
+
+task systems_asm_append_u16(output: Number[], value: Number) -> Void {
+    collections.push(output, value & 255)
+    collections.push(output, (value >> 8) & 255)
+}
+
+task systems_asm_append_u32(output: Number[], value: Number) -> Void {
+    core.assert(value >= -2147483648 and value <= 4294967295, "value does not fit in 32 bits")
+    entity bits = value & 4294967295
+    collections.push(output, bits & 255)
+    collections.push(output, (bits >> 8) & 255)
+    collections.push(output, (bits >> 16) & 255)
+    collections.push(output, (bits >> 24) & 255)
+}
+
+task systems_asm_append_u64(output: Number[], value: Number) -> Void {
+    loop 8 {
+        collections.push(output, value & 255)
+        value = value >> 8
+    }
+}
+
+task systems_asm_rex(output: Number[], wide: Boolean) -> Void {
+    when wide { collections.push(output, 72) }
+}
+
+task systems_asm_modrm_reg(output: Number[], reg: Number, rm: Number) -> Void {
+    collections.push(output, 192 | (reg << 3) | rm)
+}
+
+task systems_asm_modrm_mem(output: Number[], reg: Number, base: Number, displacement: Number) -> Void {
+    core.assert(base != 4, "ESP-relative addressing is not supported")
+    entity mode = 0
+    when displacement == 0 and base != 5 { mode = 0 }
+    elsewhen displacement >= -128 and displacement <= 127 { mode = 1 }
+    else {
+        core.assert(displacement >= -2147483648 and displacement <= 2147483647, "memory displacement does not fit in 32 bits")
+        mode = 2
+    }
+    collections.push(output, (mode << 6) | (reg << 3) | base)
+    when mode == 1 { systems_asm_append_u8(output, displacement) }
+    elsewhen mode == 2 { systems_asm_append_u32(output, displacement) }
+}
+
+task systems_asm_push_reg(output: Number[], register: Number, wide: Boolean) -> Void {
+    systems_asm_rex(output, wide)
+    collections.push(output, 80 + register)
+}
+
+task systems_asm_pop_reg(output: Number[], register: Number, wide: Boolean) -> Void {
+    systems_asm_rex(output, wide)
+    collections.push(output, 88 + register)
+}
+
+task systems_asm_mov_reg_imm(output: Number[], register: Number, value: Number, wide: Boolean) -> Void {
+    when not wide {
+        collections.push(output, 184 + register)
+        systems_asm_append_u32(output, value)
+    } elsewhen value >= 0 and value <= 2147483647 {
+        collections.push(output, 72)
+        collections.push(output, 199)
+        collections.push(output, 192 | register)
+        systems_asm_append_u32(output, value)
+    } elsewhen value >= 0 and value <= 4294967295 {
+        collections.push(output, 184 + register)
+        systems_asm_append_u32(output, value)
+    } else {
+        collections.push(output, 72)
+        collections.push(output, 184 + register)
+        systems_asm_append_u64(output, value)
+    }
+}
+
+task systems_asm_mov_reg_reg(output: Number[], destination: Number, source: Number, wide: Boolean) -> Void {
+    systems_asm_rex(output, wide)
+    collections.push(output, 137)
+    systems_asm_modrm_reg(output, source, destination)
+}
+
+task systems_asm_mov_reg_local(output: Number[], destination: Number, displacement: Number, wide: Boolean) -> Void {
+    systems_asm_rex(output, wide)
+    collections.push(output, 139)
+    systems_asm_modrm_mem(output, destination, 5, displacement)
+}
+
+task systems_asm_mov_local_reg(output: Number[], displacement: Number, source: Number, wide: Boolean) -> Void {
+    systems_asm_rex(output, wide)
+    collections.push(output, 137)
+    systems_asm_modrm_mem(output, source, 5, displacement)
+}
+
+task systems_asm_mov_reg_ptr(output: Number[], destination: Number, base: Number, displacement: Number, wide: Boolean) -> Void {
+    systems_asm_rex(output, wide)
+    collections.push(output, 139)
+    systems_asm_modrm_mem(output, destination, base, displacement)
+}
+
+task systems_asm_mov_ptr_reg(output: Number[], base: Number, displacement: Number, source: Number, wide: Boolean) -> Void {
+    systems_asm_rex(output, wide)
+    collections.push(output, 137)
+    systems_asm_modrm_mem(output, source, base, displacement)
+}
+
+task systems_asm_mov_ptr_disp_imm(output: Number[], base: Number, displacement: Number, value: Number, wide: Boolean) -> Void {
+    systems_asm_rex(output, wide)
+    collections.push(output, 199)
+    systems_asm_modrm_mem(output, 0, base, displacement)
+    systems_asm_append_u32(output, value)
+}
+
+task systems_asm_mov_byte_ptr_imm(output: Number[], base: Number, displacement: Number, value: Number) -> Void {
+    collections.push(output, 198)
+    systems_asm_modrm_mem(output, 0, base, displacement)
+    systems_asm_append_u8(output, value)
+}
+
+task systems_asm_mov_byte_ptr_reg(output: Number[], base: Number, displacement: Number, register8: Number) -> Void {
+    collections.push(output, 136)
+    systems_asm_modrm_mem(output, register8, base, displacement)
+}
+
+task systems_asm_mov_reg_byte_ptr(output: Number[], destination: Number, base: Number, displacement: Number) -> Void {
+    collections.push(output, 15)
+    collections.push(output, 182)
+    systems_asm_modrm_mem(output, destination, base, displacement)
+}
+
+task systems_asm_movzx_eax_al(output: Number[]) -> Void {
+    collections.push(output, 15)
+    collections.push(output, 182)
+    collections.push(output, 192)
+}
+
+task systems_asm_mov_ax_imm(output: Number[], value: Number) -> Void {
+    collections.push(output, 102)
+    collections.push(output, 184)
+    systems_asm_append_u16(output, value)
+}
+
+task systems_asm_mov_seg_ax(output: Number[], segment: Number) -> Void {
+    collections.push(output, 142)
+    collections.push(output, 192 | (segment << 3))
+}
+
+task systems_asm_store_abs(output: Number[], register: Number, address: Number) -> Void {
+    collections.push(output, 137)
+    collections.push(output, (register << 3) | 5)
+    systems_asm_append_u32(output, address)
+}
+
+task systems_asm_store_abs_imm(output: Number[], address: Number, value: Number) -> Void {
+    collections.push(output, 199)
+    collections.push(output, 5)
+    systems_asm_append_u32(output, address)
+    systems_asm_append_u32(output, value)
+}
+
+task systems_asm_mov_from_cr(output: Number[], register: Number, control: Number) -> Void {
+    collections.push(output, 15)
+    collections.push(output, 32)
+    collections.push(output, 192 | (control << 3) | register)
+}
+
+task systems_asm_mov_to_cr(output: Number[], control: Number, register: Number) -> Void {
+    collections.push(output, 15)
+    collections.push(output, 34)
+    collections.push(output, 192 | (control << 3) | register)
+}
+
+task systems_asm_rdmsr(output: Number[]) -> Void {
+    collections.push(output, 15)
+    collections.push(output, 50)
+}
+
+task systems_asm_wrmsr(output: Number[]) -> Void {
+    collections.push(output, 15)
+    collections.push(output, 48)
+}
+
+task systems_asm_neg_reg(output: Number[], register: Number, wide: Boolean) -> Void {
+    systems_asm_rex(output, wide)
+    collections.push(output, 247)
+    collections.push(output, 216 | register)
+}
+
+task systems_asm_cdq(output: Number[]) -> Void { collections.push(output, 153) }
+
+task systems_asm_cqo(output: Number[]) -> Void {
+    collections.push(output, 72)
+    collections.push(output, 153)
+}
+
+task systems_asm_idiv_reg(output: Number[], register: Number, wide: Boolean) -> Void {
+    systems_asm_rex(output, wide)
+    collections.push(output, 247)
+    collections.push(output, 248 | register)
+}
+
+task systems_asm_div_reg(output: Number[], register: Number, wide: Boolean) -> Void {
+    systems_asm_rex(output, wide)
+    collections.push(output, 247)
+    collections.push(output, 240 | register)
+}
+
+task systems_asm_inc_reg(output: Number[], register: Number, wide: Boolean) -> Void {
+    systems_asm_rex(output, wide)
+    collections.push(output, 255)
+    collections.push(output, 192 | register)
+}
+
+task systems_asm_dec_reg(output: Number[], register: Number, wide: Boolean) -> Void {
+    systems_asm_rex(output, wide)
+    collections.push(output, 255)
+    collections.push(output, 200 | register)
+}
+
+task systems_asm_condition_code(condition: Text) -> Number {
+    when condition == "o" { return 0 }
+    elsewhen condition == "no" { return 1 }
+    elsewhen condition == "b" { return 2 }
+    elsewhen condition == "ae" { return 3 }
+    elsewhen condition == "e" or condition == "z" { return 4 }
+    elsewhen condition == "ne" or condition == "nz" { return 5 }
+    elsewhen condition == "be" { return 6 }
+    elsewhen condition == "a" { return 7 }
+    elsewhen condition == "s" { return 8 }
+    elsewhen condition == "ns" { return 9 }
+    elsewhen condition == "l" { return 12 }
+    elsewhen condition == "ge" { return 13 }
+    elsewhen condition == "le" { return 14 }
+    elsewhen condition == "g" { return 15 }
+    core.assert(false, "unknown condition '" + condition + "'")
+    return 0
+}
+
+task systems_asm_setcc_al(output: Number[], condition: Text) -> Void {
+    collections.push(output, 15)
+    collections.push(output, 144 + systems_asm_condition_code(condition))
+    collections.push(output, 192)
+}
+
+task systems_asm_out_dx_al(output: Number[]) -> Void { collections.push(output, 238) }
+task systems_asm_in_al_dx(output: Number[]) -> Void { collections.push(output, 236) }
+
+task systems_asm_alu_reg_reg(output: Number[], opcode: Number, destination: Number, source: Number, wide: Boolean) -> Void {
+    systems_asm_rex(output, wide)
+    collections.push(output, opcode)
+    systems_asm_modrm_reg(output, source, destination)
+}
+
+task systems_asm_alu_reg_imm(output: Number[], extension: Number, register: Number, value: Number, wide: Boolean) -> Void {
+    systems_asm_rex(output, wide)
+    collections.push(output, 129)
+    collections.push(output, 192 | (extension << 3) | register)
+    systems_asm_append_u32(output, value)
+}
+
+task systems_asm_add_reg_reg(output: Number[], destination: Number, source: Number, wide: Boolean) -> Void {
+    systems_asm_alu_reg_reg(output, 1, destination, source, wide)
+}
+
+task systems_asm_sub_reg_reg(output: Number[], destination: Number, source: Number, wide: Boolean) -> Void {
+    systems_asm_alu_reg_reg(output, 41, destination, source, wide)
+}
+
+task systems_asm_imul_reg_reg(output: Number[], destination: Number, source: Number, wide: Boolean) -> Void {
+    systems_asm_rex(output, wide)
+    collections.push(output, 15)
+    collections.push(output, 175)
+    systems_asm_modrm_reg(output, destination, source)
+}
+
+task systems_asm_and_reg_reg(output: Number[], destination: Number, source: Number, wide: Boolean) -> Void {
+    systems_asm_alu_reg_reg(output, 33, destination, source, wide)
+}
+
+task systems_asm_or_reg_reg(output: Number[], destination: Number, source: Number, wide: Boolean) -> Void {
+    systems_asm_alu_reg_reg(output, 9, destination, source, wide)
+}
+
+task systems_asm_xor_reg_reg(output: Number[], destination: Number, source: Number, wide: Boolean) -> Void {
+    systems_asm_alu_reg_reg(output, 49, destination, source, wide)
+}
+
+task systems_asm_cmp_reg_reg(output: Number[], left: Number, right: Number, wide: Boolean) -> Void {
+    systems_asm_rex(output, wide)
+    collections.push(output, 57)
+    systems_asm_modrm_reg(output, right, left)
+}
+
+task systems_asm_test_reg_reg(output: Number[], left: Number, right: Number, wide: Boolean) -> Void {
+    systems_asm_rex(output, wide)
+    collections.push(output, 133)
+    systems_asm_modrm_reg(output, right, left)
+}
+
+task systems_asm_add_reg_imm(output: Number[], register: Number, value: Number, wide: Boolean) -> Void {
+    systems_asm_alu_reg_imm(output, 0, register, value, wide)
+}
+
+task systems_asm_or_reg_imm(output: Number[], register: Number, value: Number, wide: Boolean) -> Void {
+    systems_asm_alu_reg_imm(output, 1, register, value, wide)
+}
+
+task systems_asm_and_reg_imm(output: Number[], register: Number, value: Number, wide: Boolean) -> Void {
+    systems_asm_alu_reg_imm(output, 4, register, value, wide)
+}
+
+task systems_asm_sub_reg_imm(output: Number[], register: Number, value: Number, wide: Boolean) -> Void {
+    systems_asm_alu_reg_imm(output, 5, register, value, wide)
+}
+
+task systems_asm_cmp_reg_imm(output: Number[], register: Number, value: Number, wide: Boolean) -> Void {
+    systems_asm_alu_reg_imm(output, 7, register, value, wide)
+}
+
+task systems_asm_ret(output: Number[]) -> Void { collections.push(output, 195) }
+task systems_asm_cli(output: Number[]) -> Void { collections.push(output, 250) }
+task systems_asm_hlt(output: Number[]) -> Void { collections.push(output, 244) }
+
+task systems_asm_out_imm8_al(output: Number[], port: Number) -> Void {
+    collections.push(output, 230)
+    systems_asm_append_u8(output, port)
+}
+
+task systems_asm_lgdt_label(state: SystemsAsmState, label: Text, addend: Number) -> Void {
+    collections.push(state.code, 15)
+    collections.push(state.code, 1)
+    collections.push(state.code, 21)
+    systems_asm_abs32(state, label, addend)
+}
+
+task systems_asm_far_jmp(state: SystemsAsmState, selector: Number, label: Text, addend: Number) -> Void {
+    collections.push(state.code, 234)
+    systems_asm_abs32(state, label, addend)
+    systems_asm_append_u16(state.code, selector)
+}
+
+task systems_asm_cmp_ptr_reg(output: Number[], base: Number, displacement: Number, register: Number, wide: Boolean) -> Void {
+    systems_asm_rex(output, wide)
+    collections.push(output, 57)
+    systems_asm_modrm_mem(output, register, base, displacement)
+}

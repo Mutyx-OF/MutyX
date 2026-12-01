@@ -63,7 +63,10 @@ matching Python's `%`. This is documented behaviour, not a host leak.
 `runtime/memory.py`:
 
 * `HeapObject` — base class, mark bit, charged size, `children()`, `size_bytes()`.
-* `TextObject` — immutable `value: str`, size `32 + 2·len(value)` bytes.
+* `TextObject` — immutable text stored as a leaf `str` or a **lazy rope** node
+  (`left`, `right`, `length`). Concatenation in the VM builds a rope node in
+  O(1); `value` flattens the tree once on first read and caches it. A leaf costs
+  `32 + 2·len(value)` bytes, a rope node `32` bytes (its leaves carry the text).
 * `ListObject` — `items`, children are the heap values it holds, size
   `32 + 8·len(items)` at allocation.
 * `StructObject` — `type_name` and `fields`; children are heap-valued fields,
@@ -78,6 +81,13 @@ All Text produced at runtime is allocated on the heap: concatenation, `text.*`
 results, `filesystem.read_text`, `core.to_text`, constant pool strings (loaded
 once at VM creation).
 
+Concatenation does not copy: `s = s + part` in a loop was O(n²) (200 000
+appends took ~4.6 s) and is now O(n). `text.length` reads the rope's stored
+length without flattening; comparisons, `display` and every `text.*` function
+other than `length` flatten on first use. Because a rope node links its
+operands, the VM keeps both on the operand stack across the allocation, which
+is the only place a collection can run while they are otherwise unreferenced.
+
 ### Collector
 
 `runtime/garbage_collector.py` implements **mark & sweep**:
@@ -91,10 +101,18 @@ every frame's locals.
 
 Trigger points:
 
-* **Threshold** — before allocating an object, if
-  `bytes_allocated >= gc_threshold` (default 64 KiB). Collecting *before*
-  allocating means the new object is never part of the cycle, and no operand is
-  mid-use at a collection point.
+* **Allocation budget** — before allocating an object, if the bytes allocated
+  since the last collection reach the budget (default 64 KiB). Collecting
+  *before* allocating means the new object is never part of the cycle, and no
+  operand is mid-use at a collection point.
+
+  The budget is not the live size: triggering on `bytes_allocated >= threshold`
+  collected on *every* allocation once the live heap passed 64 KiB, which made
+  any program holding a large Text quadratic. After each collection the budget
+  becomes `max(gc_threshold, 2 · bytes_allocated)`, so a growing heap is
+  rescanned a logarithmic number of times and collection cost stays amortised
+  O(1) per byte allocated. `gc_threshold` is still the floor, configurable
+  through `VirtualMachine(gc_threshold=...)`.
 * **Explicit** — `core.gc()` calls `VirtualMachine.collect_garbage()` and
   returns the number of objects freed.
 

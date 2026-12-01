@@ -1,0 +1,1382 @@
+# Managed VM. Runtime values live in a handle table: containers hold Number
+# handles into the table, so the VM does not need recursive or heterogeneous
+# MutyX arrays. Handles remain stable for the lifetime of an execution.
+include collections
+include core
+include math
+include system
+include time
+include filesystem
+include random
+include networking
+include threads
+include window
+include graphics3d
+include text
+
+include "bytecode.mtyx"
+
+structure Cell {
+    tag: Text,
+    number: Number,
+    decimal: Decimal,
+    string: Text,
+    text_length: Number,
+    boolean: Boolean,
+    children: Number[],
+    type_name: Text,
+    field_names: Text[],
+    active: Boolean,
+    marked: Boolean,
+    size_bytes: Number,
+    pending_bytes: Number,
+    gc_budget: Number,
+    free_slots: Number[]
+}
+
+structure VmFrame {
+    function_index: Number,
+    pc: Number,
+    stack_base: Number,
+    locals: Number[]
+}
+
+structure VmOutcome {
+    code: Number,
+    failed: Boolean,
+    error_code: Text,
+    message: Text,
+    line: Number,
+    function_name: Text,
+    suggestion: Text,
+    value_handle: Number
+}
+
+structure RunRequest {
+    image: Image,
+    meta: Json,
+    heap: Cell[],
+    constants: Number[],
+    function_index: Number,
+    arguments: Number[]
+}
+
+structure PackedField {
+    ok: Boolean,
+    value: Text,
+    next: Number
+}
+
+task cell_new(tag: Text, number: Number, decimal: Decimal, string: Text, boolean: Boolean, children: Number[], type_name: Text, field_names: Text[]) -> Cell {
+    entity size = 0
+    when tag == "text" { size = 32 + 2 * text.length(string) }
+    elsewhen tag == "list" or tag == "struct" { size = 32 + 8 * collections.length(children) }
+    return Cell(tag, number, decimal, string, text.length(string), boolean, children, type_name, field_names, true, false, size, 0, 0, [])
+}
+
+task heap_add(heap: Cell[], cell: Cell) -> Number {
+    when collections.length(heap) > 0 {
+        heap[0].pending_bytes += cell.size_bytes
+    }
+    when collections.length(heap) > 0 {
+        when collections.length(heap[0].free_slots) > 0 {
+            entity last = collections.length(heap[0].free_slots) - 1
+            entity slot = heap[0].free_slots[last]
+            collections.remove_at(heap[0].free_slots, last)
+            heap[slot] = cell
+            return slot
+        }
+    }
+    collections.push(heap, cell)
+    return collections.length(heap) - 1
+}
+
+task add_number(heap: Cell[], value: Number) -> Number {
+    return heap_add(heap, cell_new("number", value, 0.0, "", false, [], "", []))
+}
+
+task add_decimal(heap: Cell[], value: Decimal) -> Number {
+    return heap_add(heap, cell_new("decimal", 0, value, "", false, [], "", []))
+}
+
+task add_text(heap: Cell[], value: Text) -> Number {
+    return heap_add(heap, cell_new("text", 0, 0.0, value, false, [], "", []))
+}
+
+task add_text_concat(heap: Cell[], left: Number, right: Number) -> Number {
+    entity cell = cell_new("text", 0, 0.0, "", false, [left, right], "", [])
+    cell.text_length = heap[left].text_length + heap[right].text_length
+    cell.size_bytes = 32
+    return heap_add(heap, cell)
+}
+
+task text_value(heap: Cell[], handle: Number) -> Text {
+    when collections.length(heap[handle].children) == 0 { return heap[handle].string }
+    entity pending: Number[] = [handle]
+    entity pieces: Text[] = []
+    loop {
+        when collections.length(pending) == 0 { break }
+        entity current = pending[collections.length(pending) - 1]
+        collections.remove_at(pending, collections.length(pending) - 1)
+        when collections.length(heap[current].children) == 0 { collections.push(pieces, heap[current].string) }
+        else {
+            collections.push(pending, heap[current].children[1])
+            collections.push(pending, heap[current].children[0])
+        }
+    }
+    entity flattened = collections.join(pieces, "")
+    heap[handle].string = flattened
+    heap[handle].children = []
+    return flattened
+}
+
+task add_boolean(heap: Cell[], value: Boolean) -> Number {
+    return heap_add(heap, cell_new("boolean", 0, 0.0, "", value, [], "", []))
+}
+
+task add_list(heap: Cell[], values: Number[]) -> Number {
+    return heap_add(heap, cell_new("list", 0, 0.0, "", false, values, "", []))
+}
+
+task collect_heap(heap: Cell[], roots: Number[]) -> Number {
+    entity pending: Number[] = []
+    loop each roots as handle {
+        when handle >= 0 and handle < collections.length(heap) and heap[handle].active and not heap[handle].marked {
+            heap[handle].marked = true
+            collections.push(pending, handle)
+        }
+    }
+    entity cursor = 0
+    loop {
+        when cursor >= collections.length(pending) { break }
+        entity handle = pending[cursor]
+        cursor += 1
+        loop each heap[handle].children as child {
+            when child >= 0 and child < collections.length(heap) and heap[child].active and not heap[child].marked {
+                heap[child].marked = true
+                collections.push(pending, child)
+            }
+        }
+    }
+    entity freed = 0
+    entity live_bytes = 0
+    entity i = 0
+    loop collections.length(heap) {
+        when heap[i].active {
+            when heap[i].marked {
+                heap[i].marked = false
+                live_bytes += heap[i].size_bytes
+            }
+            else {
+                when heap[i].tag == "text" or heap[i].tag == "list" or heap[i].tag == "struct" { freed += 1 }
+                heap[i].active = false
+                collections.push(heap[0].free_slots, i)
+            }
+        }
+        i += 1
+    }
+    when collections.length(heap) > 0 {
+        heap[0].pending_bytes = 0
+        heap[0].gc_budget = math.max(65536, live_bytes * 2)
+    }
+    return freed
+}
+
+task execution_roots(constants: Number[], stack: Number[], frames: VmFrame[], blank: Number, result_handle: Number) -> Number[] {
+    entity roots: Number[] = []
+    loop each constants as handle { collections.push(roots, handle) }
+    loop each stack as handle { collections.push(roots, handle) }
+    loop each frames as frame {
+        loop each frame.locals as handle { collections.push(roots, handle) }
+    }
+    collections.push(roots, blank)
+    collections.push(roots, result_handle)
+    return roots
+}
+
+task outcome_error(code: Text, message: Text, line: Number, function_name: Text, suggestion: Text) -> VmOutcome {
+    return VmOutcome(1, true, code, message, line, function_name, suggestion, -1)
+}
+
+task pack_field(value: Text) -> Text {
+    return core.to_text(text.length(value)) + ":" + value
+}
+
+task unpack_field(encoded: Text, start: Number) -> PackedField {
+    entity at = start
+    entity size = 0
+    when start < 0 or start >= text.length(encoded) { return PackedField(false, "", start) }
+    loop {
+        when at >= text.length(encoded) { return PackedField(false, "", start) }
+        entity code = text.code_at(encoded, at)
+        when code == 58 { break }
+        when code < 48 or code > 57 { return PackedField(false, "", start) }
+        size = size * 10 + code - 48
+        at += 1
+    }
+    entity body = at + 1
+    when size < 0 or body + size > text.length(encoded) { return PackedField(false, "", start) }
+    return PackedField(true, text.slice(encoded, body, body + size), body + size)
+}
+
+task execute_guest_task(request: RunRequest) -> Text {
+    entity result = execute_image(
+        request.image, request.meta, [], request.function_index,
+        request.arguments, request.heap, request.constants
+    )
+    when result.failed {
+        return "E" + pack_field(result.error_code)
+            + pack_field(core.to_text(result.line))
+            + pack_field(result.function_name)
+            + pack_field(result.suggestion)
+            + pack_field(result.message)
+    }
+    when result.value_handle < 0 { return "S" + pack_field("Void") + pack_field("") }
+    entity value = request.heap[result.value_handle]
+    when value.tag == "number" { return "S" + pack_field("Number") + pack_field(core.to_text(value.number)) }
+    when value.tag == "decimal" { return "S" + pack_field("Decimal") + pack_field(core.to_text(value.decimal)) }
+    when value.tag == "text" { return "S" + pack_field("Text") + pack_field(text_value(request.heap, result.value_handle)) }
+    when value.tag == "boolean" { return "S" + pack_field("Boolean") + pack_field(core.to_text(value.boolean)) }
+    return "S" + pack_field(handle_type_name(request.heap, result.value_handle)) + pack_field(format_handle(request.heap, result.value_handle, 0))
+}
+
+task handle_type_matches(heap: Cell[], handle: Number, expected: Text) -> Boolean {
+    when expected == "Any" { return true }
+    when handle < 0 or handle >= collections.length(heap) { return false }
+    entity value = heap[handle]
+    when expected == "Number" { return value.tag == "number" }
+    when expected == "Decimal" { return value.tag == "decimal" }
+    when expected == "Text" { return value.tag == "text" }
+    when expected == "Boolean" { return value.tag == "boolean" }
+    when text.ends_with(expected, "[]") {
+        when value.tag != "list" { return false }
+        entity element_type = text.slice(expected, 0, text.length(expected) - 2)
+        loop each value.children as child {
+            when not handle_type_matches(heap, child, element_type) { return false }
+        }
+        return true
+    }
+    return value.tag == "struct" and value.type_name == expected
+}
+
+task handle_type_name(heap: Cell[], handle: Number) -> Text {
+    when handle < 0 or handle >= collections.length(heap) { return "Void" }
+    entity value = heap[handle]
+    when value.tag == "struct" { return value.type_name }
+    when value.tag == "list" { return "list" }
+    when value.tag == "text" { return "Text" }
+    when value.tag == "number" { return "Number" }
+    when value.tag == "decimal" { return "Decimal" }
+    when value.tag == "boolean" { return "Boolean" }
+    return value.tag
+}
+
+task number_magnitude_text(value: Number) -> Text {
+    when value == (-9223372036854775807 - 1) { return "9223372036854775808" }
+    when value < 0 { return core.to_text(0 - value) }
+    return core.to_text(value)
+}
+
+task shift_left_i64(value: Number, count: Number) -> Number {
+    entity shifted = value
+    loop count {
+        when shifted == (-4611686018427387904) {
+            shifted = (-9223372036854775807 - 1)
+        } elsewhen shifted < (-4611686018427387904) {
+            shifted = (shifted - (-9223372036854775807 - 1)) * 2
+        } elsewhen shifted >= 4611686018427387904 {
+            shifted = (shifted - 9223372036854775807 - 1) * 2
+        } else {
+            shifted *= 2
+        }
+    }
+    return shifted
+}
+
+task runtime_hex_byte(value: Number) -> Text {
+    entity digits = "0123456789abcdef"
+    return text.char_at(digits, math.floor(value / 16)) + text.char_at(digits, value % 16)
+}
+
+task runtime_repr_text(value: Text) -> Text {
+    entity quote = "'"
+    when text.contains(value, "'") and not text.contains(value, "\"") { quote = "\"" }
+    entity quote_code = 39
+    when quote == "\"" { quote_code = 34 }
+    entity escaped = ""
+    entity at = 0
+    loop {
+        when at >= text.length(value) { break }
+        entity code = text.code_at(value, at)
+        when code == 92 { escaped = escaped + "\\\\" }
+        elsewhen code == quote_code { escaped = escaped + "\\" + quote }
+        elsewhen code == 9 { escaped = escaped + "\\t" }
+        elsewhen code == 10 { escaped = escaped + "\\n" }
+        elsewhen code == 13 { escaped = escaped + "\\r" }
+        elsewhen code < 32 or code == 127 { escaped = escaped + "\\x" + runtime_hex_byte(code) }
+        else { escaped = escaped + text.char_at(value, at) }
+        at += 1
+    }
+    return quote + escaped + quote
+}
+
+task runtime_missing_file_reason() -> Text {
+    when system.os() == "Windows" { return "The system cannot find the file specified" }
+    return "No such file or directory"
+}
+
+task runtime_decimal_is_finite(value: Decimal) -> Boolean {
+    when value != value { return false }
+    entity limit = 1.7976931348623157e308
+    return value >= 0.0 - limit and value <= limit
+}
+
+task runtime_integer_text_valid(value: Text) -> Boolean {
+    entity body = text.trim(value)
+    entity length = text.length(body)
+    when length == 0 { return false }
+    entity at = 0
+    entity first = text.code_at(body, 0)
+    when first == 43 or first == 45 { at = 1 }
+    when at >= length { return false }
+    entity previous_digit = false
+    entity any_digit = false
+    loop {
+        when at >= length { break }
+        entity code = text.code_at(body, at)
+        when code >= 48 and code <= 57 { previous_digit = true; any_digit = true }
+        elsewhen code == 95 and previous_digit and at + 1 < length and text.code_at(body, at + 1) >= 48 and text.code_at(body, at + 1) <= 57 { previous_digit = false }
+        else { return false }
+        at += 1
+    }
+    return any_digit and previous_digit
+}
+
+task runtime_decimal_text_valid(value: Text) -> Boolean {
+    entity body = text.trim(value)
+    entity length = text.length(body)
+    when length == 0 { return false }
+    entity at = 0
+    entity first = text.code_at(body, 0)
+    when first == 43 or first == 45 { at = 1 }
+    when at >= length { return false }
+    entity digits = 0
+    entity dot = false
+    entity previous_digit = false
+    loop {
+        when at >= length { break }
+        entity code = text.code_at(body, at)
+        when code == 101 or code == 69 { break }
+        when code >= 48 and code <= 57 { digits += 1; previous_digit = true }
+        elsewhen code == 46 and not dot { dot = true; previous_digit = false }
+        elsewhen code == 95 and previous_digit and at + 1 < length and text.code_at(body, at + 1) >= 48 and text.code_at(body, at + 1) <= 57 { previous_digit = false }
+        else { return false }
+        at += 1
+    }
+    when digits == 0 { return false }
+    when at < length {
+        at += 1
+        when at < length and (text.code_at(body, at) == 43 or text.code_at(body, at) == 45) { at += 1 }
+        entity exponent_digits = 0
+        previous_digit = false
+        loop {
+            when at >= length { break }
+            entity code = text.code_at(body, at)
+            when code >= 48 and code <= 57 { exponent_digits += 1; previous_digit = true }
+            elsewhen code == 95 and previous_digit and at + 1 < length and text.code_at(body, at + 1) >= 48 and text.code_at(body, at + 1) <= 57 { previous_digit = false }
+            else { return false }
+            at += 1
+        }
+        when exponent_digits == 0 or not previous_digit { return false }
+    }
+    return at == length
+}
+
+task runtime_decimal_nonfinite_text(value: Text) -> Boolean {
+    entity lowered = text.lower(text.trim(value))
+    when lowered == "nan" or lowered == "+nan" or lowered == "-nan" or lowered == "inf" or lowered == "+inf" or lowered == "-inf" or lowered == "infinity" or lowered == "+infinity" or lowered == "-infinity" { return true }
+    return false
+}
+
+task runtime_decimal_overflow_text(value: Text) -> Boolean {
+    entity body = text.trim(value)
+    entity length = text.length(body)
+    entity at = 0
+    when text.code_at(body, 0) == 43 or text.code_at(body, 0) == 45 { at = 1 }
+    entity before_decimal = 0
+    entity digit_index = 0
+    entity first_nonzero = -1
+    entity significand = ""
+    entity in_exponent = false
+    entity exponent_sign = 1
+    entity exponent = 0
+    loop {
+        when at >= length { break }
+        entity code = text.code_at(body, at)
+        when code == 101 or code == 69 { in_exponent = true; at += 1; break }
+        when code == 46 { }
+        else {
+            when code >= 48 and code <= 57 {
+                when first_nonzero < 0 and code != 48 { first_nonzero = digit_index }
+                when first_nonzero >= 0 { significand = significand + text.char_at(body, at) }
+                when not text.contains(text.slice(body, 0, at + 1), ".") { before_decimal += 1 }
+                digit_index += 1
+            }
+        }
+        at += 1
+    }
+    when in_exponent {
+        when at < length and (text.code_at(body, at) == 43 or text.code_at(body, at) == 45) {
+            when text.code_at(body, at) == 45 { exponent_sign = -1 }
+            at += 1
+        }
+        loop {
+            when at >= length { break }
+            entity code = text.code_at(body, at)
+            when code >= 48 and code <= 57 and exponent < 10000 { exponent = exponent * 10 + code - 48 }
+            at += 1
+        }
+    }
+    when first_nonzero < 0 { return false }
+    entity scientific_exponent = exponent_sign * exponent + before_decimal - first_nonzero - 1
+    when scientific_exponent > 308 { return true }
+    when scientific_exponent < 308 { return false }
+    entity prefix = text.slice(significand, 0, math.min(17, text.length(significand)))
+    loop 17 - text.length(prefix) { prefix = prefix + "0" }
+    return prefix > "17976931348623157"
+}
+
+task decimal_add_text(left: Text, right: Text) -> Text {
+    entity i = text.length(left) - 1
+    entity j = text.length(right) - 1
+    entity carry = 0
+    entity result = ""
+    loop {
+        when i < 0 and j < 0 and carry == 0 { break }
+        entity digit = carry
+        when i >= 0 { digit += text.code_at(left, i) - 48; i -= 1 }
+        when j >= 0 { digit += text.code_at(right, j) - 48; j -= 1 }
+        carry = math.floor(digit / 10)
+        result = text.from_code(48 + digit % 10) + result
+    }
+    return result
+}
+
+task decimal_text_greater(left: Text, right: Text) -> Boolean {
+    when text.length(left) != text.length(right) { return text.length(left) > text.length(right) }
+    return left > right
+}
+
+task decimal_multiply_text(left: Text, right: Text) -> Text {
+    when left == "0" or right == "0" { return "0" }
+    entity count = text.length(left) + text.length(right)
+    entity digits: Number[] = []
+    loop count { collections.push(digits, 0) }
+    entity i = text.length(left) - 1
+    loop {
+        when i < 0 { break }
+        entity j = text.length(right) - 1
+        loop {
+            when j < 0 { break }
+            entity at = i + j + 1
+            digits[at] = digits[at] + (text.code_at(left, i) - 48) * (text.code_at(right, j) - 48)
+            j -= 1
+        }
+        i -= 1
+    }
+    entity at = count - 1
+    loop {
+        when at <= 0 { break }
+        entity carry = math.floor(digits[at] / 10)
+        digits[at] = digits[at] % 10
+        digits[at - 1] = digits[at - 1] + carry
+        at -= 1
+    }
+    entity first = 0
+    loop {
+        when first >= count - 1 or digits[first] != 0 { break }
+        first += 1
+    }
+    entity result = ""
+    loop {
+        when first >= count { break }
+        result += text.from_code(48 + digits[first])
+        first += 1
+    }
+    return result
+}
+
+task overflow_sum_message(left: Number, right: Number, negative: Boolean) -> Text {
+    entity sign = ""
+    when negative { sign = "-" }
+    return "Number overflow: " + sign + decimal_add_text(number_magnitude_text(left), number_magnitude_text(right)) + " is outside the signed 64-bit range."
+}
+
+task find_guest_task(image: Image, name: Text) -> Number {
+    entity index = 0
+    loop each image.functions as function {
+        when function.kind == 1 and function.name == name { return index }
+        index += 1
+    }
+    return -1
+}
+
+task debug_line(image: Image, offset: Number) -> Number {
+    entity result = 0
+    entity i = 0
+    loop {
+        when i + 1 >= collections.length(image.debug_lines) { break }
+        when image.debug_lines[i] > offset { break }
+        result = image.debug_lines[i + 1]
+        i += 2
+    }
+    return result
+}
+
+task format_handle(heap: Cell[], handle: Number, depth: Number) -> Text {
+    when handle < 0 or handle >= collections.length(heap) { return "<invalid>" }
+    entity value = heap[handle]
+    when value.tag == "number" { return core.to_text(value.number) }
+    when value.tag == "decimal" { return core.to_text(value.decimal) }
+    when value.tag == "text" { return text_value(heap, handle) }
+    when value.tag == "boolean" { return core.to_text(value.boolean) }
+    when value.tag == "list" or value.tag == "struct" {
+        when depth >= 32 { return "[…]" }
+        entity named: Text[] = []
+        entity field = 0
+        loop each value.children as child {
+            entity rendered = format_handle(heap, child, depth + 1)
+            when value.tag == "struct" and field < collections.length(value.field_names) {
+                rendered = value.field_names[field] + "=" + rendered
+            } elsewhen value.tag == "list" and heap[child].tag == "text" {
+                rendered = text.replace(rendered, "\\", "\\\\")
+                rendered = text.replace(rendered, "\"", "\\\"")
+                rendered = text.replace(rendered, "\n", "\\n")
+                rendered = "\"" + rendered + "\""
+            }
+            collections.push(named, rendered)
+            field += 1
+        }
+        when value.tag == "struct" { return value.type_name + "(" + collections.join(named, ", ") + ")" }
+        return "[" + collections.join(named, ", ") + "]"
+    }
+    return ""
+}
+
+# Conversion of the bytecode constant pool to stable VM handles.
+task load_constants(image: Image, heap: Cell[]) -> Number[] {
+    entity handles: Number[] = []
+    loop each image.constants as constant {
+        when constant.tag == "number" { collections.push(handles, add_number(heap, constant.number)) }
+        elsewhen constant.tag == "decimal" { collections.push(handles, add_decimal(heap, math.bits_float(constant.number))) }
+        elsewhen constant.tag == "text" { collections.push(handles, add_text(heap, core._text_from_codes(constant.codes))) }
+        else { collections.push(handles, add_boolean(heap, constant.flag)) }
+    }
+    return handles
+}
+
+# The execution loop follows runtime/vm.py. Frame locals and the operand stack
+# contain handles, while Cell.children stores references for lists/structures.
+task execute_image(image: Image, meta: Json, arguments: Text[], entry: Number, entry_arguments: Number[], heap: Cell[], constant_handles: Number[]) -> VmOutcome {
+    when collections.length(heap) == 0 {
+        entity initialized = add_text(heap, "")
+    }
+    when heap[0].gc_budget <= 0 { heap[0].gc_budget = 65536 }
+    when collections.length(constant_handles) == 0 {
+        constant_handles = load_constants(image, heap)
+    }
+    entity constants = constant_handles
+    entity builtin_names = collect_builtins(image, meta)
+    entity structs = collect_structs(image, meta)
+    entity stack: Number[] = []
+    entity frames: VmFrame[] = []
+    entity thread_handles: Number[] = []
+    entity entry_locals: Number[] = []
+    entity blank = 0
+    loop {
+        when collections.length(heap) == 0 { break }
+        when heap[0].tag == "text" and heap[0].string == "" { blank = 0; break }
+        blank = add_text(heap, "")
+        break
+    }
+    entity position = 0
+    loop each entry_arguments as handle { collections.push(entry_locals, handle); position += 1 }
+    loop image.functions[entry].locals - position { collections.push(entry_locals, blank) }
+    collections.push(frames, VmFrame(entry, image.functions[entry].offset, 0, entry_locals))
+    entity exit_code = 0
+    entity gc_freed = 0
+    entity steps = 0
+    entity result_handle = -1
+    loop {
+        when collections.length(frames) == 0 { break }
+        steps += 1
+        entity top = collections.length(frames) - 1
+        entity frame = frames[top]
+        entity function = image.functions[frame.function_index]
+        when frame.pc < function.offset or frame.pc >= function.offset + function.length {
+            return outcome_error("MTX4002", "Control flow fell off the end of a function.", debug_line(image, frame.pc), function.name, "")
+        }
+        entity offset = frame.pc
+        entity op = image.code[offset]
+        entity pc = offset + 1
+        entity a = 0
+        entity b = 0
+        when op == 1 or op == 2 or op == 3 or op == 112 or op == 113 {
+            a = image.code[pc] + image.code[pc + 1] * 256
+            pc += 2
+        } elsewhen op == 64 or op == 65 or op == 66 {
+            a = image.code[pc] + image.code[pc + 1] * 256 + image.code[pc + 2] * 65536 + image.code[pc + 3] * 16777216
+            pc += 4
+        } elsewhen op == 80 or op == 81 {
+            a = image.code[pc] + image.code[pc + 1] * 256
+            b = image.code[pc + 2]
+            pc += 3
+        } elsewhen op == 96 or op == 97 or op == 114 or op == 115 {
+            a = image.code[pc]
+            pc += 1
+        }
+        frame.pc = pc
+        entity locals = frame.locals
+        entity can_allocate = op == 112 or op == 113
+        when op == 16 and collections.length(stack) >= 2 {
+            entity left_handle = stack[collections.length(stack) - 2]
+            entity right_handle = stack[collections.length(stack) - 1]
+            can_allocate = heap[left_handle].tag == "text" and heap[right_handle].tag == "text"
+        }
+        when op == 81 and builtin_names[a] != "core.gc" { can_allocate = true }
+        when heap[0].pending_bytes >= heap[0].gc_budget and can_allocate {
+            collect_heap(heap, execution_roots(constants, stack, frames, blank, result_handle))
+        }
+        when op == 0 { }
+        elsewhen op == 1 { collections.push(stack, constants[a]) }
+        elsewhen op == 2 { collections.push(stack, locals[a]) }
+        elsewhen op == 3 {
+            locals[a] = stack[collections.length(stack) - 1]
+            collections.remove_at(stack, collections.length(stack) - 1)
+        } elsewhen op == 4 { collections.remove_at(stack, collections.length(stack) - 1) }
+        elsewhen op == 5 { collections.push(stack, stack[collections.length(stack) - 1]) }
+        elsewhen op == 16 or op == 17 or op == 18 or op == 19 or op == 20 or (op >= 22 and op <= 26) {
+            entity rh = stack[collections.length(stack) - 1]
+            collections.remove_at(stack, collections.length(stack) - 1)
+            entity lh = stack[collections.length(stack) - 1]
+            collections.remove_at(stack, collections.length(stack) - 1)
+            entity left = heap[lh]
+            entity right = heap[rh]
+            when op == 16 and left.tag == "text" and right.tag == "text" {
+                collections.push(stack, add_text_concat(heap, lh, rh))
+            } elsewhen (op == 16 or op == 17 or op == 18 or op == 20 or (op >= 22 and op <= 26)) and left.tag == "number" and right.tag == "number" {
+                when op == 16 {
+                    when (right.number > 0 and left.number > 9223372036854775807 - right.number) or (right.number < 0 and left.number < (-9223372036854775807 - 1) - right.number) {
+                        return outcome_error("MTX4003", overflow_sum_message(left.number, right.number, right.number < 0), debug_line(image, offset), function.name, "Use Decimal for very large values.")
+                    }
+                    entity n = left.number + right.number
+                    when n < (-9223372036854775807 - 1) or n > 9223372036854775807 { return outcome_error("MTX4003", "Number overflow: result is outside the signed 64-bit range.", debug_line(image, offset), function.name, "Use Decimal for very large values.") }
+                    collections.push(stack, add_number(heap, n))
+                } elsewhen op == 17 {
+                    when (right.number < 0 and left.number > 9223372036854775807 + right.number) or (right.number > 0 and left.number < (-9223372036854775807 - 1) + right.number) {
+                        return outcome_error("MTX4003", overflow_sum_message(left.number, right.number, right.number > 0), debug_line(image, offset), function.name, "Use Decimal for very large values.")
+                    }
+                    entity n = left.number - right.number
+                    when n < (-9223372036854775807 - 1) or n > 9223372036854775807 { return outcome_error("MTX4003", "Number overflow: result is outside the signed 64-bit range.", debug_line(image, offset), function.name, "Use Decimal for very large values.") }
+                    collections.push(stack, add_number(heap, n))
+                } elsewhen op == 18 {
+                    when left.number > 3037000499 or left.number < -3037000499 or right.number > 3037000499 or right.number < -3037000499 {
+                        entity negative_product = (left.number < 0 and right.number >= 0) or (left.number >= 0 and right.number < 0)
+                        entity magnitude = decimal_multiply_text(number_magnitude_text(left.number), number_magnitude_text(right.number))
+                        entity limit = "9223372036854775807"
+                        when negative_product { limit = "9223372036854775808" }
+                        when decimal_text_greater(magnitude, limit) {
+                            entity sign = ""
+                            when negative_product { sign = "-" }
+                            return outcome_error("MTX4003", "Number overflow: " + sign + magnitude + " is outside the signed 64-bit range.", debug_line(image, offset), function.name, "Use Decimal for very large values.")
+                        }
+                    }
+                    entity n = left.number * right.number
+                    when n < (-9223372036854775807 - 1) or n > 9223372036854775807 { return outcome_error("MTX4003", "Number overflow: result is outside the signed 64-bit range.", debug_line(image, offset), function.name, "Use Decimal for very large values.") }
+                    collections.push(stack, add_number(heap, n))
+                }
+                elsewhen op == 20 {
+                    when right.number == 0 { return outcome_error("MTX4001", "Modulo by zero.", debug_line(image, offset), function.name, "Guard the divisor with a 'when' check.") }
+                    collections.push(stack, add_number(heap, left.number % right.number))
+                } elsewhen op == 22 { collections.push(stack, add_number(heap, left.number & right.number)) }
+                elsewhen op == 23 { collections.push(stack, add_number(heap, left.number | right.number)) }
+                elsewhen op == 24 { collections.push(stack, add_number(heap, left.number ^ right.number)) }
+                else {
+                    when right.number < 0 or right.number > 63 { return outcome_error("MTX4011", "Shift count " + core.to_text(right.number) + " is outside 0..63.", debug_line(image, offset), function.name, "Shift by at most 63 bits.") }
+                    when op == 25 { collections.push(stack, add_number(heap, shift_left_i64(left.number, right.number))) }
+                    else { collections.push(stack, add_number(heap, left.number >> right.number)) }
+                }
+            } elsewhen (op == 16 or op == 17 or op == 18 or op == 20) and (left.tag == "number" or left.tag == "decimal") and (right.tag == "number" or right.tag == "decimal") {
+                entity lv = left.decimal
+                entity rv = right.decimal
+                when left.tag == "number" { lv = core.to_decimal(core.to_text(left.number)) }
+                when right.tag == "number" { rv = core.to_decimal(core.to_text(right.number)) }
+                when op == 16 { collections.push(stack, add_decimal(heap, lv + rv)) }
+                elsewhen op == 17 { collections.push(stack, add_decimal(heap, lv - rv)) }
+                elsewhen op == 18 { collections.push(stack, add_decimal(heap, lv * rv)) }
+                else {
+                    when rv == 0.0 { return outcome_error("MTX4001", "Modulo by zero.", debug_line(image, offset), function.name, "Guard the divisor with a 'when' check.") }
+                    entity quotient = lv / rv
+                    entity whole = math.floor(quotient)
+                    when quotient < 0.0 { whole = math.ceil(quotient) }
+                    collections.push(stack, add_decimal(heap, lv - whole * rv))
+                }
+            } elsewhen op == 19 and (left.tag == "number" or left.tag == "decimal") and (right.tag == "number" or right.tag == "decimal") {
+                entity lv = left.decimal
+                entity rv = right.decimal
+                when left.tag == "number" { lv = core.to_decimal(core.to_text(left.number)) }
+                when right.tag == "number" { rv = core.to_decimal(core.to_text(right.number)) }
+                when rv == 0.0 { return outcome_error("MTX4001", "Division by zero.", debug_line(image, offset), function.name, "Guard the divisor with a 'when' check.") }
+                collections.push(stack, add_decimal(heap, lv / rv))
+            } else { return outcome_error("MTX4002", "Arithmetic operation received incompatible operands.", debug_line(image, offset), function.name, "") }
+        } elsewhen op == 21 or op == 27 or op == 32 {
+            entity handle = stack[collections.length(stack) - 1]
+            collections.remove_at(stack, collections.length(stack) - 1)
+            entity value = heap[handle]
+            when op == 21 and value.tag == "number" {
+                when value.number == (-9223372036854775807 - 1) {
+                    return outcome_error("MTX4003", "Number overflow: 9223372036854775808 is outside the signed 64-bit range.", debug_line(image, offset), function.name, "Use Decimal for very large values.")
+                }
+                collections.push(stack, add_number(heap, 0 - value.number))
+            }
+            elsewhen op == 21 and value.tag == "decimal" { collections.push(stack, add_decimal(heap, 0.0 - value.decimal)) }
+            elsewhen op == 27 and value.tag == "number" { collections.push(stack, add_number(heap, ~value.number)) }
+            elsewhen op == 32 and value.tag == "boolean" { collections.push(stack, add_boolean(heap, not value.boolean)) }
+            else { return outcome_error("MTX4002", "Unary operation received an invalid value.", debug_line(image, offset), function.name, "") }
+        } elsewhen op >= 48 and op <= 53 {
+            entity rh = stack[collections.length(stack) - 1]
+            collections.remove_at(stack, collections.length(stack) - 1)
+            entity lh = stack[collections.length(stack) - 1]
+            collections.remove_at(stack, collections.length(stack) - 1)
+            entity left = heap[lh]
+            entity right = heap[rh]
+            entity result = false
+            when op == 48 or op == 49 {
+                when (left.tag == "number" or left.tag == "decimal") and (right.tag == "number" or right.tag == "decimal") {
+                    entity lv = left.decimal
+                    entity rv = right.decimal
+                    when left.tag == "number" { lv = core.to_decimal(core.to_text(left.number)) }
+                    when right.tag == "number" { rv = core.to_decimal(core.to_text(right.number)) }
+                    result = lv == rv
+                } elsewhen left.tag == "text" and right.tag == "text" { result = text_value(heap, lh) == text_value(heap, rh) }
+                elsewhen left.tag == "boolean" and right.tag == "boolean" { result = left.boolean == right.boolean }
+                else { result = lh == rh }
+                when op == 49 { result = not result }
+            } elsewhen (left.tag == "number" or left.tag == "decimal") and (right.tag == "number" or right.tag == "decimal") {
+                entity lv = left.decimal
+                entity rv = right.decimal
+                when left.tag == "number" { lv = core.to_decimal(core.to_text(left.number)) }
+                when right.tag == "number" { rv = core.to_decimal(core.to_text(right.number)) }
+                when op == 50 { result = lv < rv }
+                elsewhen op == 51 { result = lv <= rv }
+                elsewhen op == 52 { result = lv > rv }
+                else { result = lv >= rv }
+            } elsewhen left.tag == "text" and right.tag == "text" {
+                when op == 50 { result = text_value(heap, lh) < text_value(heap, rh) }
+                elsewhen op == 51 { result = text_value(heap, lh) <= text_value(heap, rh) }
+                elsewhen op == 52 { result = text_value(heap, lh) > text_value(heap, rh) }
+                else { result = text_value(heap, lh) >= text_value(heap, rh) }
+            } else { return outcome_error("MTX4002", "Cannot compare these values.", debug_line(image, offset), function.name, "") }
+            collections.push(stack, add_boolean(heap, result))
+        } elsewhen op == 64 { frame.pc = a }
+        elsewhen op == 65 or op == 66 {
+            entity handle = stack[collections.length(stack) - 1]
+            collections.remove_at(stack, collections.length(stack) - 1)
+            entity condition = heap[handle]
+            when condition.tag != "boolean" { return outcome_error("MTX4002", "Branch condition expects a Boolean.", debug_line(image, offset), function.name, "") }
+            when (op == 65 and not condition.boolean) or (op == 66 and condition.boolean) { frame.pc = a }
+        } elsewhen op == 80 {
+            when collections.length(frames) >= 1024 { return outcome_error("MTX4008", "Call stack limit of 1024 frames exceeded.", debug_line(image, offset), function.name, "Reduce recursion depth or use a loop.") }
+            entity start = collections.length(stack) - b
+            entity call_args: Number[] = []
+            entity i = 0
+            loop b { collections.push(call_args, stack[start + i]); i += 1 }
+            loop b { collections.remove_at(stack, collections.length(stack) - 1) }
+            entity callee = image.functions[a]
+            entity new_locals: Number[] = []
+            loop callee.locals { collections.push(new_locals, blank) }
+            i = 0
+            loop each call_args as handle { new_locals[i] = handle; i += 1 }
+            collections.push(frames, VmFrame(a, callee.offset, collections.length(stack), new_locals))
+        } elsewhen op == 82 {
+            entity returned = -1
+            when function.returns != "Void" {
+                returned = stack[collections.length(stack) - 1]
+                collections.remove_at(stack, collections.length(stack) - 1)
+            }
+            collections.remove_at(frames, top)
+            when returned >= 0 and collections.length(frames) > 0 { collections.push(stack, returned) }
+            elsewhen returned >= 0 { result_handle = returned }
+        } elsewhen op == 83 { break }
+        elsewhen op == 96 {
+            entity handle = stack[collections.length(stack) - 1]
+            collections.remove_at(stack, collections.length(stack) - 1)
+            display format_handle(heap, handle, 0)
+        } elsewhen op == 97 {
+            entity handle = stack[collections.length(stack) - 1]
+            collections.remove_at(stack, collections.length(stack) - 1)
+            entity value = heap[handle]
+            when value.tag == "number" { collections.push(stack, add_decimal(heap, core.to_decimal(core.to_text(value.number)))) }
+            elsewhen value.tag == "decimal" { collections.push(stack, handle) }
+            else { return outcome_error("MTX4002", "Cannot convert value to Decimal.", debug_line(image, offset), function.name, "") }
+        } elsewhen op == 112 or op == 113 {
+            entity child_count = a
+            entity type_name = ""
+            when op == 113 {
+                entity layout = structs[a]
+                child_count = layout.field_count
+                type_name = layout.name
+            }
+            entity start = collections.length(stack) - child_count
+            entity children: Number[] = []
+            entity i = 0
+            loop child_count { collections.push(children, stack[start + i]); i += 1 }
+            loop child_count { collections.remove_at(stack, collections.length(stack) - 1) }
+            entity kind = "list"
+            when op == 113 { kind = "struct" }
+            entity field_names: Text[] = []
+            when op == 113 { field_names = structs[a].fields }
+            collections.push(stack, heap_add(heap, cell_new(kind, 0, 0.0, "", false, children, type_name, field_names)))
+        } elsewhen op == 114 {
+            entity target_handle = stack[collections.length(stack) - 1]
+            collections.remove_at(stack, collections.length(stack) - 1)
+            entity target = heap[target_handle]
+            when target.tag != "struct" or a < 0 or a >= collections.length(target.children) { return outcome_error("MTX4014", "Structure '" + target.type_name + "' has no field at index " + core.to_text(a) + ".", debug_line(image, offset), function.name, "") }
+            collections.push(stack, target.children[a])
+        } elsewhen op == 115 {
+            entity value_handle = stack[collections.length(stack) - 1]
+            collections.remove_at(stack, collections.length(stack) - 1)
+            entity target_handle = stack[collections.length(stack) - 1]
+            collections.remove_at(stack, collections.length(stack) - 1)
+            entity target = heap[target_handle]
+            when target.tag != "struct" or a < 0 or a >= collections.length(target.children) { return outcome_error("MTX4014", "Structure '" + target.type_name + "' has no field at index " + core.to_text(a) + ".", debug_line(image, offset), function.name, "") }
+            entity fields = target.children
+            fields[a] = value_handle
+        } elsewhen op == 116 or op == 117 or op == 118 {
+            when op == 118 {
+                entity target_handle = stack[collections.length(stack) - 1]
+                collections.remove_at(stack, collections.length(stack) - 1)
+                entity target = heap[target_handle]
+                when target.tag != "list" { return outcome_error("MTX4002", "List length expects a list, but got " + target.tag + ".", debug_line(image, offset), function.name, "") }
+                collections.push(stack, add_number(heap, collections.length(target.children)))
+            } elsewhen op == 116 {
+                entity index_handle = stack[collections.length(stack) - 1]
+                collections.remove_at(stack, collections.length(stack) - 1)
+                entity target_handle = stack[collections.length(stack) - 1]
+                collections.remove_at(stack, collections.length(stack) - 1)
+                entity index_value = heap[index_handle]
+                entity target = heap[target_handle]
+                when target.tag != "list" { return outcome_error("MTX4002", "Indexing expects a list, but got " + target.tag + ".", debug_line(image, offset), function.name, "") }
+                when index_value.tag != "number" { return outcome_error("MTX4002", "List index must be a Number.", debug_line(image, offset), function.name, "") }
+                when index_value.number < 0 or index_value.number >= collections.length(target.children) {
+                    return outcome_error("MTX4013", "List index " + core.to_text(index_value.number) + " is out of range for a list of length " + core.to_text(collections.length(target.children)) + ".", debug_line(image, offset), function.name, "Check the index with 'when index >= 0 and index < collections.length(values)'.")
+                }
+                collections.push(stack, target.children[index_value.number])
+            } else {
+                entity value_handle = stack[collections.length(stack) - 1]
+                collections.remove_at(stack, collections.length(stack) - 1)
+                entity index_handle = stack[collections.length(stack) - 1]
+                collections.remove_at(stack, collections.length(stack) - 1)
+                entity target_handle = stack[collections.length(stack) - 1]
+                collections.remove_at(stack, collections.length(stack) - 1)
+                entity index_value = heap[index_handle]
+                entity target = heap[target_handle]
+                when target.tag != "list" { return outcome_error("MTX4002", "Index assignment expects a list, but got " + target.tag + ".", debug_line(image, offset), function.name, "") }
+                when index_value.tag != "number" { return outcome_error("MTX4002", "List index must be a Number.", debug_line(image, offset), function.name, "") }
+                when index_value.number < 0 or index_value.number >= collections.length(target.children) {
+                    return outcome_error("MTX4013", "List index " + core.to_text(index_value.number) + " is out of range for a list of length " + core.to_text(collections.length(target.children)) + ".", debug_line(image, offset), function.name, "Check the index with 'when index >= 0 and index < collections.length(values)'.")
+                }
+                entity items = target.children
+                items[index_value.number] = value_handle
+            }
+        } elsewhen op == 81 {
+            entity start = collections.length(stack) - b
+            entity call_args: Number[] = []
+            entity i = 0
+            loop b { collections.push(call_args, stack[start + i]); i += 1 }
+            loop b { collections.remove_at(stack, collections.length(stack) - 1) }
+            entity name = builtin_names[a]
+            when name != "text.length" {
+                loop each call_args as handle {
+                    when heap[handle].tag == "text" { text_value(heap, handle) }
+                }
+            }
+            entity returned = -1
+            entity void_result = false
+            entity failed = false
+            entity fail_code = "MTX4002"
+            entity fail_message = "Builtin '" + name + "' is not implemented by the managed runtime."
+            when name == "system.args" {
+                entity values: Number[] = []
+                loop each arguments as argument { collections.push(values, add_text(heap, argument)) }
+                returned = add_list(heap, values)
+            } elsewhen name == "system.exit" and b == 1 {
+                exit_code = heap[call_args[0]].number
+                void_result = true
+                break
+            } elsewhen name == "core.write" and b == 1 {
+                core.write(format_handle(heap, call_args[0], 0))
+                void_result = true
+            } elsewhen name == "core.write_error" and b == 1 {
+                core.write_error(format_handle(heap, call_args[0], 0))
+                void_result = true
+            } elsewhen name == "core.to_text" and b == 1 {
+                returned = add_text(heap, format_handle(heap, call_args[0], 0))
+            } elsewhen name == "core.to_number" and b == 1 {
+                entity value = text_value(heap, call_args[0])
+                when heap[call_args[0]].tag != "text" { failed = true; fail_code = "MTX4007"; fail_message = "core.to_number expects Text." }
+                elsewhen not runtime_integer_text_valid(value) { return outcome_error("MTX4007", "Cannot convert " + runtime_repr_text(value) + " to Number: the text is not an integer.", debug_line(image, offset), function.name, "") }
+                else { returned = add_number(heap, core.to_number(value)) }
+            } elsewhen name == "core.to_decimal" and b == 1 {
+                entity value = text_value(heap, call_args[0])
+                when heap[call_args[0]].tag != "text" { failed = true; fail_code = "MTX4007"; fail_message = "core.to_decimal expects Text." }
+                elsewhen runtime_decimal_nonfinite_text(value) { return outcome_error("MTX4010", "Cannot convert " + runtime_repr_text(value) + " to Decimal: the value is not finite.", debug_line(image, offset), function.name, "") }
+                elsewhen not runtime_decimal_text_valid(value) { return outcome_error("MTX4007", "Cannot convert " + runtime_repr_text(value) + " to Decimal: the text is not a decimal number.", debug_line(image, offset), function.name, "") }
+                elsewhen runtime_decimal_overflow_text(value) { return outcome_error("MTX4010", "Cannot convert " + runtime_repr_text(value) + " to Decimal: the value is not finite.", debug_line(image, offset), function.name, "") }
+                else { returned = add_decimal(heap, core.to_decimal(value)) }
+            } elsewhen name == "core.assert" and b == 2 {
+                when heap[call_args[0]].tag != "boolean" { failed = true; fail_message = "core.assert expects a Boolean condition." }
+                elsewhen not heap[call_args[0]].boolean { failed = true; fail_code = "MTX4005"; fail_message = heap[call_args[1]].string }
+                void_result = true
+            } elsewhen name == "core.gc" and b == 0 {
+                gc_freed = collect_heap(heap, execution_roots(constants, stack, frames, blank, result_handle))
+                returned = add_number(heap, gc_freed)
+            } elsewhen name == "collections.length" and b == 1 {
+                entity target = heap[call_args[0]]
+                when target.tag != "list" { failed = true; fail_message = "collections.length expects a list." }
+                else { returned = add_number(heap, collections.length(target.children)) }
+            } elsewhen name == "collections.push" and b == 2 {
+                entity target = heap[call_args[0]]
+                when target.tag != "list" { failed = true; fail_message = "collections.push expects a list." }
+                else { collections.push(target.children, call_args[1]); void_result = true }
+            } elsewhen name == "collections.insert" and b == 3 {
+                entity target = heap[call_args[0]]
+                entity at = heap[call_args[1]].number
+                when target.tag != "list" { failed = true; fail_message = "collections.insert expects a list." }
+                elsewhen at < 0 or at > collections.length(target.children) { failed = true; fail_code = "MTX4013"; fail_message = "collections.insert: index " + core.to_text(at) + " is out of range for a list of length " + core.to_text(collections.length(target.children)) + "." }
+                else { collections.insert(target.children, at, call_args[2]); void_result = true }
+            } elsewhen name == "collections.remove_at" and b == 2 {
+                entity target = heap[call_args[0]]
+                entity at = heap[call_args[1]].number
+                when target.tag != "list" { failed = true; fail_message = "collections.remove_at expects a list." }
+                elsewhen at < 0 or at >= collections.length(target.children) { failed = true; fail_code = "MTX4013"; fail_message = "collections.remove_at: index " + core.to_text(at) + " is out of range for a list of length " + core.to_text(collections.length(target.children)) + "." }
+                else {
+                    returned = target.children[at]
+                    collections.remove_at(target.children, at)
+                }
+            } elsewhen name == "collections.clear" and b == 1 {
+                entity target = heap[call_args[0]]
+                when target.tag != "list" { failed = true; fail_message = "collections.clear expects a list." }
+                else { target.children = []; void_result = true }
+            } elsewhen name == "collections.is_empty" and b == 1 {
+                entity target = heap[call_args[0]]
+                when target.tag != "list" { failed = true; fail_message = "collections.is_empty expects a list." }
+                else { returned = add_boolean(heap, collections.length(target.children) == 0) }
+            } elsewhen name == "collections.reverse" and b == 1 {
+                entity target = heap[call_args[0]]
+                when target.tag != "list" { failed = true; fail_message = "collections.reverse expects a list." }
+                else { collections.reverse(target.children); void_result = true }
+            } elsewhen name == "collections.index_of" or name == "collections.contains" {
+                entity target = heap[call_args[0]]
+                entity found = -1
+                when target.tag != "list" { failed = true; fail_message = "collections.index_of expects a list." }
+                else {
+                    entity at = 0
+                    loop each target.children as item_handle {
+                        entity item = heap[item_handle]
+                        entity sought = heap[call_args[1]]
+                        when item.tag == sought.tag and format_handle(heap, item_handle, 0) == format_handle(heap, call_args[1], 0) { found = at; break }
+                        at += 1
+                    }
+                    when name == "collections.index_of" { returned = add_number(heap, found) }
+                    else { returned = add_boolean(heap, found >= 0) }
+                }
+            } elsewhen name == "collections.join" and b == 2 {
+                entity target = heap[call_args[0]]
+                when target.tag != "list" { failed = true; fail_message = "collections.join expects a list." }
+                else {
+                    entity strings: Text[] = []
+                    loop each target.children as item_handle { collections.push(strings, text_value(heap, item_handle)) }
+                    returned = add_text(heap, collections.join(strings, heap[call_args[1]].string))
+                }
+            } elsewhen name == "collections.sort_numbers" or name == "collections.sort_text" {
+                entity target = heap[call_args[0]]
+                when target.tag != "list" { failed = true; fail_message = "Sorting expects a list." }
+                else {
+                    entity items = target.children
+                    entity n = collections.length(items)
+                    entity pass = 0
+                    loop n {
+                        entity at = 0
+                        loop {
+                            when at + 1 >= n - pass { break }
+                            entity left = heap[items[at]]
+                            entity right = heap[items[at + 1]]
+                            entity swap = false
+                            when name == "collections.sort_numbers" {
+                                when left.tag != "number" or right.tag != "number" { failed = true; fail_message = "collections.sort_numbers expects a list of Numbers."; break }
+                                swap = left.number > right.number
+                            } else {
+                                when left.tag != "text" or right.tag != "text" { failed = true; fail_message = "collections.sort_text expects a list of Text values."; break }
+                                when left.tag != "text" or right.tag != "text" { failed = true; fail_message = "collections.sort_text expects a list of Text values."; break }
+                                swap = text_value(heap, items[at]) > text_value(heap, items[at + 1])
+                            }
+                            when swap { entity tmp = items[at]; items[at] = items[at + 1]; items[at + 1] = tmp }
+                            at += 1
+                        }
+                        when failed { break }
+                        pass += 1
+                    }
+                    void_result = not failed
+                }
+            } elsewhen name == "system.env" and b == 1 {
+                returned = add_text(heap, system.env(heap[call_args[0]].string))
+            } elsewhen name == "system.run" and b == 1 {
+                entity argv: Text[] = []
+                entity args_value = heap[call_args[0]]
+                when args_value.tag != "list" { return outcome_error("MTX4011", "system.run expects a list of Text arguments.", debug_line(image, offset), function.name, "") }
+                loop each args_value.children as arg_handle {
+                    when heap[arg_handle].tag != "text" { return outcome_error("MTX4011", "system.run expects a list of Text arguments.", debug_line(image, offset), function.name, "") }
+                    collections.push(argv, heap[arg_handle].string)
+                }
+                returned = add_number(heap, system.run(argv))
+            } elsewhen name == "system.run_until" and b == 3 {
+                entity argv: Text[] = []
+                entity args_value = heap[call_args[0]]
+                when args_value.tag != "list" { return outcome_error("MTX4011", "system.run_until expects a list of Text arguments.", debug_line(image, offset), function.name, "") }
+                when heap[call_args[1]].tag != "text" { return outcome_error("MTX4011", "system.run_until marker must be Text.", debug_line(image, offset), function.name, "") }
+                when heap[call_args[2]].tag != "number" { return outcome_error("MTX4011", "system.run_until timeout must be a Number.", debug_line(image, offset), function.name, "") }
+                loop each args_value.children as arg_handle {
+                    when heap[arg_handle].tag != "text" { return outcome_error("MTX4011", "system.run_until expects a list of Text arguments.", debug_line(image, offset), function.name, "") }
+                    collections.push(argv, heap[arg_handle].string)
+                }
+                when heap[call_args[2]].number < 0 { return outcome_error("MTX4011", "system.run_until timeout must be non-negative.", debug_line(image, offset), function.name, "") }
+                returned = add_number(heap, system.run_until(argv, heap[call_args[1]].string, heap[call_args[2]].number))
+            } elsewhen name == "system.process_stdout" and b == 0 {
+                returned = add_text(heap, system.process_stdout())
+            } elsewhen name == "system.process_stderr" and b == 0 {
+                returned = add_text(heap, system.process_stderr())
+            } elsewhen name == "system.process_started" and b == 0 {
+                returned = add_boolean(heap, system.process_started())
+            } elsewhen name == "system.runtime" and b == 0 { returned = add_text(heap, system.runtime()) }
+            elsewhen name == "system.os" and b == 0 { returned = add_text(heap, system.os()) }
+            elsewhen name == "system.arch" and b == 0 { returned = add_text(heap, system.arch()) }
+            elsewhen name == "system.console_width" and b == 0 { returned = add_number(heap, system.console_width()) }
+            elsewhen name == "system.console_height" and b == 0 { returned = add_number(heap, system.console_height()) }
+            elsewhen name == "system.is_console" and b == 0 { returned = add_boolean(heap, system.is_console()) }
+              elsewhen name == "system.stdout_is_console" and b == 0 { returned = add_boolean(heap, system.stdout_is_console()) }
+            elsewhen name == "system.read_key" and b == 0 { returned = add_text(heap, system.read_key()) }
+            elsewhen name == "core.read_line" and b == 0 { returned = add_text(heap, core.read_line()) }
+            elsewhen name == "filesystem.read_text" and b == 1 {
+                entity path = heap[call_args[0]].string
+                when not filesystem.exists(path) { return outcome_error("MTX4006", "Cannot read " + runtime_repr_text(path) + ": " + runtime_missing_file_reason() + ".", debug_line(image, offset), function.name, "") }
+                returned = add_text(heap, filesystem.read_text(path))
+            }
+            elsewhen name == "filesystem.write_text" and b == 2 {
+                filesystem.write_text(heap[call_args[0]].string, heap[call_args[1]].string)
+                void_result = true
+            } elsewhen name == "filesystem.read_bytes" and b == 1 {
+                entity path = heap[call_args[0]].string
+                when not filesystem.exists(path) { return outcome_error("MTX4006", "Cannot read " + runtime_repr_text(path) + ": " + runtime_missing_file_reason() + ".", debug_line(image, offset), function.name, "") }
+                entity raw_bytes = filesystem.read_bytes(path)
+                entity handles: Number[] = []
+                loop each raw_bytes as item { collections.push(handles, add_number(heap, item)) }
+                returned = add_list(heap, handles)
+            } elsewhen name == "filesystem.write_bytes" and b == 2 {
+                entity target = heap[call_args[1]]
+                when target.tag != "list" { failed = true; fail_message = "filesystem.write_bytes expects a list of Numbers." }
+                else {
+                    entity raw: Number[] = []
+                    loop each target.children as child {
+                        entity value = heap[child].number
+                        when value < 0 or value > 255 { return outcome_error("MTX4011", "filesystem.write_bytes needs a byte value in 0..255, but got " + core.to_text(value) + ".", debug_line(image, offset), function.name, "") }
+                        collections.push(raw, value)
+                    }
+                    filesystem.write_bytes(heap[call_args[0]].string, raw)
+                    void_result = true
+                }
+            } elsewhen name == "filesystem.exists" and b == 1 { returned = add_boolean(heap, filesystem.exists(heap[call_args[0]].string)) }
+            elsewhen name == "filesystem.is_directory" and b == 1 { returned = add_boolean(heap, filesystem.is_directory(heap[call_args[0]].string)) }
+            elsewhen name == "filesystem.file_size" and b == 1 { returned = add_number(heap, filesystem.file_size(heap[call_args[0]].string)) }
+            elsewhen name == "filesystem.remove_file" and b == 1 { filesystem.remove_file(heap[call_args[0]].string); void_result = true }
+            elsewhen name == "filesystem.basename" and b == 1 { returned = add_text(heap, filesystem.basename(heap[call_args[0]].string)) }
+            elsewhen name == "filesystem.join" and b == 2 { returned = add_text(heap, filesystem.join(heap[call_args[0]].string, heap[call_args[1]].string)) }
+            elsewhen name == "random.seed" and b == 1 { random.seed(heap[call_args[0]].number); void_result = true }
+            elsewhen name == "random.int" and b == 2 {
+                entity low = heap[call_args[0]].number
+                entity high = heap[call_args[1]].number
+                when low > high { return outcome_error("MTX4011", "random.int requires low <= high.", debug_line(image, offset), function.name, "") }
+                returned = add_number(heap, random.int(low, high))
+            }
+            elsewhen name == "random.decimal" and b == 0 { returned = add_decimal(heap, random.decimal()) }
+            elsewhen name == "random.bool" and b == 0 { returned = add_boolean(heap, random.bool()) }
+            elsewhen name == "networking.connect" and b == 2 { returned = add_number(heap, networking.connect(heap[call_args[0]].string, heap[call_args[1]].number)) }
+            elsewhen name == "networking.listen" and b == 1 { returned = add_number(heap, networking.listen(heap[call_args[0]].number)) }
+            elsewhen name == "networking.listen_public" and b == 1 { returned = add_number(heap, networking.listen_public(heap[call_args[0]].number)) }
+            elsewhen name == "networking.accept" and b == 1 { returned = add_number(heap, networking.accept(heap[call_args[0]].number)) }
+            elsewhen name == "networking.send" and b == 2 { returned = add_number(heap, networking.send(heap[call_args[0]].number, heap[call_args[1]].string)) }
+            elsewhen name == "networking.recv" and b == 2 { returned = add_text(heap, networking.recv(heap[call_args[0]].number, heap[call_args[1]].number)) }
+            elsewhen name == "networking.address" and b == 1 { returned = add_text(heap, networking.address(heap[call_args[0]].number)) }
+            elsewhen name == "networking.port" and b == 1 { returned = add_number(heap, networking.port(heap[call_args[0]].number)) }
+            elsewhen name == "networking.close" and b == 1 { networking.close(heap[call_args[0]].number); void_result = true }
+            elsewhen name == "system.blit" and b == 3 {
+                entity frame_cell = heap[call_args[0]]
+                entity pixels: Number[] = []
+                loop each frame_cell.children as pixel { collections.push(pixels, heap[pixel].number) }
+                system.blit(pixels, heap[call_args[1]].number, heap[call_args[2]].number)
+                void_result = true
+            } elsewhen name == "system.blit_cells" and b == 4 {
+                entity codes_cell = heap[call_args[0]]
+                entity styles_cell = heap[call_args[1]]
+                entity codes: Number[] = []
+                entity styles: Number[] = []
+                loop each codes_cell.children as item { collections.push(codes, heap[item].number) }
+                loop each styles_cell.children as item { collections.push(styles, heap[item].number) }
+                system.blit_cells(codes, styles, heap[call_args[2]].number, heap[call_args[3]].number)
+                void_result = true
+            } elsewhen name == "window.open" and b == 3 { window.open(heap[call_args[0]].string, heap[call_args[1]].number, heap[call_args[2]].number); void_result = true }
+            elsewhen name == "window.close" and b == 0 { window.close(); void_result = true }
+            elsewhen name == "window.closed" and b == 0 { returned = add_boolean(heap, window.closed()) }
+            elsewhen name == "window.visible" and b == 0 { returned = add_boolean(heap, window.visible()) }
+            elsewhen name == "window.present" and b == 0 { window.present(); void_result = true }
+            elsewhen name == "window.mouse_x" and b == 0 { returned = add_number(heap, window.mouse_x()) }
+            elsewhen name == "window.mouse_y" and b == 0 { returned = add_number(heap, window.mouse_y()) }
+            elsewhen name == "window.event" and b == 0 { returned = add_text(heap, window.event()) }
+            elsewhen name == "window.drag" and b == 0 { window.drag(); void_result = true }
+            elsewhen name == "window.fill" and b == 5 { window.fill(heap[call_args[0]].number, heap[call_args[1]].number, heap[call_args[2]].number, heap[call_args[3]].number, heap[call_args[4]].number); void_result = true }
+            elsewhen name == "window.line" and b == 5 { window.line(heap[call_args[0]].number, heap[call_args[1]].number, heap[call_args[2]].number, heap[call_args[3]].number, heap[call_args[4]].number); void_result = true }
+            elsewhen name == "window.frameless" and b == 2 { window.frameless(heap[call_args[0]].number, heap[call_args[1]].number); void_result = true }
+            elsewhen name == "window.opacity" and b == 1 { window.opacity(heap[call_args[0]].number); void_result = true }
+            elsewhen name == "window.text" and b == 6 { window.text(heap[call_args[0]].number, heap[call_args[1]].number, heap[call_args[2]].string, heap[call_args[3]].number, heap[call_args[4]].number, heap[call_args[5]].number); void_result = true }
+            elsewhen name == "window.text_width" and b == 3 { returned = add_number(heap, window.text_width(heap[call_args[0]].string, heap[call_args[1]].number, heap[call_args[2]].number)) }
+            elsewhen name == "window.text_height" and b == 2 { returned = add_number(heap, window.text_height(heap[call_args[0]].number, heap[call_args[1]].number)) }
+            elsewhen name == "window.ring" and b == 6 { window.ring(heap[call_args[0]].number, heap[call_args[1]].number, heap[call_args[2]].number, heap[call_args[3]].number, heap[call_args[4]].number, heap[call_args[5]].number); void_result = true }
+            elsewhen name == "window.round" and b == 6 { window.round(heap[call_args[0]].number, heap[call_args[1]].number, heap[call_args[2]].number, heap[call_args[3]].number, heap[call_args[4]].number, heap[call_args[5]].number); void_result = true }
+            elsewhen name == "graphics3d.open" and b == 0 { graphics3d.open(); void_result = true }
+            elsewhen name == "graphics3d.begin_model" and b == 0 { graphics3d.begin_model(); void_result = true }
+            elsewhen name == "graphics3d.end_model" and b == 0 { graphics3d.end_model(); void_result = true }
+            elsewhen name == "graphics3d.cube" and b == 5 { graphics3d.cube(heap[call_args[0]].number, heap[call_args[1]].number, heap[call_args[2]].number, heap[call_args[3]].number, heap[call_args[4]].number); void_result = true }
+            elsewhen name == "graphics3d.begin_frame" and b == 1 { graphics3d.begin_frame(heap[call_args[0]].number); void_result = true }
+            elsewhen name == "graphics3d.camera" and b == 6 { graphics3d.camera(heap[call_args[0]].number, heap[call_args[1]].number, heap[call_args[2]].number, heap[call_args[3]].number, heap[call_args[4]].number, heap[call_args[5]].number); void_result = true }
+            elsewhen name == "graphics3d.draw_model" and b == 0 { graphics3d.draw_model(); void_result = true }
+            elsewhen name == "graphics3d.hud_box" and b == 5 { graphics3d.hud_box(heap[call_args[0]].number, heap[call_args[1]].number, heap[call_args[2]].number, heap[call_args[3]].number, heap[call_args[4]].number); void_result = true }
+            elsewhen name == "graphics3d.hud_text" and b == 4 { graphics3d.hud_text(heap[call_args[0]].number, heap[call_args[1]].number, heap[call_args[2]].string, heap[call_args[3]].number); void_result = true }
+            elsewhen name == "graphics3d.present" and b == 0 { graphics3d.present(); void_result = true }
+            elsewhen name == "text.length" and b == 1 { returned = add_number(heap, heap[call_args[0]].text_length) }
+            elsewhen name == "text.upper" and b == 1 { returned = add_text(heap, text.upper(heap[call_args[0]].string)) }
+            elsewhen name == "text.lower" and b == 1 { returned = add_text(heap, text.lower(heap[call_args[0]].string)) }
+            elsewhen name == "text.trim" and b == 1 { returned = add_text(heap, text.trim(heap[call_args[0]].string)) }
+            elsewhen name == "text.contains" and b == 2 { returned = add_boolean(heap, text.contains(heap[call_args[0]].string, heap[call_args[1]].string)) }
+            elsewhen name == "text.starts_with" and b == 2 { returned = add_boolean(heap, text.starts_with(heap[call_args[0]].string, heap[call_args[1]].string)) }
+            elsewhen name == "text.ends_with" and b == 2 { returned = add_boolean(heap, text.ends_with(heap[call_args[0]].string, heap[call_args[1]].string)) }
+            elsewhen name == "text.index_of" and b == 2 { returned = add_number(heap, text.index_of(heap[call_args[0]].string, heap[call_args[1]].string)) }
+            elsewhen name == "text.char_at" and b == 2 {
+                entity s = heap[call_args[0]].string
+                entity at = heap[call_args[1]].number
+                when at < 0 or at >= text.length(s) { failed = true; fail_code = "MTX4009"; fail_message = "Text index " + core.to_text(at) + " is out of range for a Text of length " + core.to_text(text.length(s)) + "." }
+                else { returned = add_text(heap, text.char_at(s, at)) }
+            } elsewhen name == "text.code_at" and b == 2 {
+                entity s = heap[call_args[0]].string
+                entity at = heap[call_args[1]].number
+                when at < 0 or at >= text.length(s) { failed = true; fail_code = "MTX4009"; fail_message = "Text index " + core.to_text(at) + " is out of range for a Text of length " + core.to_text(text.length(s)) + "." }
+                else { returned = add_number(heap, text.code_at(s, at)) }
+            } elsewhen name == "text.from_code" and b == 1 {
+                entity n = heap[call_args[0]].number
+                when n < 1 or n > 127 { failed = true; fail_code = "MTX4011"; fail_message = "text.from_code requires an ASCII code 1..127, but got " + core.to_text(n) + "." }
+                else { returned = add_text(heap, text.from_code(n)) }
+            } elsewhen name == "text.from_codes" and b == 1 {
+                entity code_list = heap[call_args[0]]
+                when code_list.tag != "list" { failed = true; fail_message = "text.from_codes expects a list of Numbers." }
+                else {
+                    entity codes: Number[] = []
+                    loop each code_list.children as child { collections.push(codes, heap[child].number) }
+                    returned = add_text(heap, text.from_codes(codes))
+                }
+            } elsewhen name == "text.slice" and b == 3 {
+                entity s = heap[call_args[0]].string
+                entity first = heap[call_args[1]].number
+                entity last = heap[call_args[2]].number
+                when first < 0 or last > text.length(s) or first > last { failed = true; fail_code = "MTX4009"; fail_message = "text.slice range [" + core.to_text(first) + ", " + core.to_text(last) + ") is invalid for a Text of length " + core.to_text(text.length(s)) + "." }
+                else { returned = add_text(heap, text.slice(s, first, last)) }
+            } elsewhen name == "text.replace" and b == 3 {
+                when text.length(heap[call_args[1]].string) == 0 { failed = true; fail_code = "MTX4011"; fail_message = "text.replace does not accept an empty search text." }
+                else { returned = add_text(heap, text.replace(heap[call_args[0]].string, heap[call_args[1]].string, heap[call_args[2]].string)) }
+            } elsewhen name == "text.repeat" and b == 2 {
+                entity value = heap[call_args[0]].string
+                entity count = heap[call_args[1]].number
+                when count < 0 { failed = true; fail_code = "MTX4011"; fail_message = "text.repeat requires a non-negative count." }
+                elsewhen text.length(value) * count > 10000000 { failed = true; fail_code = "MTX4011"; fail_message = "text.repeat would allocate more than 10,000,000 characters." }
+                else { returned = add_text(heap, text.repeat(value, count)) }
+            }
+            elsewhen name == "text.split" and b == 2 {
+                when text.length(heap[call_args[1]].string) == 0 { failed = true; fail_code = "MTX4011"; fail_message = "text.split does not accept an empty separator." }
+                else {
+                    entity pieces = text.split(heap[call_args[0]].string, heap[call_args[1]].string)
+                    entity handles: Number[] = []
+                    loop each pieces as piece { collections.push(handles, add_text(heap, piece)) }
+                    returned = add_list(heap, handles)
+                }
+            } elsewhen name == "math.abs" and b == 1 { returned = add_number(heap, math.abs(heap[call_args[0]].number)) }
+            elsewhen name == "math.min" and b == 2 { returned = add_number(heap, math.min(heap[call_args[0]].number, heap[call_args[1]].number)) }
+            elsewhen name == "math.max" and b == 2 { returned = add_number(heap, math.max(heap[call_args[0]].number, heap[call_args[1]].number)) }
+            elsewhen name == "math.floor" and b == 1 {
+                entity value = heap[call_args[0]].decimal
+                when not runtime_decimal_is_finite(value) { return outcome_error("MTX4010", "math.floor requires a finite Decimal.", debug_line(image, offset), function.name, "") }
+                returned = add_number(heap, math.floor(value))
+            } elsewhen name == "math.ceil" and b == 1 {
+                entity value = heap[call_args[0]].decimal
+                when not runtime_decimal_is_finite(value) { return outcome_error("MTX4010", "math.ceil requires a finite Decimal.", debug_line(image, offset), function.name, "") }
+                returned = add_number(heap, math.ceil(value))
+            } elsewhen name == "math.round" and b == 1 {
+                entity value = heap[call_args[0]].decimal
+                when not runtime_decimal_is_finite(value) { return outcome_error("MTX4010", "math.round requires a finite Decimal.", debug_line(image, offset), function.name, "") }
+                returned = add_number(heap, math.round(value))
+            }
+            elsewhen name == "math.sqrt" and b == 1 {
+                when heap[call_args[0]].decimal < 0 { failed = true; fail_code = "MTX4010"; fail_message = "math.sqrt requires a non-negative value." }
+                else { returned = add_decimal(heap, math.sqrt(heap[call_args[0]].decimal)) }
+            } elsewhen name == "math.pow" and b == 2 {
+                entity base = heap[call_args[0]].decimal
+                entity exponent = heap[call_args[1]].decimal
+                when not runtime_decimal_is_finite(base) or not runtime_decimal_is_finite(exponent) or (base == 0.0 and exponent < 0.0) or (base < 0.0 and exponent != math.floor(exponent)) {
+                    return outcome_error("MTX4010", "math.pow result is not a finite Decimal.", debug_line(image, offset), function.name, "")
+                }
+                when (base > 1.0 and exponent > 1024.0) or (base < -1.0 and exponent > 1024.0) or (base > 0.0 and base < 1.0 and exponent < -1024.0) {
+                    return outcome_error("MTX4010", "math.pow result is not a finite Decimal.", debug_line(image, offset), function.name, "")
+                }
+                returned = add_decimal(heap, math.pow(base, exponent))
+            }
+            elsewhen name == "math.pi" and b == 0 { returned = add_decimal(heap, math.pi()) }
+            elsewhen name == "math.float_bits" and b == 1 { returned = add_number(heap, math.float_bits(heap[call_args[0]].decimal)) }
+            elsewhen name == "math.bits_float" and b == 1 { returned = add_decimal(heap, math.bits_float(heap[call_args[0]].number)) }
+            elsewhen name == "time.now" and b == 0 { returned = add_number(heap, time.now()) }
+            elsewhen name == "time.millis" and b == 0 { returned = add_number(heap, time.millis()) }
+            elsewhen name == "time.sleep" and b == 1 {
+                entity millis = heap[call_args[0]].number
+                when millis < 0 { return outcome_error("MTX4011", "time.sleep requires a non-negative duration.", debug_line(image, offset), function.name, "") }
+                when millis > 60000 { return outcome_error("MTX4011", "time.sleep is limited to 60,000 milliseconds.", debug_line(image, offset), function.name, "") }
+                time.sleep(millis)
+                void_result = true
+            }
+            elsewhen name == "time.iso8601" and b == 1 {
+                entity timestamp = heap[call_args[0]].number
+                when timestamp < -62135596800 or timestamp > 253402300799 { return outcome_error("MTX4011", "time.iso8601 needs a timestamp the calendar can represent.", debug_line(image, offset), function.name, "") }
+                returned = add_text(heap, time.iso8601(timestamp))
+            }
+            elsewhen name == "threads.spawn" and b == 2 {
+                entity task_name = heap[call_args[0]].string
+                entity guest_args = heap[call_args[1]]
+                when guest_args.tag != "list" {
+                    failed = true
+                    fail_message = "threads.spawn expects a list of arguments."
+                } else {
+                    entity task_index = find_guest_task(image, task_name)
+                    when task_index < 0 {
+                        failed = true
+                        fail_code = "MTX4011"
+                        entity available: Text[] = []
+                        loop each image.functions as candidate {
+                            when candidate.kind == 1 and candidate.name != "__script__" { collections.push(available, candidate.name) }
+                        }
+                        collections.sort_text(available)
+                        when collections.length(available) == 0 { fail_message = "threads.spawn: this program declares no tasks to spawn." }
+                        else { fail_message = "threads.spawn: there is no task named '" + task_name + "'. Declared tasks: " + collections.join(available, ", ") + "." }
+                    } else {
+                        entity target_function = image.functions[task_index]
+                        when collections.length(guest_args.children) != collections.length(target_function.params) {
+                            failed = true
+                            fail_code = "MTX4011"
+                            fail_message = "threads.spawn: task '" + task_name + "' takes " + core.to_text(collections.length(target_function.params)) + " argument(s), but " + core.to_text(collections.length(guest_args.children)) + " were given."
+                        } else {
+                            entity at = 0
+                            loop each guest_args.children as arg_handle {
+                                when not handle_type_matches(heap, arg_handle, target_function.params[at]) {
+                                    failed = true
+                                    fail_code = "MTX4011"
+                                    fail_message = "threads.spawn: argument " + core.to_text(at + 1) + " of '" + task_name + "' must be " + target_function.params[at] + ", but got " + handle_type_name(heap, arg_handle) + "."
+                                    break
+                                }
+                                at += 1
+                            }
+                            when not failed {
+                                entity request = RunRequest(image, meta, heap, constants, task_index, guest_args.children)
+                                entity request_list: RunRequest[] = []
+                                collections.push(request_list, request)
+                                entity native_handle = threads.spawn("execute_guest_task", request_list)
+                                collections.push(thread_handles, native_handle)
+                                returned = add_number(heap, native_handle)
+                            }
+                        }
+                    }
+                }
+            } elsewhen (name == "threads.join_number" or name == "threads.join_text" or name == "threads.join_decimal" or name == "threads.join_boolean") and b == 1 {
+                entity native_handle = heap[call_args[0]].number
+                entity live_handle = false
+                loop each thread_handles as known_handle {
+                    when known_handle == native_handle { live_handle = true; break }
+                }
+                when not live_handle { return outcome_error("MTX4011", "threads: " + core.to_text(native_handle) + " is not a live thread handle.", debug_line(image, offset), function.name, "") }
+                entity encoded = threads.join_text(native_handle)
+                when text.starts_with(encoded, "E") {
+                    entity code_field = unpack_field(encoded, 1)
+                    entity line_field = unpack_field(encoded, code_field.next)
+                    entity function_field = unpack_field(encoded, line_field.next)
+                    entity suggestion_field = unpack_field(encoded, function_field.next)
+                    entity message_field = unpack_field(encoded, suggestion_field.next)
+                    when not code_field.ok or not line_field.ok or not function_field.ok or not suggestion_field.ok or not message_field.ok {
+                        failed = true
+                        fail_message = "A guest task returned a malformed error record."
+                    } else {
+                        return outcome_error(
+                            code_field.value,
+                            "thread " + core.to_text(native_handle) + " failed: " + message_field.value,
+                            debug_line(image, offset), function.name, ""
+                        )
+                    }
+                } else {
+                    entity type_field = unpack_field(encoded, 1)
+                    entity value_field = unpack_field(encoded, type_field.next)
+                    when not type_field.ok or not value_field.ok or not text.starts_with(encoded, "S") {
+                        failed = true
+                        fail_message = "A guest task returned a malformed result record."
+                    } elsewhen name == "threads.join_number" {
+                        when type_field.value != "Number" { failed = true; fail_message = "threads.join_number: the task returned " + type_field.value + ", not Number." }
+                        else { returned = add_number(heap, core.to_number(value_field.value)) }
+                    } elsewhen name == "threads.join_text" {
+                        when type_field.value != "Text" { failed = true; fail_message = "threads.join_text: the task returned " + type_field.value + ", not Text." }
+                        else { returned = add_text(heap, value_field.value) }
+                    } elsewhen name == "threads.join_decimal" {
+                        when type_field.value != "Number" and type_field.value != "Decimal" { failed = true; fail_message = "threads.join_decimal: the task returned " + type_field.value + ", not Decimal." }
+                        elsewhen type_field.value == "Number" { returned = add_decimal(heap, core.to_decimal(value_field.value)) }
+                        else { returned = add_decimal(heap, core.to_decimal(value_field.value)) }
+                    } else {
+                        when type_field.value != "Boolean" { failed = true; fail_message = "threads.join_boolean: the task returned " + type_field.value + ", not Boolean." }
+                        else { returned = add_boolean(heap, value_field.value == "true") }
+                    }
+                }
+            } elsewhen name == "threads.wait" and b == 1 {
+                entity native_handle = heap[call_args[0]].number
+                entity live_handle = false
+                loop each thread_handles as known_handle {
+                    when known_handle == native_handle { live_handle = true; break }
+                }
+                when not live_handle { return outcome_error("MTX4011", "threads: " + core.to_text(native_handle) + " is not a live thread handle.", debug_line(image, offset), function.name, "") }
+                threads.wait(native_handle)
+                void_result = true
+            } elsewhen name == "threads.done" and b == 1 {
+                entity native_handle = heap[call_args[0]].number
+                entity live_handle = false
+                loop each thread_handles as known_handle {
+                    when known_handle == native_handle { live_handle = true; break }
+                }
+                when not live_handle { return outcome_error("MTX4011", "threads: " + core.to_text(native_handle) + " is not a live thread handle.", debug_line(image, offset), function.name, "") }
+                returned = add_boolean(heap, threads.done(native_handle))
+            }
+            elsewhen name == "threads.cpu_count" and b == 0 { returned = add_number(heap, threads.cpu_count()) }
+            else { failed = true }
+            when failed { return outcome_error(fail_code, fail_message, debug_line(image, offset), function.name, "") }
+            when not void_result and returned >= 0 { collections.push(stack, returned) }
+        }
+    }
+    return VmOutcome(exit_code, false, "", "", 0, "", "", result_handle)
+}

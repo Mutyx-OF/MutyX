@@ -1,0 +1,65 @@
+# ---------------------------------------------------------------------
+#  bootstrap/tokens.mtyx - token definitions, ported from compiler/tokens.py
+# ---------------------------------------------------------------------
+#  MutyX has no enums, no maps and no globals, so a token kind is a Text
+#  constant ("KW_ENTITY", "PLUS_EQUAL", ...) and keyword lookup is a chain
+#  of comparisons.  The names are exactly the Python TokenType member names,
+#  which is what lets the differential test compare the two lexers as text.
+# ---------------------------------------------------------------------
+
+structure Token {
+    kind: Text,
+    lexeme: Text,
+    line: Number,
+    column: Number,
+    offset: Number,
+    text_value: Text,
+    number_value: Number,
+    decimal_value: Decimal
+}
+
+#: The kind for a keyword, or "" when *word* is an ordinary identifier.
+task keyword_kind(word: Text) -> Text {
+    when word == "entity" {
+        return "KW_ENTITY"
+    } elsewhen word == "display" {
+        return "KW_DISPLAY"
+    } elsewhen word == "task" {
+        return "KW_TASK"
+    } elsewhen word == "when" {
+        return "KW_WHEN"
+    } elsewhen word == "elsewhen" {
+        return "KW_ELSEWHEN"
+    } elsewhen word == "else" {
+        return "KW_ELSE"
+    } elsewhen word == "loop" {
+        return "KW_LOOP"
+    } elsewhen word == "return" {
+        return "KW_RETURN"
+    } elsewhen word == "include" {
+        return "KW_INCLUDE"
+    } elsewhen word == "structure" {
+        return "KW_STRUCTURE"
+    } elsewhen word == "break" {
+        return "KW_BREAK"
+    } elsewhen word == "continue" {
+        return "KW_CONTINUE"
+    } elsewhen word == "each" {
+        return "KW_EACH"
+    } elsewhen word == "as" {
+        return "KW_AS"
+    } elsewhen word == "unsafe" {
+        return "KW_UNSAFE"
+    } elsewhen word == "and" {
+        return "KW_AND"
+    } elsewhen word == "or" {
+        return "KW_OR"
+    } elsewhen word == "not" {
+        return "KW_NOT"
+    } elsewhen word == "true" {
+        return "KW_TRUE"
+    } elsewhen word == "false" {
+        return "KW_FALSE"
+    }
+    return ""
+}

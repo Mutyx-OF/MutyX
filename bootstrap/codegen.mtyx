@@ -1,0 +1,763 @@
+# ---------------------------------------------------------------------
+#  bootstrap/codegen.mtyx - the bytecode generator
+# ---------------------------------------------------------------------
+#  Ported from compiler/codegen.py: lowering from the annotated AST (pass 2
+#  in bootstrap/analyze.mtyx) to IR instructions, plus the constant pool and
+#  the function table that bytecode.py serializes.
+#
+#  The constant pool deduplicates by (tag, key) exactly as Python's
+#  ConstantPool deduplicates by (type name, value).  A Decimal constant's
+#  value is a host float that MutyX cannot reproduce, so its key is the
+#  literal's spelling: the AST keeps it in the NumberLiteral's s1, and the
+#  corpus was checked so no two distinct spellings denote the same float.
+#
+#  Pops/pushes come from the instruction table in runtime/instructions.py,
+#  ported here, because the IR layer records them per instruction.
+# ---------------------------------------------------------------------
+
+include collections
+include core
+include math
+include text
+
+include "analyze.mtyx"
+include "ir.mtyx"
+
+structure Coder {
+    work: Work,
+    instrs: IRInstr[],
+    labels: LabelMark[],
+    next_label: Number,
+    pool_tags: Text[],
+    pool_keys: Text[],
+    loops: Number[],
+    func_name: Text,
+    func_kind: Text,
+    max_locals: Number,
+    failed: Boolean,
+    error: Text
+}
+
+task coder_new(work: Work) -> Coder {
+    entity instrs: IRInstr[] = []
+    entity labels: LabelMark[] = []
+    entity pool_tags: Text[] = []
+    entity pool_keys: Text[] = []
+    entity loops: Number[] = []
+    return Coder(work, instrs, labels, 0, pool_tags, pool_keys, loops, "", "script", 0, false, "")
+}
+
+task coder_fail(coder: Coder, message: Text) {
+    when not coder.failed {
+        coder.failed = true
+        coder.error = message
+    }
+}
+
+# -- instruction table -------------------------------------------------
+
+#: ``STACK_EFFECTS`` in runtime/instructions.py, as [pops, pushes].
+task stack_effect(op: Text) -> Number[] {
+    entity pair: Number[] = []
+    when op == "NOP" or op == "JUMP" or op == "RET" or op == "HALT" {
+        collections.push(pair, 0)
+        collections.push(pair, 0)
+        return pair
+    }
+    when op == "CONST" or op == "LOAD" or op == "NEW_LIST" or op == "NEW_STRUCT" {
+        collections.push(pair, 0)
+        collections.push(pair, 1)
+        return pair
+    }
+    when op == "STORE" or op == "POP" or op == "JUMP_IF_FALSE" or op == "JUMP_IF_TRUE" or op == "DISPLAY" {
+        collections.push(pair, 1)
+        collections.push(pair, 0)
+        return pair
+    }
+    when op == "DUP" {
+        collections.push(pair, 1)
+        collections.push(pair, 2)
+        return pair
+    }
+    when op == "ADD" or op == "SUB" or op == "MUL" or op == "DIV" or op == "MOD" or op == "BAND" or op == "BOR" or op == "BXOR" or op == "SHL" or op == "SHR" or op == "EQ" or op == "NE" or op == "LT" or op == "LE" or op == "GT" or op == "GE" or op == "INDEX_GET" {
+        collections.push(pair, 2)
+        collections.push(pair, 1)
+        return pair
+    }
+    when op == "SETFIELD" {
+        collections.push(pair, 2)
+        collections.push(pair, 0)
+        return pair
+    }
+    when op == "INDEX_SET" {
+        collections.push(pair, 3)
+        collections.push(pair, 0)
+        return pair
+    }
+    when op == "NEG" or op == "BNOT" or op == "NOT" or op == "CONVERT" or op == "GETFIELD" or op == "LEN" {
+        collections.push(pair, 1)
+        collections.push(pair, 1)
+        return pair
+    }
+    collections.push(pair, 0)
+    collections.push(pair, 0)
+    return pair
+}
+
+task emit(coder: Coder, op: Text, o1: Number, o2: Number, has1: Boolean, has2: Boolean, pops: Number, pushes: Number, line: Number) {
+    collections.push(coder.instrs, IRInstr(op, o1, o2, has1, has2, pops, pushes, line))
+}
+
+#: Emit with the table's default stack effect.
+task emit_default(coder: Coder, op: Text, o1: Number, o2: Number, has1: Boolean, has2: Boolean, line: Number) {
+    entity effect = stack_effect(op)
+    emit(coder, op, o1, o2, has1, has2, effect[0], effect[1], line)
+}
+
+task emit0(coder: Coder, op: Text, line: Number) {
+    emit_default(coder, op, 0, 0, false, false, line)
+}
+
+task emit1(coder: Coder, op: Text, operand: Number, line: Number) {
+    emit_default(coder, op, operand, 0, true, false, line)
+}
+
+task emit2(coder: Coder, op: Text, first: Number, second: Number, line: Number) {
+    emit_default(coder, op, first, second, true, true, line)
+}
+
+task ir_of(coder: Coder) -> IRFunc {
+    return IRFunc(coder.func_name, coder.func_kind, coder.max_locals, coder.instrs, coder.labels)
+}
+
+# -- labels and pools --------------------------------------------------
+
+task new_label(coder: Coder) -> Number {
+    entity id = coder.next_label
+    coder.next_label = coder.next_label + 1
+    return id
+}
+
+task mark_label(coder: Coder, id: Number) {
+    entity index = collections.length(coder.instrs)
+    collections.push(coder.labels, LabelMark(id, index))
+}
+
+#: Encode a label id as an IR operand (see bootstrap/ir.mtyx).
+task label_ref(id: Number) -> Number {
+    return -id - 1
+}
+
+task pool_add(coder: Coder, tag: Text, key: Text) -> Number {
+    entity index = 0
+    loop collections.length(coder.pool_tags) {
+        when coder.pool_tags[index] == tag and coder.pool_keys[index] == key {
+            return index
+        }
+        index += 1
+    }
+    collections.push(coder.pool_tags, tag)
+    collections.push(coder.pool_keys, key)
+    return collections.length(coder.pool_tags) - 1
+}
+
+task constant(coder: Coder, tag: Text, key: Text, line: Number) {
+    emit1(coder, "CONST", pool_add(coder, tag, key), line)
+}
+
+# -- loops -------------------------------------------------------------
+
+task loops_push(coder: Coder, break_label: Number, continue_label: Number) {
+    collections.push(coder.loops, break_label)
+    collections.push(coder.loops, continue_label)
+}
+
+task loops_pop(coder: Coder) {
+    # MutyX has no pop, and `coder.loops[i] = v` is rejected (MTX1012), so a
+    # local reference to the same list is used: the pair is blanked and the
+    # top is tracked by position.
+    entity loops = coder.loops
+    loops[collections.length(loops) - 1] = -1
+    loops[collections.length(loops) - 2] = -1
+}
+
+task loops_top(coder: Coder) -> Number {
+    entity index = collections.length(coder.loops) - 2
+    loop {
+        when index < 0 {
+            break
+        }
+        when coder.loops[index] >= 0 {
+            return index
+        }
+        index = index - 2
+    }
+    return -1
+}
+
+# -- types -------------------------------------------------------------
+
+task type_code(value: Type) -> Number {
+    when value.kind == "number" {
+        return 1
+    }
+    when value.kind == "decimal" {
+        return 2
+    }
+    when value.kind == "text" {
+        return 3
+    }
+    when value.kind == "boolean" {
+        return 4
+    }
+    when value.kind == "void" {
+        return 5
+    }
+    when value.kind == "any" {
+        return 6
+    }
+    return 0
+}
+
+task display_code(value: Type) -> Number {
+    when value.kind == "list" {
+        return 7
+    }
+    when value.kind == "struct" {
+        return 8
+    }
+    return type_code(value)
+}
+
+#: The type stored by pass 2 in a node's annotations.
+task node_type(node: Node) -> Type {
+    when node.ty_kind == "list" {
+        return list_type(name_type(node.ty_element))
+    }
+    when node.ty_kind == "struct" {
+        return structure_type(node.ty_name)
+    }
+    return Type(node.ty_name, node.ty_kind, "", "")
+}
+
+task name_type(name: Text) -> Type {
+    when text.length(name) == 0 {
+        return type_error()
+    }
+    when text.ends_with(name, "[]") {
+        return list_type(name_type(text.slice(name, 0, text.length(name) - 2)))
+    }
+    entity builtin = builtin_type(name)
+    when text.length(builtin.name) > 0 {
+        return builtin
+    }
+    return structure_type(name)
+}
+
+# ---------------------------------------------------------------------
+#  functions
+# ---------------------------------------------------------------------
+
+task begin_function(coder: Coder, name: Text, kind: Text, max_locals: Number) {
+    coder.instrs = []
+    coder.labels = []
+    coder.next_label = 0
+    coder.loops = []
+    coder.func_name = name
+    coder.func_kind = kind
+    coder.max_locals = max_locals
+}
+
+task build_script(coder: Coder) {
+    begin_function(coder, "__script__", "script", coder.work.script.max_slot)
+    entity statements = coder.work.analyzer.arena.nodes[coder.work.root].many
+    entity last_line = 1
+    loop each statements as stmt {
+        entity kind = coder.work.analyzer.arena.nodes[stmt].kind
+        when not is_top_level_skip(kind) {
+            last_line = coder.work.analyzer.arena.nodes[stmt].line
+            statement(coder, stmt)
+        }
+    }
+    emit0(coder, "HALT", last_line)
+}
+
+task build_task(coder: Coder, task_index: Number) {
+    entity info = coder.work.analyzer.tasks[task_index]
+    entity decl = info.decl
+    entity node = coder.work.analyzer.arena.nodes[decl]
+    begin_function(coder, info.name, "task", info.max_locals)
+    entity last_line = node.line
+    when node.a >= 0 {
+        loop each coder.work.analyzer.arena.nodes[node.a].many as stmt {
+            last_line = coder.work.analyzer.arena.nodes[stmt].line
+            statement(coder, stmt)
+        }
+    }
+    entity pops = 0
+    when not is_void_type(info.return_type) {
+        pops = 1
+    }
+    emit(coder, "RET", 0, 0, false, false, pops, 0, last_line)
+}
+
+# -- statements --------------------------------------------------------
+
+task block(coder: Coder, block_index: Number) {
+    when block_index < 0 {
+        return
+    }
+    loop each coder.work.analyzer.arena.nodes[block_index].many as stmt {
+        statement(coder, stmt)
+    }
+}
+
+task statement(coder: Coder, stmt: Number) {
+    entity node = coder.work.analyzer.arena.nodes[stmt]
+    entity line = node.line
+    entity kind = node.kind
+
+    when kind == "EntityDecl" {
+        emit_expr(coder, node.a, node_type(node))
+        emit1(coder, "STORE", node.slot, line)
+        return
+    }
+
+    when kind == "Assignment" {
+        when node.s2 == "=" {
+            emit_expr(coder, node.a, node_type(node))
+            emit1(coder, "STORE", node.slot, line)
+        } else {
+            emit1(coder, "LOAD", node.slot, line)
+            emit_expr(coder, node.a, node_type(node))
+            emit0(coder, binary_op(node.s2), line)
+            emit1(coder, "STORE", node.slot, line)
+        }
+        return
+    }
+
+    when kind == "DisplayStmt" {
+        entity value_type = expr(coder, node.a)
+        emit1(coder, "DISPLAY", display_code(value_type), line)
+        return
+    }
+
+    when kind == "WhenStmt" {
+        entity end = new_label(coder)
+        loop each node.many as branch_index {
+            entity branch = coder.work.analyzer.arena.nodes[branch_index]
+            when branch.a < 0 {
+                block(coder, branch.b)
+                break
+            }
+            entity next_branch = new_label(coder)
+            expr(coder, branch.a)
+            emit1(coder, "JUMP_IF_FALSE", label_ref(next_branch), branch.line)
+            block(coder, branch.b)
+            emit1(coder, "JUMP", label_ref(end), branch.line)
+            mark_label(coder, next_branch)
+        }
+        mark_label(coder, end)
+        return
+    }
+
+    when kind == "LoopStmt" {
+        loop_statement(coder, stmt)
+        return
+    }
+
+    when kind == "EachLoopStmt" {
+        each_loop(coder, stmt)
+        return
+    }
+
+    when kind == "FieldAssignment" {
+        field_assignment(coder, stmt)
+        return
+    }
+
+    when kind == "IndexAssignment" {
+        index_assignment(coder, stmt)
+        return
+    }
+
+    when kind == "BreakStmt" {
+        entity top = loops_top(coder)
+        when top < 0 {
+            coder_fail(coder, "'break' outside a loop reached the code generator.")
+            return
+        }
+        emit1(coder, "JUMP", label_ref(coder.loops[top]), line)
+        return
+    }
+
+    when kind == "ContinueStmt" {
+        entity top = loops_top(coder)
+        when top < 0 {
+            coder_fail(coder, "'continue' outside a loop reached the code generator.")
+            return
+        }
+        emit1(coder, "JUMP", label_ref(coder.loops[top + 1]), line)
+        return
+    }
+
+    when kind == "ReturnStmt" {
+        when node.a < 0 {
+            emit(coder, "RET", 0, 0, false, false, 0, 0, line)
+        } else {
+            emit_expr(coder, node.a, node_type(node))
+            emit(coder, "RET", 0, 0, false, false, 1, 0, line)
+        }
+        return
+    }
+
+    when kind == "ExpressionStmt" {
+        entity value_type = expr(coder, node.a)
+        when not is_void_type(value_type) {
+            emit0(coder, "POP", line)
+        }
+        return
+    }
+
+    when kind == "TaskDecl" {
+        coder_fail(coder, "nested task declarations are not supported in MutyX 0.3.")
+        return
+    }
+
+    coder_fail(coder, "unsupported statement " + kind + " in the code generator.")
+}
+
+task binary_op(op: Text) -> Text {
+    when op == "+" {
+        return "ADD"
+    }
+    when op == "-" {
+        return "SUB"
+    }
+    when op == "*" {
+        return "MUL"
+    }
+    when op == "/" {
+        return "DIV"
+    }
+    when op == "%" {
+        return "MOD"
+    }
+    when op == "==" {
+        return "EQ"
+    }
+    when op == "!=" {
+        return "NE"
+    }
+    when op == "<" {
+        return "LT"
+    }
+    when op == "<=" {
+        return "LE"
+    }
+    when op == ">" {
+        return "GT"
+    }
+    when op == ">=" {
+        return "GE"
+    }
+    when op == "&" {
+        return "BAND"
+    }
+    when op == "|" {
+        return "BOR"
+    }
+    when op == "^" {
+        return "BXOR"
+    }
+    when op == "<<" {
+        return "SHL"
+    }
+    return "SHR"
+}
+
+task loop_statement(coder: Coder, stmt: Number) {
+    entity node = coder.work.analyzer.arena.nodes[stmt]
+    entity line = node.line
+
+    when node.a >= 0 {
+        entity counter_slot = node.counter_slot
+        entity start = new_label(coder)
+        entity condition = new_label(coder)
+        entity step = new_label(coder)
+        entity end = new_label(coder)
+
+        emit_expr(coder, node.a, type_number())
+        emit1(coder, "STORE", counter_slot, line)
+        emit1(coder, "JUMP", label_ref(condition), line)
+        mark_label(coder, start)
+        loops_push(coder, end, step)
+        block(coder, node.b)
+        loops_pop(coder)
+        mark_label(coder, step)
+        emit1(coder, "LOAD", counter_slot, line)
+        constant(coder, "number", "1", line)
+        emit0(coder, "SUB", line)
+        emit1(coder, "STORE", counter_slot, line)
+        mark_label(coder, condition)
+        emit1(coder, "LOAD", counter_slot, line)
+        constant(coder, "number", "0", line)
+        emit0(coder, "GT", line)
+        emit1(coder, "JUMP_IF_TRUE", label_ref(start), line)
+        mark_label(coder, end)
+        return
+    }
+
+    entity start = new_label(coder)
+    entity end = new_label(coder)
+    mark_label(coder, start)
+    loops_push(coder, end, start)
+    block(coder, node.b)
+    loops_pop(coder)
+    emit1(coder, "JUMP", label_ref(start), line)
+    mark_label(coder, end)
+}
+
+task each_loop(coder: Coder, stmt: Number) {
+    entity node = coder.work.analyzer.arena.nodes[stmt]
+    entity line = node.line
+    entity start = new_label(coder)
+    entity condition = new_label(coder)
+    entity step = new_label(coder)
+    entity end = new_label(coder)
+
+    expr(coder, node.a)
+    emit1(coder, "STORE", node.list_slot, line)
+    constant(coder, "number", "0", line)
+    emit1(coder, "STORE", node.index_slot, line)
+    emit1(coder, "JUMP", label_ref(condition), line)
+
+    mark_label(coder, start)
+    emit1(coder, "LOAD", node.list_slot, line)
+    emit1(coder, "LOAD", node.index_slot, line)
+    emit0(coder, "INDEX_GET", line)
+    emit1(coder, "STORE", node.item_slot, line)
+
+    loops_push(coder, end, step)
+    block(coder, node.b)
+    loops_pop(coder)
+
+    mark_label(coder, step)
+    emit1(coder, "LOAD", node.index_slot, line)
+    constant(coder, "number", "1", line)
+    emit0(coder, "ADD", line)
+    emit1(coder, "STORE", node.index_slot, line)
+
+    mark_label(coder, condition)
+    emit1(coder, "LOAD", node.index_slot, line)
+    emit1(coder, "LOAD", node.list_slot, line)
+    emit0(coder, "LEN", line)
+    emit0(coder, "LT", line)
+    emit1(coder, "JUMP_IF_TRUE", label_ref(start), line)
+    mark_label(coder, end)
+}
+
+task field_assignment(coder: Coder, stmt: Number) {
+    entity node = coder.work.analyzer.arena.nodes[stmt]
+    entity line = node.line
+    entity field_type = node_type(node)
+    when node.s2 == "=" {
+        expr(coder, node.a)
+        emit_expr(coder, node.b, field_type)
+        emit1(coder, "SETFIELD", node.field_index, line)
+        return
+    }
+    expr(coder, node.a)
+    emit0(coder, "DUP", line)
+    emit1(coder, "GETFIELD", node.field_index, line)
+    emit_expr(coder, node.b, field_type)
+    emit0(coder, binary_op(node.s2), line)
+    emit1(coder, "SETFIELD", node.field_index, line)
+}
+
+task index_assignment(coder: Coder, stmt: Number) {
+    entity node = coder.work.analyzer.arena.nodes[stmt]
+    entity line = node.line
+    emit1(coder, "LOAD", node.slot, line)
+    expr(coder, node.a)
+    emit_expr(coder, node.b, node_type(node))
+    emit0(coder, "INDEX_SET", line)
+}
+
+# -- expressions -------------------------------------------------------
+
+task emit_expr(coder: Coder, expr_node: Number, expected: Type) -> Type {
+    entity value_type = expr(coder, expr_node)
+    when expected.kind == "decimal" and value_type.kind == "number" {
+        entity line = 1
+        when expr_node >= 0 {
+            line = coder.work.analyzer.arena.nodes[expr_node].line
+        }
+        emit1(coder, "CONVERT", 2, line)
+        return type_decimal()
+    }
+    return value_type
+}
+
+task expr(coder: Coder, expr_node: Number) -> Type {
+    when expr_node < 0 {
+        coder_fail(coder, "missing expression.")
+        return type_error()
+    }
+    entity node = coder.work.analyzer.arena.nodes[expr_node]
+    entity line = node.line
+
+    when node.kind == "NumberLiteral" {
+        when node.f1 {
+            # The pool key is the double's bit pattern, exactly the value
+            # Python's ConstantPool hashes, so two spellings of one number
+            # deduplicate the same way on both sides.
+            entity bits = math.float_bits(core.to_decimal(node.s1))
+            constant(coder, "decimal", core.to_text(bits), line)
+            return type_decimal()
+        }
+        constant(coder, "number", core.to_text(node.n1), line)
+        return type_number()
+    }
+
+    when node.kind == "TextLiteral" {
+        constant(coder, "text", node.s1, line)
+        return node_type(node)
+    }
+
+    when node.kind == "BooleanLiteral" {
+        entity key = "false"
+        when node.f1 {
+            key = "true"
+        }
+        constant(coder, "bool", key, line)
+        return node_type(node)
+    }
+
+    when node.kind == "Identifier" {
+        emit1(coder, "LOAD", node.slot, line)
+        return node_type(node)
+    }
+
+    when node.kind == "ListLiteral" {
+        return list_literal(coder, expr_node)
+    }
+
+    when node.kind == "IndexAccess" {
+        expr(coder, node.a)
+        expr(coder, node.b)
+        emit0(coder, "INDEX_GET", line)
+        return node_type(node)
+    }
+
+    when node.kind == "MemberAccess" {
+        expr(coder, node.a)
+        emit1(coder, "GETFIELD", node.field_index, line)
+        return node_type(node)
+    }
+
+    when node.kind == "Unary" {
+        when node.s1 == "-" and coder.work.analyzer.arena.nodes[node.a].kind == "NumberLiteral" and not coder.work.analyzer.arena.nodes[node.a].f1 and coder.work.analyzer.arena.nodes[node.a].s1 == "9223372036854775808" {
+            constant(coder, "number", core.to_text(-9223372036854775807 - 1), line)
+            return node_type(node)
+        }
+        expr(coder, node.a)
+        when node.s1 == "-" {
+            emit0(coder, "NEG", line)
+        } elsewhen node.s1 == "not" {
+            emit0(coder, "NOT", line)
+        } else {
+            emit0(coder, "BNOT", line)
+        }
+        return node_type(node)
+    }
+
+    when node.kind == "Binary" {
+        when node.s1 == "and" or node.s1 == "or" {
+            entity end = new_label(coder)
+            expr(coder, node.a)
+            emit0(coder, "DUP", line)
+            when node.s1 == "and" {
+                emit1(coder, "JUMP_IF_FALSE", label_ref(end), line)
+            } else {
+                emit1(coder, "JUMP_IF_TRUE", label_ref(end), line)
+            }
+            emit0(coder, "POP", line)
+            expr(coder, node.b)
+            mark_label(coder, end)
+            return node_type(node)
+        }
+        expr(coder, node.a)
+        expr(coder, node.b)
+        emit0(coder, binary_op(node.s1), line)
+        return node_type(node)
+    }
+
+    when node.kind == "Call" {
+        return call_expr(coder, expr_node)
+    }
+
+    coder_fail(coder, "unsupported expression " + node.kind + " in the code generator.")
+    return type_error()
+}
+
+task list_literal(coder: Coder, expr_node: Number) -> Type {
+    entity node = coder.work.analyzer.arena.nodes[expr_node]
+    entity line = node.line
+    entity element_type = type_error()
+    when node.ty_kind == "list" {
+        element_type = name_type(node.ty_element)
+    }
+
+    loop each node.many as item {
+        when is_error_type(element_type) {
+            expr(coder, item)
+        } else {
+            emit_expr(coder, item, element_type)
+        }
+    }
+
+    entity count = collections.length(node.many)
+    emit(coder, "NEW_LIST", count, 0, true, false, count, 1, line)
+    return node_type(node)
+}
+
+task call_expr(coder: Coder, expr_node: Number) -> Type {
+    entity node = coder.work.analyzer.arena.nodes[expr_node]
+    entity line = node.line
+
+    entity params: Type[] = []
+    when text.length(node.param_types) > 0 {
+        loop each text.split(node.param_types, ";") as name {
+            collections.push(params, name_type(name))
+        }
+    }
+
+    entity index = 0
+    loop each node.many as arg {
+        entity target = type_error()
+        when index < collections.length(params) {
+            target = params[index]
+        }
+        emit_expr(coder, arg, target)
+        index += 1
+    }
+
+    entity argc = collections.length(node.many)
+    entity pushes = 0
+    when node.ty_kind != "void" {
+        pushes = 1
+    }
+
+    when node.callee_kind == "user" {
+        emit(coder, "CALL", node.function_index, argc, true, true, argc, pushes, line)
+    } elsewhen node.callee_kind == "builtin" {
+        emit(coder, "CALL_BUILTIN", node.builtin_index, argc, true, true, argc, pushes, line)
+    } elsewhen node.callee_kind == "struct" {
+        emit(coder, "NEW_STRUCT", node.struct_index, 0, true, false, argc, 1, line)
+    } else {
+        coder_fail(coder, "unresolved call reached the code generator.")
+        return type_error()
+    }
+    return node_type(node)
+}

@@ -1,0 +1,93 @@
+# Lesson 7 - Pseudocode that actually runs
+# Run: python mutyx.py run learn/07_pseudocode.mtyx
+#
+# This file is written the way you would write pseudocode on paper.
+# The MutyX next to each comment is nearly the same shape - it just runs.
+
+include collections
+include text
+
+# procedure grade(score):
+#   if score >= 90 return "A"
+#   else if score >= 80 return "B"
+#   ...
+task grade(score: Number) -> Text {
+    when score >= 90 {
+        return "A"
+    }
+    when score >= 80 {
+        return "B"
+    }
+    when score >= 70 {
+        return "C"
+    }
+    when score >= 60 {
+        return "D"
+    }
+    return "F"
+}
+
+# procedure to_texts(A):
+#   out = empty list
+#   for each v in A: append text(v) to out
+task to_texts(values: Number[]) -> Text[] {
+    entity out: Text[] = []
+    loop each values as v {
+        collections.push(out, core.to_text(v))
+    }
+    return out
+}
+
+# procedure bubble_sort(A):
+#   repeat until no swaps:
+#     for i = 1 to length(A) - 1:
+#       if A[i-1] > A[i] then swap them
+task bubble_sort(values: Number[]) {
+    entity swapped = true
+    loop {
+        swapped = false
+        entity i = 1
+        loop collections.length(values) - 1 {
+            when values[i - 1] > values[i] {
+                entity temp = values[i - 1]
+                values[i - 1] = values[i]
+                values[i] = temp
+                swapped = true
+            }
+            i = i + 1
+        }
+        when not swapped {
+            break
+        }
+    }
+}
+
+# procedure average(A):
+#   total = 0, count = 0
+#   for each v in A: total = total + v, count = count + 1
+#   return total / count
+task average(values: Number[]) -> Decimal {
+    entity total = 0.0
+    entity count = 0
+
+    loop each values as v {
+        total = total + v
+        count = count + 1
+    }
+
+    when count == 0 {
+        return 0.0
+    }
+    return total / count
+}
+
+entity scores: Number[] = [72, 95, 61, 88, 100, 47]
+
+bubble_sort(scores)
+display "sorted:  " + collections.join(to_texts(scores), ", ")
+display "average: " + core.to_text(average(scores))
+display "highest: " + core.to_text(scores[collections.length(scores) - 1])
+display ""
+loop each scores as s {
+    display "  " + core.to_text(s) + "  grade " + grade(s)
+}

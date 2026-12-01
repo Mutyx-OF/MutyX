@@ -1,168 +1,68 @@
 # MutyX
 
-**An original, statically typed programming language with its own compiler, bytecode format, virtual machine, GUI toolkit, and native compilation back ends.**
+**A statically typed language with its own compiler, bytecode, virtual machine, GUI toolkit, and native LLVM back end.**
 
-MutyX is a programming-language project built around two execution paths: a managed runtime for general application development, and an experimental freestanding Systems compiler for low-level x86 work. It also includes a MutyX-written desktop GUI toolkit and a small desktop shell.
+MutyX is an active language and toolchain project. Its managed compiler, VM, and CLI have MutyX implementations under `bootstrap/`; Python remains the development reference and host for parts of the standard library. The separate experimental Systems compiler targets low-level x86. MutyX is not yet 100% self-hosted.
 
-The long-term vision is to use MutyX Systems as part of building **Vareon**, an independent operating system. Vareon itself has **not started**; the current repository is the language and toolchain.
-
-- Source files: `.mtyx`
-- Managed bytecode: `.mtyxc`
+- Source: `.mtyx`
 - Project version: `0.3.0`
-- Python requirement: `3.10+`
+- Python development requirement: `3.10+`
 
-## What is implemented
+## Ready-to-run 3D pagoda
 
-### Managed language and runtime
+This release includes a native Windows OpenGL voxel garden written in MutyX. It renders a five-story pagoda, a sculpted island, trees, a torii gate, a pond, a bridge, and drifting petals as real depth-tested 3D cubes. The packaged executable uses the Windows OpenGL 1.1 system library; the scene has no external asset dependencies.
 
-- Hand-written lexer, parser, AST, and static semantic/type analysis.
-- Intermediate representation and a custom, versioned `.mtyxc` bytecode format.
-- Bytecode loader and verifier.
-- Stack-based MutyX virtual machine with explicit call frames.
-- Tasks, recursion, scoped variables, control flow, typed lists, and structure values.
-- Managed heap with tracing mark-and-sweep garbage collection.
-- Runtime and compiler diagnostics with source locations.
-- Standard-library modules for core operations, math, text, time, random, filesystem, system operations, collections, networking, and windows.
+Run `build/pagoda.exe`, or build it from source:
 
-### Native compilation with LLVM
+```powershell
+python mutyx.py llvm build gui/pagoda.mtyx --gui -o build/pagoda.exe
+```
 
-The LLVM back end reuses the MutyX front end, lowers supported MutyX programs to LLVM IR, and uses **clang + lld** to produce native executables.
+**Controls:** drag with the left mouse button to orbit; use the mouse wheel to zoom; click Day, Sunset, or Night in the upper-right corner. Arrow keys orbit, WASD pans, `+`/`-` zoom, `1`/`2`/`3` select lighting, and Escape closes the window.
 
-Documented targets:
+### Screenshots
 
-- Windows: PE32+ executable
-- Linux: ELF executable
-- FreeBSD: ELF executable
+| Day | Sunset | Night |
+| --- | --- | --- |
+| ![Pagoda garden in daylight](screenshots/pagoda-day.png) | ![Pagoda garden at sunset](screenshots/pagoda-sunset.png) | ![Pagoda garden at night](screenshots/pagoda-night.png) |
 
-The native back end supports a defined subset of the language. Unsupported operations are rejected with diagnostics rather than silently compiled. The Windows GUI path is supported; the `window` module is not implemented for native Linux or FreeBSD targets.
+The MutyX scene source is [`gui/pagoda.mtyx`](gui/pagoda.mtyx); renderer notes and API details are in [`docs/graphics3d.md`](docs/graphics3d.md).
 
-### MutyX GUI and desktop
+## Self-hosting progress
 
-The `gui/` directory contains a small GUI toolkit written in MutyX. It draws pixel-based interfaces in real operating-system windows and handles keyboard and mouse input.
+**Managed compiler/CLI/VM: 58.2% line-weighted coverage (6,469 of 11,120 reference Python lines). Whole-repository self-hosting estimate: 31.9%.** These are the latest tracked line-coverage figures, not a claim that the entire language implementation has left Python. The compiler pipeline can self-compile and native MutyX builds a second-generation CLI. The remaining gaps include Python-hosted standard-library implementations, native/runtime host code, and unsupported language/backend features. The GPU/OpenGL driver is a host integration and is not counted as a pure-MutyX port.
 
-Included programs:
+See [`docs/status.md`](docs/status.md) for scope, evidence, and known gaps, and [`docs/testing.md`](docs/testing.md) for verification limits.
 
-- `gui/demo.mtyx` — settings-style widget demo.
-- `gui/calculator.mtyx` — graphical calculator.
-- `gui/desktop.mtyx` — experimental desktop shell with a top bar, dock, clock, and movable application windows.
-- `gui/canvas.mtyx`, `gui/theme.mtyx`, `gui/widgets.mtyx` — drawing, theme, and widget layers.
-- `gui/desk.mtyx` — desktop model and window-management logic.
+## Language and toolchain
 
-The managed GUI backend uses Tk. Native Windows GUI executables use Win32/GDI. The desktop shell is an application running on the host operating system; it is **not** the Vareon desktop.
+The managed language includes a hand-written lexer, parser, semantic analysis, IR, versioned bytecode reader/writer/verifier, and stack VM with a managed heap and tracing collector. It supports tasks, recursion, scoped variables, control flow, lists, structures, and runtime/compiler diagnostics.
 
-### MutyX Systems (experimental, paused)
+The LLVM back end uses Clang and LLD to build native Windows executables and cross-build Linux and FreeBSD targets. It supports a documented language subset and rejects unsupported constructs with diagnostics. Native Windows GUI programs use Win32/GDI; `graphics3d` adds OpenGL 1.1 rendering on Windows. See [`docs/llvm.md`](docs/llvm.md) for requirements and limitations.
 
-MutyX Systems is a separate freestanding execution model. Its hand-written x86 toolchain includes a Systems-specific checker, code generator, assembler, linker, ELF image writer, disassembler, and QEMU boot harness.
-
-The current documented targets are:
-
-- i386 protected mode.
-- x86_64 long mode with 64-bit values, pointers, stack frames, and high virtual memory.
-
-It supports a deliberately small low-level language subset, including `Pointer`, `unsafe` blocks, allocation, memory access, volatile access, and x86 port I/O. The compiled path does not use the managed VM or LLVM.
-
-**Systems development is paused.** Interrupts, CPU exception handling, drivers, a paging API, and kernel services are not implemented. See [`systems/README.md`](systems/README.md) and [`docs/native.md`](docs/native.md).
+The `gui/` directory also includes a MutyX GUI toolkit, calculator, scientific calculator, desktop shell, and the pagoda scene. The experimental Systems toolchain provides a separate x86 compiler and image builder; it is not a replacement for the managed VM.
 
 ## Quick start
 
-You need Python 3.10 or newer. The managed compiler and VM use the Python standard library; no third-party Python packages are required for the managed path.
-
-From the repository root:
+Python 3.10 or newer is needed for the source checkout and managed runtime. The packaged `build/pagoda.exe` is a native Windows application and does not require Python to launch.
 
 ```bash
 python mutyx.py version
 python mutyx.py help
+python mutyx.py check gui/pagoda.mtyx
+python mutyx.py run gui/pagoda.mtyx
 ```
 
-Run the GUI demo in managed mode:
+Build a managed bytecode image:
 
 ```bash
-python mutyx.py run gui/demo.mtyx
+python mutyx.py build path/to/program.mtyx -o build/program.mtyxc
+python mutyx.py run build/program.mtyxc
 ```
 
-Run the graphical calculator:
+Run other GUI examples with `python mutyx.py run gui/demo.mtyx` or `python mutyx.py run gui/calculator.mtyx`. Managed GUI applications need Tk and a graphical desktop session.
 
-```bash
-python mutyx.py run gui/calculator.mtyx
-```
-
-Run the desktop shell:
-
-```bash
-python mutyx.py run gui/desktop.mtyx
-```
-
-The GUI programs need a working Tk installation and a graphical desktop session.
-
-## Build native executables with LLVM
-
-Install an LLVM toolchain containing `clang` and `lld`. On Windows, one option is:
-
-```powershell
-winget install LLVM.LLVM
-```
-
-Check whether MutyX can find the toolchain:
-
-```bash
-python mutyx.py llvm info
-```
-
-Build a native executable for the host target:
-
-```bash
-python mutyx.py llvm build gui/calculator.mtyx -o build/calculator.exe
-```
-
-Build a Windows GUI executable without a console window:
-
-```bash
-python mutyx.py llvm build gui/demo.mtyx --gui -o build/demo.exe
-```
-
-Cross-compile a supported program:
-
-```bash
-python mutyx.py llvm build path/to/program.mtyx --target linux -o build/program
-python mutyx.py llvm build path/to/program.mtyx --target freebsd -o build/program
-```
-
-Inspect generated LLVM IR or build and run for the host:
-
-```bash
-python mutyx.py llvm ir path/to/program.mtyx
-python mutyx.py llvm run path/to/program.mtyx
-```
-
-Native support is not identical to the managed standard library. Consult [`docs/llvm.md`](docs/llvm.md) for supported features, target details, toolchain requirements, and known limitations. Cross-compiling an executable does not by itself prove that it has been run successfully on the target operating system.
-
-## Managed compiler commands
-
-The CLI also provides the managed bytecode workflow:
-
-```bash
-python mutyx.py build path/to/program.mtyx
-python mutyx.py run path/to/program.mtyx
-python mutyx.py run path/to/program.mtyxc
-python mutyx.py check path/to/program.mtyx
-python mutyx.py inspect path/to/program.mtyx
-python mutyx.py version
-python mutyx.py help
-```
-
-- `build` compiles source to `.mtyxc`.
-- `run` compiles and executes `.mtyx`, or loads and executes verified `.mtyxc`.
-- `check` performs front-end and type checks without emitting bytecode.
-- `inspect` displays program/bytecode information.
-
-You can optionally install the command-line entry point:
-
-```bash
-pip install -e .
-mutyx version
-```
-
-## Language example
+## Example
 
 ```mutyx
 entity username = "MutyX Developer"
@@ -170,11 +70,8 @@ display "Welcome to MutyX!"
 display username
 
 entity age = 20
-
 when age >= 18 {
     display "Access granted"
-} elsewhen age >= 13 {
-    display "Teen access"
 } else {
     display "Access denied"
 }
@@ -182,72 +79,35 @@ when age >= 18 {
 task multiply(a: Number, b: Number) -> Number {
     return a * b
 }
-
 display multiply(5, 10)
 ```
 
-The language uses `entity` for variable declarations, `task` for functions, `display` for output, `when` / `elsewhen` / `else` for branching, and `loop` for repetition. The full grammar and type rules are documented in [`docs/language.md`](docs/language.md).
+The language uses `entity` for variable declarations, `task` for functions, `display` for output, and `when`/`elsewhen`/`else` for branching. See [`docs/language.md`](docs/language.md).
 
-## Repository structure
+## Repository guide
 
-```text
-MutyX/
-├── compiler/          # lexer, parser, AST, type analysis, IR, bytecode, code generation
-│   └── llvm/          # LLVM IR lowering and native toolchain integration
-├── runtime/           # bytecode loader, VM, managed heap, garbage collector
-├── stdlib/            # built-in modules, including collections, networking and window
-├── gui/               # MutyX GUI toolkit, apps, and desktop shell
-├── systems/           # experimental freestanding x86 compiler and runtime
-├── docs/              # language, architecture, GUI, native and runtime documentation
-├── build/             # build utilities/output area
-├── cli.py             # command-line interface
-├── mutyx.py           # source-checkout launcher
-└── pyproject.toml      # package metadata and console-script entry point
-```
+- `bootstrap/` ? MutyX implementations of compiler, CLI, VM, LLVM, and Systems components
+- `compiler/`, `runtime/`, `stdlib/` ? Python reference implementation and host integrations
+- `gui/` ? MutyX applications, including the pagoda garden
+- `systems/` ? experimental freestanding x86 toolchain
+- `docs/` ? architecture, language, runtime, CLI, graphics, and status documentation
+- `tests/` ? differential, runtime, native build, and CLI checks
+- `build/` ? ready-to-run pagoda executable and bytecode image
+- `screenshots/` ? day, sunset, and night captures of the pagoda
 
 ## Documentation
 
 | Document | Description |
 | --- | --- |
-| [`docs/language.md`](docs/language.md) | Language syntax, grammar, types, operators, and standard library |
-| [`docs/architecture.md`](docs/architecture.md) | Compiler and runtime architecture |
+| [`docs/tutorial.md`](docs/tutorial.md) | Hands-on language tutorial |
+| [`docs/language.md`](docs/language.md) | Syntax, types, operators, and built-ins |
+| [`docs/architecture.md`](docs/architecture.md) | Compiler and runtime design |
 | [`docs/bytecode.md`](docs/bytecode.md) | `.mtyxc` format and verification |
-| [`docs/vm.md`](docs/vm.md) | Virtual machine, memory management, and runtime |
+| [`docs/vm.md`](docs/vm.md) | Virtual machine, heap, and garbage collector |
 | [`docs/cli.md`](docs/cli.md) | CLI commands and options |
-| [`docs/gui.md`](docs/gui.md) | MutyX GUI toolkit and included applications |
-| [`docs/window.md`](docs/window.md) | Window API and managed/native Windows back ends |
-| [`docs/desktop.md`](docs/desktop.md) | Experimental MutyX desktop shell |
-| [`docs/llvm.md`](docs/llvm.md) | LLVM back end, targets, supported subset, and limitations |
-| [`docs/native.md`](docs/native.md) | MutyX Systems native compiler |
-| [`docs/networking.md`](docs/networking.md) | Networking module |
-| [`docs/status.md`](docs/status.md) | Current implementation status and roadmap |
-| [`docs/testing.md`](docs/testing.md) | Test inventory and test instructions |
-| [`systems/README.md`](systems/README.md) | MutyX Systems architecture and paused status |
-
-## Current limitations and project status
-
-MutyX is an active experimental project, not a stable 1.0 language release.
-
-- The LLVM back end supports a subset of MutyX; some structures and standard-library operations remain unsupported natively.
-- The native GUI backend is Windows-specific. Managed GUI operation depends on Tk and a graphical session.
-- MutyX Systems is paused and does not yet provide the hardware support or kernel services needed for an operating system.
-- Vareon has not started.
-- The project has no declared top-level open-source licence in the supplied repository snapshot. Check the licensing of any bundled or third-party code before redistributing it.
-
-The repository's status and testing documents contain different historical test totals. This README intentionally does not advertise a single test count; consult [`docs/status.md`](docs/status.md) and [`docs/testing.md`](docs/testing.md), and run the test command documented there against the complete development checkout.
-
-## Roadmap
-
-The documented direction includes:
-
-1. Expand and stabilise the managed language and standard library.
-2. Improve the LLVM native backend and broaden native feature coverage.
-3. Add developer tooling such as optimisation, debugging, formatting, and package support.
-4. Resume MutyX Systems work, beginning with CPU exceptions and a panic path.
-5. Work toward Vareon only after the required systems foundations exist.
-
-## Project vision
-
-MutyX aims to be more than a syntax experiment: it is being developed as a language with its own compiler pipeline, bytecode, runtime, GUI layer, and native compilation paths. The longer-term goal is to make MutyX capable of systems development and eventually contribute to the creation of **Vareon**.
-
-Contributions, bug reports, and technical feedback are welcome. Please describe the exact command, platform, and MutyX source involved when reporting a problem.
+| [`docs/gui.md`](docs/gui.md) | GUI toolkit and included applications |
+| [`docs/graphics3d.md`](docs/graphics3d.md) | OpenGL 3D renderer and pagoda controls |
+| [`docs/llvm.md`](docs/llvm.md) | LLVM targets, requirements, and feature limits |
+| [`docs/status.md`](docs/status.md) | Current implementation status and remaining work |
+| [`docs/testing.md`](docs/testing.md) | Test coverage and verification record |
+| [`systems/README.md`](systems/README.md) | Experimental Systems backend |

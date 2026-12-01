@@ -833,6 +833,7 @@ class Parser:
             return NumberLiteral(
                 value=token.value,
                 is_decimal=False,
+                raw=token.lexeme,
                 line=token.line,
                 column=token.column,
             )
@@ -840,6 +841,7 @@ class Parser:
             return NumberLiteral(
                 value=token.value,
                 is_decimal=True,
+                raw=token.lexeme,
                 line=token.line,
                 column=token.column,
             )

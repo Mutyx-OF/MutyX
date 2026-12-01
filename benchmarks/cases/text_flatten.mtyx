@@ -1,0 +1,11 @@
+include text
+
+# Build a 200 000-character rope, then force a single flatten through slice.
+entity s = ""
+loop 100000 {
+    s = s + "xy"
+}
+display text.length(s)
+display text.slice(s, 199996, 200000)
+display text.char_at(s, 199999)
+display text.length(s)

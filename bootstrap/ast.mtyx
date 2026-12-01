@@ -1,0 +1,188 @@
+# ---------------------------------------------------------------------
+#  bootstrap/ast.mtyx - the syntax tree, ported from compiler/ast_nodes.py
+# ---------------------------------------------------------------------
+#  MutyX has no recursive structures: a structure may only refer to structures
+#  declared before it, so `structure Node { a: Node[] }` does not compile.
+#  The port therefore uses the classic flat arena: every node lives in one
+#  Node[] and a child is a Number index into it, with -1 meaning "absent".
+#
+#  Slot assignment (the same table lives in tests/test_parser_port.py):
+#      s1, s2   Text fields    (name, op, field, module, type name ...)
+#      n1       Number field   (a Number literal's value)
+#      f1       Boolean field  (is_decimal, a Boolean literal, has_type ...)
+#      a, b, c  one child each, -1 when absent
+#      many     list children
+#
+#  The dump is breadth-first from the root, so it never recurses (a long
+#  expression would otherwise exhaust the VM stack) and both sides number the
+#  nodes by traversal, never by construction order.
+#
+#  One line per node:
+#      dump_index|kind|line|column|s1|s2|n1|f1|a|b|c|many
+#  where a/b/c are dump indices or -1, many is a comma separated list, and a
+#  Text field is "t" + code points joined by ".".
+# ---------------------------------------------------------------------
+
+include collections
+include core
+include text
+
+structure Node {
+    kind: Text,
+    line: Number,
+    column: Number,
+    s1: Text,
+    s2: Text,
+    n1: Number,
+    f1: Boolean,
+    a: Number,
+    b: Number,
+    c: Number,
+    many: Number[],
+    # -- annotations filled by the semantic analyser (empty/-1 before) ----
+    ty_name: Text,
+    ty_kind: Text,
+    ty_element: Text,
+    slot: Number,
+    callee_kind: Text,
+    function_index: Number,
+    builtin_index: Number,
+    struct_index: Number,
+    field_index: Number,
+    counter_slot: Number,
+    list_slot: Number,
+    index_slot: Number,
+    item_slot: Number,
+    param_types: Text
+}
+
+structure Arena {
+    nodes: Node[]
+}
+
+task arena_new() -> Arena {
+    entity nodes: Node[] = []
+    return Arena(nodes)
+}
+
+#: Add a node with no children and return its index.
+task new_node(arena: Arena, kind: Text, line: Number, column: Number) -> Number {
+    entity many: Number[] = []
+    entity node = Node(kind, line, column, "", "", 0, false, -1, -1, -1, many, "", "", "", -1, "", -1, -1, -1, -1, -1, -1, -1, -1, "")
+    collections.push(arena.nodes, node)
+    return collections.length(arena.nodes) - 1
+}
+
+task node_s1(arena: Arena, kind: Text, line: Number, column: Number, value: Text) -> Number {
+    entity index = new_node(arena, kind, line, column)
+    arena.nodes[index].s1 = value
+    return index
+}
+
+task node_s2(arena: Arena, kind: Text, line: Number, column: Number, first: Text, second: Text) -> Number {
+    entity index = new_node(arena, kind, line, column)
+    arena.nodes[index].s1 = first
+    arena.nodes[index].s2 = second
+    return index
+}
+
+task node_list(arena: Arena, kind: Text, line: Number, column: Number, children: Number[]) -> Number {
+    entity index = new_node(arena, kind, line, column)
+    arena.nodes[index].many = children
+    return index
+}
+
+task node_one(arena: Arena, kind: Text, line: Number, column: Number, child: Number) -> Number {
+    entity index = new_node(arena, kind, line, column)
+    arena.nodes[index].a = child
+    return index
+}
+
+# -- dump --------------------------------------------------------------
+
+task codes_of(value: Text) -> Text {
+    entity out = ""
+    entity index = 0
+    loop text.length(value) {
+        when index > 0 {
+            out = out + "."
+        }
+        out = out + core.to_text(text.code_at(value, index))
+        index += 1
+    }
+    return out
+}
+
+task bool_text(value: Boolean) -> Text {
+    when value {
+        return "true"
+    }
+    return "false"
+}
+
+#: The dump index of a child slot, or -1.
+task slot_index(assign: Number[], slot: Number) -> Text {
+    when slot < 0 {
+        return "-1"
+    }
+    return core.to_text(assign[slot])
+}
+
+task many_index(assign: Number[], children: Number[]) -> Text {
+    entity out = ""
+    entity index = 0
+    loop collections.length(children) {
+        when index > 0 {
+            out = out + ","
+        }
+        out = out + slot_index(assign, children[index])
+        index += 1
+    }
+    return out
+}
+
+#: Breadth-first dump from *root*; one line per node, no recursion.
+task dump_tree(arena: Arena, root: Number) {
+    entity total = collections.length(arena.nodes)
+    entity assign: Number[] = []
+    entity index = 0
+    loop total {
+        collections.push(assign, -1)
+        index += 1
+    }
+
+    entity order: Number[] = []
+    entity queue: Number[] = []
+    when root >= 0 {
+        collections.push(queue, root)
+    }
+    entity head = 0
+    loop {
+        when head >= collections.length(queue) {
+            break
+        }
+        entity node_index = queue[head]
+        head += 1
+        assign[node_index] = collections.length(order)
+        collections.push(order, node_index)
+        entity node = arena.nodes[node_index]
+        when node.a >= 0 {
+            collections.push(queue, node.a)
+        }
+        when node.b >= 0 {
+            collections.push(queue, node.b)
+        }
+        when node.c >= 0 {
+            collections.push(queue, node.c)
+        }
+        loop each node.many as child {
+            collections.push(queue, child)
+        }
+    }
+
+    loop each order as node_index {
+        entity node = arena.nodes[node_index]
+        entity row = core.to_text(assign[node_index]) + "|" + node.kind + "|" + core.to_text(node.line) + "|" + core.to_text(node.column) + "|t" + codes_of(node.s1) + "|t" + codes_of(node.s2) + "|" + core.to_text(node.n1) + "|" + bool_text(node.f1) + "|" + slot_index(assign, node.a) + "|" + slot_index(assign, node.b) + "|" + slot_index(assign, node.c) + "|" + many_index(assign, node.many)
+        display row
+    }
+}

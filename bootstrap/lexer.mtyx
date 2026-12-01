@@ -1,0 +1,513 @@
+# ---------------------------------------------------------------------
+#  bootstrap/lexer.mtyx - the MutyX lexer, ported from compiler/lexer.py
+# ---------------------------------------------------------------------
+#  A faithful port: same scanning order, same token kinds, same positions,
+#  same diagnostics.  The state lives in a Lexer structure, which MutyX
+#  passes by reference, so the helper tasks mutate it in place exactly like
+#  the methods of the Python class.
+#
+#  A documented difference, pinned by tests:
+#    * identifier characters are ASCII, matching the language reference.
+#    * a Number literal outside signed 64-bit range keeps number_value = 0,
+#      because MutyX Number is signed 64-bit.  The largest positive value is
+#      parsed exactly; out-of-range decimal spellings are not representable.
+# ---------------------------------------------------------------------
+
+include collections
+include core
+include text
+
+include "tokens.mtyx"
+
+structure Lexer {
+    source: Text,
+    length: Number,
+    index: Number,
+    line: Number,
+    column: Number,
+    start_line: Number,
+    start_column: Number,
+    start_index: Number,
+    tokens: Token[],
+    errors: Text[]
+}
+
+# -- character classes -------------------------------------------------
+
+task is_digit(ch: Text) -> Boolean {
+    when text.length(ch) == 0 {
+        return false
+    }
+    entity code = text.code_at(ch, 0)
+    return code >= 48 and code <= 57
+}
+
+#: ASCII letters only, which is the documented identifier grammar
+#: (``[A-Za-z_][A-Za-z0-9_]*``).  The Python lexer was tightened to match, so
+#: neither implementation depends on a host Unicode table.
+task is_alpha(ch: Text) -> Boolean {
+    when text.length(ch) == 0 {
+        return false
+    }
+    entity code = text.code_at(ch, 0)
+    when code >= 65 and code <= 90 {
+        return true
+    }
+    return code >= 97 and code <= 122
+}
+
+#: Space, tab, CR, LF, form feed and vertical tab.  MutyX text literals have
+#: no \f or \v escape, so the two rare ones are matched by code point.
+task is_space(ch: Text) -> Boolean {
+    when text.length(ch) == 0 {
+        return false
+    }
+    entity code = text.code_at(ch, 0)
+    when code == 32 {
+        return true
+    }
+    when code == 9 {
+        return true
+    }
+    when code == 13 {
+        return true
+    }
+    when code == 10 {
+        return true
+    }
+    when code == 12 {
+        return true
+    }
+    return code == 11
+}
+
+task is_alnum(ch: Text) -> Boolean {
+    when is_digit(ch) {
+        return true
+    }
+    return is_alpha(ch)
+}
+
+# -- construction ------------------------------------------------------
+
+task lexer_new(source: Text) -> Lexer {
+    entity tokens: Token[] = []
+    entity errors: Text[] = []
+    return Lexer(source, text.length(source), 0, 1, 1, 1, 1, 0, tokens, errors)
+}
+
+# -- cursor ------------------------------------------------------------
+
+task lex_at_end(lex: Lexer) -> Boolean {
+    return lex.index >= lex.length
+}
+
+task lex_peek(lex: Lexer, distance: Number) -> Text {
+    entity position = lex.index + distance
+    when position < lex.length {
+        return text.char_at(lex.source, position)
+    }
+    return "\0"
+}
+
+task lex_advance(lex: Lexer) -> Text {
+    entity ch = text.char_at(lex.source, lex.index)
+    lex.index += 1
+    when ch == "\n" {
+        lex.line += 1
+        lex.column = 1
+    } else {
+        lex.column += 1
+    }
+    return ch
+}
+
+task lex_match(lex: Lexer, expected: Text) -> Boolean {
+    when lex.index < lex.length and text.char_at(lex.source, lex.index) == expected {
+        lex_advance(lex)
+        return true
+    }
+    return false
+}
+
+# -- diagnostics -------------------------------------------------------
+
+task lex_error(lex: Lexer, code: Text, message: Text, suggestion: Text) {
+    entity row = code + "|" + core.to_text(lex.start_line) + "|" + core.to_text(lex.start_column) + "|" + message + "|" + suggestion
+    collections.push(lex.errors, row)
+}
+
+# -- token construction ------------------------------------------------
+
+task lex_lexeme(lex: Lexer) -> Text {
+    return text.slice(lex.source, lex.start_index, lex.index)
+}
+
+task lex_add(lex: Lexer, kind: Text) {
+    collections.push(lex.tokens, Token(kind, lex_lexeme(lex), lex.start_line, lex.start_column, lex.start_index, "", 0, 0.0))
+}
+
+task lex_add_text(lex: Lexer, value: Text) {
+    collections.push(lex.tokens, Token("TEXT", lex_lexeme(lex), lex.start_line, lex.start_column, lex.start_index, value, 0, 0.0))
+}
+
+task lex_add_number(lex: Lexer) {
+    entity literal = lex_lexeme(lex)
+    entity value = 0
+    when text.length(literal) <= 18 or (text.length(literal) == 19 and literal <= "9223372036854775807") {
+        value = core.to_number(literal)
+    }
+    collections.push(lex.tokens, Token("NUMBER", literal, lex.start_line, lex.start_column, lex.start_index, "", value, 0.0))
+}
+
+task lex_add_decimal(lex: Lexer) {
+    entity literal = lex_lexeme(lex)
+    collections.push(lex.tokens, Token("DECIMAL", literal, lex.start_line, lex.start_column, lex.start_index, "", 0, core.to_decimal(literal)))
+}
+
+# -- comments ----------------------------------------------------------
+
+task lex_skip_line_comment(lex: Lexer) {
+    loop {
+        when lex_at_end(lex) {
+            break
+        }
+        when lex_peek(lex, 0) == "\n" {
+            break
+        }
+        lex_advance(lex)
+    }
+}
+
+task lex_skip_block_comment(lex: Lexer) {
+    loop {
+        when lex_at_end(lex) {
+            break
+        }
+        when lex_peek(lex, 0) == "*" and lex_peek(lex, 1) == "/" {
+            lex_advance(lex)
+            lex_advance(lex)
+            return
+        }
+        lex_advance(lex)
+    }
+    lex_error(lex, "MTX1005", "Unterminated block comment.", "Close the comment with '*/'.")
+}
+
+# -- literal building --------------------------------------------------
+
+#: The text an escape maps to, or "" when the escape is unknown.
+task escape_value(ch: Text) -> Text {
+    when ch == "n" {
+        return "\n"
+    } elsewhen ch == "t" {
+        return "\t"
+    } elsewhen ch == "r" {
+        return "\r"
+    } elsewhen ch == "0" {
+        return "\0"
+    } elsewhen ch == "\\" {
+        return "\\"
+    } elsewhen ch == "\"" {
+        return "\""
+    }
+    return ""
+}
+
+task lex_identifier(lex: Lexer) {
+    loop {
+        entity next = lex_peek(lex, 0)
+        when not (is_alnum(next) or next == "_") {
+            break
+        }
+        lex_advance(lex)
+    }
+    entity word = lex_lexeme(lex)
+    entity kind = keyword_kind(word)
+    when kind == "" {
+        lex_add(lex, "IDENTIFIER")
+    } else {
+        lex_add(lex, kind)
+    }
+}
+
+task lex_number(lex: Lexer) {
+    loop {
+        when not is_digit(lex_peek(lex, 0)) {
+            break
+        }
+        lex_advance(lex)
+    }
+
+    entity is_decimal = false
+    when lex_peek(lex, 0) == "." and is_digit(lex_peek(lex, 1)) {
+        is_decimal = true
+        lex_advance(lex)
+        loop {
+            when not is_digit(lex_peek(lex, 0)) {
+                break
+            }
+            lex_advance(lex)
+        }
+    }
+
+    entity marker = lex_peek(lex, 0)
+    when marker == "e" or marker == "E" {
+        entity nxt = lex_peek(lex, 1)
+        entity nxt2 = lex_peek(lex, 2)
+        when is_digit(nxt) or (text.contains("+-", nxt) and is_digit(nxt2)) {
+            is_decimal = true
+            lex_advance(lex)
+            when text.contains("+-", lex_peek(lex, 0)) {
+                lex_advance(lex)
+            }
+            loop {
+                when not is_digit(lex_peek(lex, 0)) {
+                    break
+                }
+                lex_advance(lex)
+            }
+        }
+    }
+
+    when is_alpha(lex_peek(lex, 0)) or lex_peek(lex, 0) == "_" {
+        lex_error(lex, "MTX1004", "Malformed number literal: a letter follows the digits.", "Separate the number and the identifier with a space.")
+    }
+
+    when is_decimal {
+        lex_add_decimal(lex)
+    } else {
+        lex_add_number(lex)
+    }
+}
+
+task lex_string(lex: Lexer) {
+    entity value = ""
+    loop {
+        when lex_at_end(lex) {
+            break
+        }
+        entity ch = lex_advance(lex)
+        when ch == "\"" {
+            lex_add_text(lex, value)
+            return
+        } elsewhen ch == "\n" {
+            break
+        } elsewhen ch == "\\" {
+            when lex_at_end(lex) {
+                break
+            }
+            entity esc = lex_advance(lex)
+            entity mapped = escape_value(esc)
+            when mapped == "" {
+                lex_error(lex, "MTX1003", "Unknown escape sequence '\\" + esc + "' in text literal.", "Supported escapes: \\n \\t \\r \\0 \\\\ \\\".")
+                value = value + esc
+            } else {
+                value = value + mapped
+            }
+        } else {
+            value = value + ch
+        }
+    }
+    lex_error(lex, "MTX1002", "Unterminated text literal: a text literal must be closed with '\"'.", "Close the literal with '\"' before the end of the line.")
+    lex_add_text(lex, value)
+}
+
+# -- scanning ----------------------------------------------------------
+
+task lex_scan(lex: Lexer) {
+    lex.start_line = lex.line
+    lex.start_column = lex.column
+    lex.start_index = lex.index
+    entity ch = lex_advance(lex)
+
+    when is_space(ch) {
+        return
+    }
+
+    when ch == "#" {
+        lex_skip_line_comment(lex)
+        return
+    }
+
+    when ch == "/" {
+        when lex_match(lex, "/") {
+            lex_skip_line_comment(lex)
+            return
+        }
+        when lex_match(lex, "*") {
+            lex_skip_block_comment(lex)
+            return
+        }
+        when lex_match(lex, "=") {
+            lex_add(lex, "SLASH_EQUAL")
+        } else {
+            lex_add(lex, "SLASH")
+        }
+        return
+    }
+
+    when ch == "\"" {
+        lex_string(lex)
+        return
+    }
+
+    when is_digit(ch) {
+        lex_number(lex)
+        return
+    }
+
+    when is_alpha(ch) or ch == "_" {
+        lex_identifier(lex)
+        return
+    }
+
+    when ch == "+" {
+        when lex_match(lex, "=") {
+            lex_add(lex, "PLUS_EQUAL")
+        } else {
+            lex_add(lex, "PLUS")
+        }
+        return
+    }
+
+    when ch == "-" {
+        when lex_match(lex, ">") {
+            lex_add(lex, "ARROW")
+        } elsewhen lex_match(lex, "=") {
+            lex_add(lex, "MINUS_EQUAL")
+        } else {
+            lex_add(lex, "MINUS")
+        }
+        return
+    }
+
+    when ch == "*" {
+        when lex_match(lex, "=") {
+            lex_add(lex, "STAR_EQUAL")
+        } else {
+            lex_add(lex, "STAR")
+        }
+        return
+    }
+
+    when ch == "%" {
+        when lex_match(lex, "=") {
+            lex_add(lex, "PERCENT_EQUAL")
+        } else {
+            lex_add(lex, "PERCENT")
+        }
+        return
+    }
+
+    when ch == "=" {
+        when lex_match(lex, "=") {
+            lex_add(lex, "EQUAL_EQUAL")
+        } else {
+            lex_add(lex, "EQUAL")
+        }
+        return
+    }
+
+    when ch == "!" {
+        when lex_match(lex, "=") {
+            lex_add(lex, "BANG_EQUAL")
+            return
+        }
+        lex_error(lex, "MTX1001", "Unexpected character '!'. MutyX negates with the 'not' keyword.", "Use 'not' for logical negation, or '!=' for inequality.")
+        return
+    }
+
+    when ch == "<" {
+        when lex_match(lex, "<") {
+            lex_add(lex, "SHIFT_LEFT")
+        } elsewhen lex_match(lex, "=") {
+            lex_add(lex, "LESS_EQUAL")
+        } else {
+            lex_add(lex, "LESS")
+        }
+        return
+    }
+
+    when ch == ">" {
+        when lex_match(lex, ">") {
+            lex_add(lex, "SHIFT_RIGHT")
+        } elsewhen lex_match(lex, "=") {
+            lex_add(lex, "GREATER_EQUAL")
+        } else {
+            lex_add(lex, "GREATER")
+        }
+        return
+    }
+
+    when ch == "&" {
+        lex_add(lex, "AMP")
+        return
+    }
+
+    when ch == "|" {
+        lex_add(lex, "PIPE")
+        return
+    }
+
+    when ch == "^" {
+        lex_add(lex, "CARET")
+        return
+    }
+
+    when ch == "~" {
+        lex_add(lex, "TILDE")
+        return
+    }
+
+    when ch == "(" {
+        lex_add(lex, "LPAREN")
+        return
+    } elsewhen ch == ")" {
+        lex_add(lex, "RPAREN")
+        return
+    } elsewhen ch == "{" {
+        lex_add(lex, "LBRACE")
+        return
+    } elsewhen ch == "}" {
+        lex_add(lex, "RBRACE")
+        return
+    } elsewhen ch == "," {
+        lex_add(lex, "COMMA")
+        return
+    } elsewhen ch == ":" {
+        lex_add(lex, "COLON")
+        return
+    } elsewhen ch == ";" {
+        lex_add(lex, "SEMICOLON")
+        return
+    } elsewhen ch == "." {
+        lex_add(lex, "DOT")
+        return
+    } elsewhen ch == "[" {
+        lex_add(lex, "LBRACKET")
+        return
+    } elsewhen ch == "]" {
+        lex_add(lex, "RBRACKET")
+        return
+    }
+
+    lex_error(lex, "MTX1001", "Unexpected character '" + ch + "'.", "Remove the character or replace it with a valid MutyX token.")
+}
+
+# -- public API --------------------------------------------------------
+
+task lexer_tokenize(source: Text) -> Lexer {
+    entity lex = lexer_new(source)
+    loop {
+        when lex_at_end(lex) {
+            break
+        }
+        lex_scan(lex)
+    }
+    lex.start_line = lex.line
+    lex.start_column = lex.column
+    lex.start_index = lex.index
+    lex_add(lex, "EOF")
+    return lex
+}

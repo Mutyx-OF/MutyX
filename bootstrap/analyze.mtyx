@@ -1,0 +1,1213 @@
+# ---------------------------------------------------------------------
+#  bootstrap/analyze.mtyx - semantic analysis, pass 2
+# ---------------------------------------------------------------------
+#  The second half of compiler/semantic.py: lexical scopes and frame slots,
+#  statement checks, expression typing, call resolution against tasks,
+#  structure constructors and the generated builtin table, termination
+#  analysis, and every annotation codegen reads.
+#
+#  Every diagnostic is emitted in the same order as the Python analyser, with
+#  the same code, line and column; tests/test_semantic_pass2_port.py compares
+#  the whole annotation stream too, node by node.
+#
+#  Structures are reference values in MutyX, so Scope, Ctx and Work are passed
+#  by reference and mutated in place.
+# ---------------------------------------------------------------------
+
+include collections
+include core
+include text
+
+include "semantic.mtyx"
+include "typecheck.mtyx"
+include "builtins.mtyx"
+
+structure Symbol {
+    name: Text,
+    ty: Type,
+    slot: Number
+}
+
+structure Scope {
+    parent: Number,
+    symbols: Symbol[]
+}
+
+structure Ctx {
+    name: Text,
+    return_type: Type,
+    is_task: Boolean,
+    next_slot: Number,
+    max_slot: Number,
+    loop_depth: Number
+}
+
+structure Work {
+    analyzer: Analyzer,
+    root: Number,
+    scopes: Scope[],
+    specs: BuiltinSpec[],
+    builtins: Text[],
+    script: Ctx
+}
+
+structure CallTarget {
+    ok: Boolean,
+    params: Type[],
+    returns: Type,
+    label: Text,
+    kind: Text,
+    payload: Number
+}
+
+task work_new(analyzer: Analyzer, root: Number) -> Work {
+    entity scopes: Scope[] = []
+    entity specs = builtin_specs()
+    entity builtins: Text[] = []
+    entity script = Ctx("__script__", type_void(), false, 0, 0, 0)
+    return Work(analyzer, root, scopes, specs, builtins, script)
+}
+
+# -- small type predicates ---------------------------------------------
+
+task is_list_type(value: Type) -> Boolean {
+    return value.kind == "list"
+}
+
+task is_struct_type(value: Type) -> Boolean {
+    return value.kind == "struct"
+}
+
+#: ``None`` for "no expected type", as a sentinel with an empty kind.
+task no_type() -> Type {
+    return Type("", "", "", "")
+}
+
+# -- diagnostics -------------------------------------------------------
+
+task err(work: Work, node_index: Number, code: Text, message: Text, suggestion: Text) {
+    sem_error(work.analyzer, node_index, code, message, suggestion)
+}
+
+#: ``_did_you_mean``: the fallback only.  difflib's cutoff-0.6 nearest match is
+#: not ported (the header explains why), so a close miss gets the plain
+#: fallback text Python uses when no candidate is close enough.
+task did_you_mean(name: Text, fallback: Text) -> Text {
+    return fallback
+}
+
+#: ``', '.join(name for name, _ in info.fields)``, in declaration order.
+task field_names(info: StructureInfo) -> Text {
+    entity joined = ""
+    entity index = 0
+    loop collections.length(info.fields) {
+        when index > 0 {
+            joined = joined + ", "
+        }
+        joined = joined + info.fields[index].name
+        index += 1
+    }
+    return joined
+}
+
+#: ``stdlib_registry.available_modules()``: sorted unique module names, which
+#: the builtin specification table carries in full.
+task module_names(work: Work) -> Text {
+    entity modules: Text[] = []
+    loop each work.specs as spec {
+        when not list_has(modules, spec.module) {
+            collections.push(modules, spec.module)
+        }
+    }
+    collections.sort_text(modules)
+    return collections.join(modules, ", ")
+}
+
+#: ``stdlib_registry.module_functions(module)``: sorted function names.
+task module_function_list(work: Work, module: Text) -> Text {
+    entity names: Text[] = []
+    loop each work.specs as spec {
+        when spec.module == module and not list_has(names, spec.name) {
+            collections.push(names, spec.name)
+        }
+    }
+    collections.sort_text(names)
+    return collections.join(names, ", ")
+}
+
+#: ``Unknown task``: a function of an included module is called as
+#: ``module.function``; otherwise the did-you-mean fallback applies.
+task unknown_task_suggestion(work: Work, name: Text) -> Text {
+    loop each work.analyzer.included as module {
+        when find_spec(work, module, name) >= 0 {
+            return "Call it as '" + module + "." + name + "(...)' and add 'include " + module + "'."
+        }
+    }
+    return did_you_mean(name, "Declare it with 'task " + name + "(...) { ... }'.")
+}
+
+#: ``', '.join(str(t) for t in param_types)`` for an argument-count error.
+task argument_suggestion(params: Type[]) -> Text {
+    entity joined = ""
+    entity index = 0
+    loop collections.length(params) {
+        when index > 0 {
+            joined = joined + ", "
+        }
+        joined = joined + params[index].name
+        index += 1
+    }
+    return "Pass exactly " + core.to_text(collections.length(params)) + " argument(s): " + joined + "."
+}
+
+#: The suggestion ``semantic.binary_op`` attaches per operator.
+task operator_suggestion(op: Text, left: Type, right: Type) -> Text {
+    when op == "and" or op == "or" {
+        return "Combine comparisons, e.g. 'age > 10 and age < 20'."
+    }
+    when op == "&" or op == "|" or op == "^" or op == "<<" or op == ">>" {
+        return "Bitwise operators work on whole Numbers; convert a Decimal with math.floor(value) first."
+    }
+    when op == "+" {
+        when left.name == "Text" or right.name == "Text" {
+            return "Convert the value with core.to_text(value) before concatenating."
+        }
+        return "Use Number/Decimal operands, or Text + Text."
+    }
+    when op == "/" or op == "-" or op == "*" or op == "%" {
+        return "Use Number or Decimal operands."
+    }
+    when op == "==" or op == "!=" {
+        return "Compare values of the same type."
+    }
+    when op == "<" or op == "<=" or op == ">" or op == ">=" {
+        return "Compare two Numbers, two Decimals or two Texts."
+    }
+    return ""
+}
+
+#: The *problem* line ``semantic._binary_type`` reports per operator.
+task operator_problem(op: Text, left: Type, right: Type) -> Text {
+    entity paired = left.name + " and " + right.name
+    entity compared = left.name + " with " + right.name
+    when op == "and" or op == "or" {
+        return "Operator '" + op + "' requires Boolean operands, but got " + paired + "."
+    }
+    when op == "&" or op == "|" or op == "^" or op == "<<" or op == ">>" {
+        return "Operator '" + op + "' requires Number operands, but got " + paired + "."
+    }
+    when op == "==" or op == "!=" {
+        return "Cannot compare " + compared + " using '" + op + "'."
+    }
+    when op == "<" or op == "<=" or op == ">" or op == ">=" {
+        return "Operator '" + op + "' cannot compare " + compared + "."
+    }
+    when op == "+" or op == "-" or op == "*" or op == "%" or op == "/" {
+        return "Operator '" + op + "' cannot be applied to " + paired + "."
+    }
+    return "Unknown operator '" + op + "'."
+}
+
+#: The *problem* line ``semantic._unary_type`` reports.  Python returns
+#: ERROR silently for an unknown unary operator, which is why this is empty
+#: there and the caller reports nothing.
+task unary_problem(op: Text, operand: Type) -> Text {
+    when op == "-" {
+        return "Operator '-' cannot be applied to " + operand.name + "."
+    }
+    when op == "not" {
+        return "Operator 'not' requires Boolean, but got " + operand.name + "."
+    }
+    when op == "~" {
+        return "Operator '~' requires a Number, but got " + operand.name + "."
+    }
+    return ""
+}
+
+#: The suggestion ``semantic._unary_op`` attaches per operator.
+task unary_suggestion(op: Text) -> Text {
+    when op == "-" {
+        return "Use a Number or Decimal expression."
+    }
+    when op == "not" {
+        return "Use a Boolean expression such as 'flag == false'."
+    }
+    when op == "~" {
+        return "Bitwise not works on whole Numbers."
+    }
+    return ""
+}
+
+#: ``binary_type`` plus the diagnostic the Python analyser reports for it.
+#: The rule table itself is pure (see typecheck.mtyx); reporting lives here.
+task binary_type_checked(work: Work, node_index: Number, op: Text, left: Type, right: Type) -> Type {
+    entity result = binary_type(op, left, right)
+    when is_error_type(result) and not is_error_type(left) and not is_error_type(right) {
+        err(work, node_index, "MTX2009", operator_problem(op, left, right), operator_suggestion(op, left, right))
+    }
+    return result
+}
+
+# -- annotations -------------------------------------------------------
+
+task set_ty(work: Work, node_index: Number, ty: Type) {
+    work.analyzer.arena.nodes[node_index].ty_name = ty.name
+    work.analyzer.arena.nodes[node_index].ty_kind = ty.kind
+    work.analyzer.arena.nodes[node_index].ty_element = ty.element
+}
+
+task set_slot(work: Work, node_index: Number, slot: Number) {
+    work.analyzer.arena.nodes[node_index].slot = slot
+}
+
+# -- assignment compatibility ------------------------------------------
+
+#: compiler/typesystem.py assignable().
+task assignable(target: Type, source: Type) -> Boolean {
+    when is_error_type(target) or is_error_type(source) {
+        return true
+    }
+    when same_type(target, source) {
+        return true
+    }
+    when is_any_type(target) {
+        return not is_void_type(source)
+    }
+    when target.kind == "decimal" and source.kind == "number" {
+        return true
+    }
+    when is_list_type(target) and is_list_type(source) {
+        when target.element_kind == "any" {
+            return true
+        }
+        return target.element == source.element and target.element_kind == source.element_kind
+    }
+    return false
+}
+
+# -- scopes ------------------------------------------------------------
+
+task scope_new(work: Work, parent: Number) -> Number {
+    entity symbols: Symbol[] = []
+    collections.push(work.scopes, Scope(parent, symbols))
+    return collections.length(work.scopes) - 1
+}
+
+#: Declare *name* in *scope*; true when the name was already declared there.
+task scope_declare(work: Work, scope: Number, name: Text, ty: Type, slot: Number) -> Boolean {
+    entity symbols = work.scopes[scope].symbols
+    entity index = 0
+    loop collections.length(symbols) {
+        when symbols[index].name == name {
+            symbols[index].ty = ty
+            symbols[index].slot = slot
+            return true
+        }
+        index += 1
+    }
+    collections.push(symbols, Symbol(name, ty, slot))
+    return false
+}
+
+task scope_lookup(work: Work, scope: Number, name: Text) -> Symbol {
+    entity current = scope
+    loop {
+        when current < 0 {
+            break
+        }
+        entity symbols = work.scopes[current].symbols
+        entity index = 0
+        loop collections.length(symbols) {
+            when symbols[index].name == name {
+                return symbols[index]
+            }
+            index += 1
+        }
+        current = work.scopes[current].parent
+    }
+    return Symbol("", type_error(), -1)
+}
+
+task scope_visible_names(work: Work, scope: Number) -> Text[] {
+    entity names: Text[] = []
+    entity current = scope
+    loop {
+        when current < 0 {
+            break
+        }
+        loop each work.scopes[current].symbols as symbol {
+            collections.push(names, symbol.name)
+        }
+        current = work.scopes[current].parent
+    }
+    return names
+}
+
+# -- frames ------------------------------------------------------------
+
+task ctx_alloc(ctx: Ctx) -> Number {
+    entity slot = ctx.next_slot
+    ctx.next_slot = ctx.next_slot + 1
+    when ctx.next_slot > ctx.max_slot {
+        ctx.max_slot = ctx.next_slot
+    }
+    return slot
+}
+
+# ---------------------------------------------------------------------
+#  statements
+# ---------------------------------------------------------------------
+
+task analyze_block(work: Work, block: Number, scope: Number, ctx: Ctx, new_scope: Boolean) {
+    when block < 0 {
+        return
+    }
+    entity inner = scope
+    when new_scope {
+        inner = scope_new(work, scope)
+    }
+    entity saved = ctx.next_slot
+    loop each work.analyzer.arena.nodes[block].many as stmt {
+        analyze_statement(work, stmt, inner, ctx)
+    }
+    ctx.next_slot = saved
+}
+
+#: Declarations that the script pass skips.
+task is_top_level_skip(kind: Text) -> Boolean {
+    when kind == "TaskDecl" {
+        return true
+    }
+    when kind == "StructureDecl" {
+        return true
+    }
+    return kind == "IncludeStmt"
+}
+
+task analyze_statement(work: Work, stmt: Number, scope: Number, ctx: Ctx) {
+    entity kind = work.analyzer.arena.nodes[stmt].kind
+
+    when kind == "EntityDecl" {
+        analyze_entity(work, stmt, scope, ctx)
+        return
+    }
+    when kind == "Assignment" {
+        analyze_assignment(work, stmt, scope, ctx)
+        return
+    }
+    when kind == "DisplayStmt" {
+        entity ty = analyze_expr(work, work.analyzer.arena.nodes[stmt].a, scope, ctx, no_type())
+        when is_void_type(ty) {
+            err(work, stmt, "MTX2015", "'display' cannot print a Void value.", "Call a task that returns a value, or remove 'display'.")
+        }
+        return
+    }
+    when kind == "EachLoopStmt" {
+        analyze_each_loop(work, stmt, scope, ctx)
+        return
+    }
+    when kind == "UnsafeStmt" {
+        err(work, stmt, "MTX2010", "'unsafe' is a MutyX Systems statement, not a managed statement.", "Compile the file with 'mutyx native build' for Systems mode.")
+        return
+    }
+    when kind == "FieldAssignment" {
+        analyze_field_assignment(work, stmt, scope, ctx)
+        return
+    }
+    when kind == "IndexAssignment" {
+        analyze_index_assignment(work, stmt, scope, ctx)
+        return
+    }
+    when kind == "WhenStmt" {
+        analyze_when(work, stmt, scope, ctx)
+        return
+    }
+    when kind == "LoopStmt" {
+        analyze_loop(work, stmt, scope, ctx)
+        return
+    }
+    when kind == "BreakStmt" or kind == "ContinueStmt" {
+        when ctx.loop_depth == 0 {
+            entity keyword = "break"
+            when kind == "ContinueStmt" {
+                keyword = "continue"
+            }
+            err(work, stmt, "MTX2014", "'" + keyword + "' can only be used inside a loop.", "Place the statement inside a 'loop' block.")
+        }
+        return
+    }
+    when kind == "ReturnStmt" {
+        analyze_return(work, stmt, scope, ctx)
+        return
+    }
+    when kind == "ExpressionStmt" {
+        analyze_expr(work, work.analyzer.arena.nodes[stmt].a, scope, ctx, no_type())
+        return
+    }
+    when kind == "TaskDecl" {
+        err(work, stmt, "MTX2014", "Tasks must be declared at the top level.", "Move the task declaration outside the enclosing block.")
+        return
+    }
+    when kind == "StructureDecl" {
+        err(work, stmt, "MTX2014", "Structures must be declared at the top level.", "")
+        return
+    }
+    when kind == "IncludeStmt" {
+        err(work, stmt, "MTX2014", "'include' must appear at the top level of a file.", "Move 'include' to the top of the source file.")
+        return
+    }
+}
+
+task analyze_entity(work: Work, stmt: Number, scope: Number, ctx: Ctx) {
+    entity node = work.analyzer.arena.nodes[stmt]
+    entity declared = no_type()
+    when node.f1 {
+        declared = resolve_type_name(work.analyzer, node.s2, stmt)
+        when is_void_type(declared) or is_any_type(declared) {
+            err(work, stmt, "MTX2001", "Entity '" + node.s1 + "' cannot have type " + declared.name + ".", "Use Number, Decimal, Text, Boolean, a structure type or Name[].")
+            declared = type_error()
+        }
+    }
+
+    entity value_type = analyze_expr(work, node.a, scope, ctx, declared)
+    when is_void_type(value_type) {
+        err(work, stmt, "MTX2015", "Cannot initialise entity '" + node.s1 + "' with a Void value.", "Assign an expression that produces a value.")
+        value_type = type_error()
+    }
+
+    when text.length(declared.name) == 0 {
+        declared = value_type
+    }
+
+    when not assignable(declared, value_type) {
+        err(work, stmt, "MTX2004", "Cannot assign " + value_type.name + " to " + declared.name + ".", mismatch_suggestion(declared, value_type))
+        declared = type_error()
+    }
+
+    entity slot = ctx_alloc(ctx)
+    set_slot(work, stmt, slot)
+    set_ty(work, stmt, declared)
+    when scope_declare(work, scope, node.s1, declared, slot) {
+        err(work, stmt, "MTX2007", "Entity '" + node.s1 + "' is already declared in this scope.", "Assign to the existing entity or choose a different name.")
+    }
+}
+
+task analyze_assignment(work: Work, stmt: Number, scope: Number, ctx: Ctx) {
+    entity node = work.analyzer.arena.nodes[stmt]
+    entity symbol = scope_lookup(work, scope, node.s1)
+    when symbol.slot < 0 {
+        analyze_expr(work, node.a, scope, ctx, no_type())
+        err(work, stmt, "MTX2002", "Unknown entity '" + node.s1 + "'.", did_you_mean(node.s1, "Declare it first with 'entity " + node.s1 + " = ...'."))
+        return
+    }
+
+    entity value_type = analyze_expr(work, node.a, scope, ctx, symbol.ty)
+    set_slot(work, stmt, symbol.slot)
+    set_ty(work, stmt, symbol.ty)
+    when is_void_type(value_type) {
+        err(work, stmt, "MTX2015", "Cannot assign a Void value to '" + node.s1 + "'.", "")
+        return
+    }
+
+    entity result_type = value_type
+    when node.s2 != "=" {
+        result_type = binary_type_checked(work, stmt, node.s2, symbol.ty, value_type)
+    }
+    when not assignable(symbol.ty, result_type) {
+        err(work, stmt, "MTX2004", "Cannot assign " + result_type.name + " to " + symbol.ty.name + ".", mismatch_suggestion(symbol.ty, result_type))
+        return
+    }
+    when node.s2 == "/" and symbol.ty.kind == "number" {
+        err(work, stmt, "MTX2004", "'/' always produces a Decimal, so it cannot be stored in a Number.", "Use core.to_number(total / n) or math.floor(total / n).")
+    }
+}
+
+task analyze_when(work: Work, stmt: Number, scope: Number, ctx: Ctx) {
+    loop each work.analyzer.arena.nodes[stmt].many as branch_index {
+        entity branch = work.analyzer.arena.nodes[branch_index]
+        when branch.a >= 0 {
+            entity cond_type = analyze_expr(work, branch.a, scope, ctx, no_type())
+            when not is_boolean_type(cond_type) and not is_error_type(cond_type) {
+                err(work, branch.a, "MTX2004", "Condition of 'when' must be Boolean, but it is " + cond_type.name + ".", "Use a comparison such as 'count > 0'.")
+            }
+        }
+        analyze_block(work, branch.b, scope, ctx, true)
+    }
+}
+
+task analyze_loop(work: Work, stmt: Number, scope: Number, ctx: Ctx) {
+    entity node = work.analyzer.arena.nodes[stmt]
+    when node.a >= 0 {
+        entity count_type = analyze_expr(work, node.a, scope, ctx, no_type())
+        when not is_number_type(count_type) and not is_error_type(count_type) {
+            err(work, node.a, "MTX2004", "The loop count must be Number, but it is " + count_type.name + ".", "Use an integer expression, e.g. 'loop 5 { ... }'.")
+        }
+        work.analyzer.arena.nodes[stmt].counter_slot = ctx_alloc(ctx)
+    }
+    ctx.loop_depth = ctx.loop_depth + 1
+    analyze_block(work, node.b, scope, ctx, true)
+    ctx.loop_depth = ctx.loop_depth - 1
+}
+
+task analyze_return(work: Work, stmt: Number, scope: Number, ctx: Ctx) {
+    entity node = work.analyzer.arena.nodes[stmt]
+    when not ctx.is_task {
+        err(work, stmt, "MTX2014", "'return' can only be used inside a task.", "Wrap the code in a task, or remove the 'return'.")
+        when node.a >= 0 {
+            analyze_expr(work, node.a, scope, ctx, no_type())
+        }
+        return
+    }
+
+    entity declared = ctx.return_type
+    set_ty(work, stmt, declared)
+    when node.a < 0 {
+        when not is_void_type(declared) and not is_error_type(declared) {
+            err(work, stmt, "MTX2016", "Task '" + ctx.name + "' must return " + declared.name + ", but 'return' has no value.", "Write 'return <" + declared.name + " expression>'.")
+        }
+        return
+    }
+
+    entity value_type = analyze_expr(work, node.a, scope, ctx, declared)
+    when is_void_type(value_type) {
+        err(work, node.a, "MTX2015", "Cannot return a Void value.", "Return an expression that produces a value.")
+        return
+    }
+    when is_void_type(declared) {
+        err(work, stmt, "MTX2016", "Task '" + ctx.name + "' is declared Void and cannot return a value.", "Remove the returned expression or declare a return type.")
+        return
+    }
+    when not assignable(declared, value_type) {
+        err(work, stmt, "MTX2016", "Cannot return " + value_type.name + " from task '" + ctx.name + "' declared -> " + declared.name + ".", mismatch_suggestion(declared, value_type))
+    }
+}
+
+task analyze_each_loop(work: Work, stmt: Number, scope: Number, ctx: Ctx) {
+    entity node = work.analyzer.arena.nodes[stmt]
+    entity iterable_type = analyze_expr(work, node.a, scope, ctx, no_type())
+    entity element_type = type_error()
+    when is_list_type(iterable_type) {
+        element_type = Type(iterable_type.element, iterable_type.element_kind, "", "")
+    } elsewhen not is_error_type(iterable_type) {
+        err(work, node.a, "MTX2009", "'loop each' requires a list, but got " + iterable_type.name + ".", "Iterate a value declared as 'Type[]'.")
+    }
+
+    entity list_slot = ctx_alloc(ctx)
+    entity index_slot = ctx_alloc(ctx)
+    entity item_slot = ctx_alloc(ctx)
+    work.analyzer.arena.nodes[stmt].list_slot = list_slot
+    work.analyzer.arena.nodes[stmt].index_slot = index_slot
+    work.analyzer.arena.nodes[stmt].item_slot = item_slot
+
+    entity saved = ctx.next_slot
+    entity body_scope = scope_new(work, scope)
+    scope_declare(work, body_scope, node.s1, element_type, item_slot)
+
+    ctx.loop_depth = ctx.loop_depth + 1
+    analyze_block(work, node.b, body_scope, ctx, false)
+    ctx.loop_depth = ctx.loop_depth - 1
+    ctx.next_slot = saved
+}
+
+task analyze_field_assignment(work: Work, stmt: Number, scope: Number, ctx: Ctx) {
+    entity node = work.analyzer.arena.nodes[stmt]
+    entity target_type = analyze_expr(work, node.a, scope, ctx, no_type())
+    entity info = -1
+    when is_struct_type(target_type) {
+        info = find_structure(work.analyzer, target_type.name)
+    }
+    when info < 0 {
+        analyze_expr(work, node.b, scope, ctx, no_type())
+        when not is_error_type(target_type) {
+            err(work, stmt, "MTX2009", "Field assignment requires a structure, but the target is " + target_type.name + ".", "Field assignment works on structure values.")
+        }
+        return
+    }
+
+    entity field_index = -1
+    entity field_type = type_error()
+    entity index = 0
+    loop collections.length(work.analyzer.structures[info].fields) {
+        when work.analyzer.structures[info].fields[index].name == node.s1 {
+            field_index = index
+            field_type = work.analyzer.structures[info].fields[index].ty
+            break
+        }
+        index += 1
+    }
+    when field_index < 0 {
+        analyze_expr(work, node.b, scope, ctx, no_type())
+        err(work, stmt, "MTX2002", "Structure '" + work.analyzer.structures[info].name + "' has no field '" + node.s1 + "'.", did_you_mean(node.s1, "Available fields: " + field_names(work.analyzer.structures[info]) + "."))
+        return
+    }
+
+    work.analyzer.arena.nodes[stmt].field_index = field_index
+    set_ty(work, stmt, field_type)
+    entity value_type = analyze_expr(work, node.b, scope, ctx, field_type)
+    entity result_type = value_type
+    when node.s2 != "=" {
+        result_type = binary_type_checked(work, stmt, node.s2, field_type, value_type)
+    }
+    when not assignable(field_type, result_type) {
+        err(work, stmt, "MTX2004", "Cannot assign " + result_type.name + " to " + field_type.name + ".", mismatch_suggestion(field_type, result_type))
+    }
+}
+
+task analyze_index_assignment(work: Work, stmt: Number, scope: Number, ctx: Ctx) {
+    entity node = work.analyzer.arena.nodes[stmt]
+    entity symbol = scope_lookup(work, scope, node.s1)
+    when symbol.slot < 0 {
+        analyze_expr(work, node.a, scope, ctx, no_type())
+        analyze_expr(work, node.b, scope, ctx, no_type())
+        err(work, stmt, "MTX2002", "Unknown entity '" + node.s1 + "'.", did_you_mean(node.s1, "Declare it first with 'entity " + node.s1 + " = ...'."))
+        return
+    }
+    set_slot(work, stmt, symbol.slot)
+
+    entity index_type = analyze_expr(work, node.a, scope, ctx, no_type())
+    when not is_number_type(index_type) and not is_error_type(index_type) {
+        err(work, node.a, "MTX2004", "List index must be Number, but it is " + index_type.name + ".", "Use an integer expression, e.g. 'items[0]'.")
+    }
+    when not is_list_type(symbol.ty) {
+        analyze_expr(work, node.b, scope, ctx, no_type())
+        err(work, stmt, "MTX2009", "'" + node.s1 + "' is a " + symbol.ty.name + ", not a list, so it cannot be indexed.", "Index a value declared as 'Type[]'.")
+        return
+    }
+
+    entity element_type = Type(symbol.ty.element, symbol.ty.element_kind, "", "")
+    set_ty(work, stmt, element_type)
+    entity value_type = analyze_expr(work, node.b, scope, ctx, element_type)
+    when node.s2 != "=" {
+        err(work, stmt, "MTX2010", "Compound assignment to a list element is not supported.", "Write '" + node.s1 + "[i] = " + node.s1 + "[i] " + node.s2 + " value'.")
+        return
+    }
+    when not assignable(element_type, value_type) {
+        err(work, stmt, "MTX2004", "Cannot assign " + value_type.name + " to " + element_type.name + ".", mismatch_suggestion(element_type, value_type))
+    }
+}
+
+# ---------------------------------------------------------------------
+#  termination analysis
+# ---------------------------------------------------------------------
+
+task block_terminates(work: Work, block: Number) -> Boolean {
+    when block < 0 {
+        return false
+    }
+    entity statements = work.analyzer.arena.nodes[block].many
+    when collections.length(statements) == 0 {
+        return false
+    }
+    return statement_terminates(work, statements[collections.length(statements) - 1])
+}
+
+task statement_terminates(work: Work, stmt: Number) -> Boolean {
+    entity node = work.analyzer.arena.nodes[stmt]
+    when node.kind == "ReturnStmt" {
+        return true
+    }
+    when node.kind == "Block" {
+        return block_terminates(work, stmt)
+    }
+    when node.kind == "WhenStmt" {
+        entity branches = node.many
+        when collections.length(branches) == 0 {
+            return false
+        }
+        when work.analyzer.arena.nodes[branches[collections.length(branches) - 1]].a >= 0 {
+            return false
+        }
+        loop each branches as branch_index {
+            when not block_terminates(work, work.analyzer.arena.nodes[branch_index].b) {
+                return false
+            }
+        }
+        return true
+    }
+    when node.kind == "LoopStmt" {
+        when node.a >= 0 {
+            return false
+        }
+        return not block_has_break(work, node.b)
+    }
+    return false
+}
+
+task block_has_break(work: Work, block: Number) -> Boolean {
+    when block < 0 {
+        return false
+    }
+    loop each work.analyzer.arena.nodes[block].many as stmt {
+        entity node = work.analyzer.arena.nodes[stmt]
+        when node.kind == "BreakStmt" {
+            return true
+        }
+        when node.kind == "WhenStmt" {
+            loop each node.many as branch_index {
+                when block_has_break(work, work.analyzer.arena.nodes[branch_index].b) {
+                    return true
+                }
+            }
+        }
+        when node.kind == "Block" {
+            when block_has_break(work, stmt) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+# ---------------------------------------------------------------------
+#  expressions
+# ---------------------------------------------------------------------
+
+task analyze_expr(work: Work, expr: Number, scope: Number, ctx: Ctx, expected: Type) -> Type {
+    when expr < 0 {
+        return type_error()
+    }
+    entity node = work.analyzer.arena.nodes[expr]
+
+    when node.kind == "NumberLiteral" {
+        entity ty = type_number()
+        when node.f1 {
+            ty = type_decimal()
+        }
+        set_ty(work, expr, ty)
+        return ty
+    }
+    when node.kind == "TextLiteral" {
+        set_ty(work, expr, type_text())
+        return type_text()
+    }
+    when node.kind == "BooleanLiteral" {
+        set_ty(work, expr, type_boolean())
+        return type_boolean()
+    }
+    when node.kind == "ListLiteral" {
+        return analyze_list_literal(work, expr, scope, ctx, expected)
+    }
+    when node.kind == "IndexAccess" {
+        return analyze_index_access(work, expr, scope, ctx)
+    }
+    when node.kind == "Identifier" {
+        entity symbol = scope_lookup(work, scope, node.s1)
+        when symbol.slot < 0 {
+            err(work, expr, "MTX2002", "Unknown entity '" + node.s1 + "'.", did_you_mean(node.s1, "Declare it first with 'entity " + node.s1 + " = ...'."))
+            set_ty(work, expr, type_error())
+            return type_error()
+        }
+        set_slot(work, expr, symbol.slot)
+        set_ty(work, expr, symbol.ty)
+        return symbol.ty
+    }
+    when node.kind == "Unary" {
+        entity operand_type = analyze_expr(work, node.a, scope, ctx, no_type())
+        entity result = unary_type(node.s1, operand_type)
+        entity problem = unary_problem(node.s1, operand_type)
+        when is_error_type(result) and not is_error_type(operand_type) and text.length(problem) > 0 {
+            err(work, expr, "MTX2009", problem, unary_suggestion(node.s1))
+        }
+        set_ty(work, expr, result)
+        return result
+    }
+    when node.kind == "Binary" {
+        entity left_type = analyze_expr(work, node.a, scope, ctx, no_type())
+        entity right_type = analyze_expr(work, node.b, scope, ctx, no_type())
+        entity result = binary_type_checked(work, expr, node.s1, left_type, right_type)
+        set_ty(work, expr, result)
+        return result
+    }
+    when node.kind == "Call" {
+        return analyze_call(work, expr, scope, ctx)
+    }
+    when node.kind == "MemberAccess" {
+        return analyze_member_access(work, expr, scope, ctx)
+    }
+
+    set_ty(work, expr, type_error())
+    return type_error()
+}
+
+task analyze_list_literal(work: Work, expr: Number, scope: Number, ctx: Ctx, expected: Type) -> Type {
+    entity items = work.analyzer.arena.nodes[expr].many
+    entity item_types: Type[] = []
+    entity index = 0
+    loop collections.length(items) {
+        collections.push(item_types, analyze_expr(work, items[index], scope, ctx, no_type()))
+        index += 1
+    }
+
+    entity any_error = false
+    loop each item_types as item_type {
+        when is_error_type(item_type) {
+            any_error = true
+        }
+    }
+    when any_error {
+        entity failed = list_type(type_error())
+        set_ty(work, expr, failed)
+        return failed
+    }
+
+    entity element = no_type()
+    when is_list_type(expected) and expected.element_kind != "error" {
+        entity all_assignable = true
+        loop each item_types as item_type {
+            when not assignable(expected_type_or(expected), item_type) {
+                all_assignable = false
+            }
+        }
+        when all_assignable {
+            element = Type(expected.element, expected.element_kind, "", "")
+        }
+    }
+
+    when text.length(element.name) == 0 {
+        when collections.length(item_types) == 0 {
+            err(work, expr, "MTX2004", "Cannot infer the element type of an empty list.", "Annotate it, e.g. 'entity values: Number[] = []'.")
+            entity empty_failed = list_type(type_error())
+            set_ty(work, expr, empty_failed)
+            return empty_failed
+        }
+
+        entity all_numeric = true
+        loop each item_types as item_type {
+            when not is_numeric_type(item_type) {
+                all_numeric = false
+            }
+        }
+        when all_numeric {
+            entity numeric = type_number()
+            loop each item_types as item_type {
+                numeric = numeric_result(numeric, item_type)
+            }
+            element = numeric
+        } else {
+            element = item_types[0]
+            entity position = 1
+            when collections.length(item_types) > 1 {
+                loop collections.length(item_types) - 1 {
+                    entity item_type = item_types[position]
+                    when not same_type(item_type, element) {
+                        err(work, items[position], "MTX2004", "List elements must all have the same type; expected " + element.name + ", but got " + item_type.name + ".", mismatch_suggestion(element, item_type))
+                        entity mismatch_failed = list_type(type_error())
+                        set_ty(work, expr, mismatch_failed)
+                        return mismatch_failed
+                    }
+                    position += 1
+                }
+            }
+        }
+    }
+
+    entity result = list_type(element)
+    set_ty(work, expr, result)
+    return result
+}
+
+#: ``expected`` viewed as its element type (the list's element is by value).
+task expected_type_or(expected: Type) -> Type {
+    return Type(expected.element, expected.element_kind, "", "")
+}
+
+task analyze_index_access(work: Work, expr: Number, scope: Number, ctx: Ctx) -> Type {
+    entity node = work.analyzer.arena.nodes[expr]
+    entity target_type = analyze_expr(work, node.a, scope, ctx, no_type())
+    entity index_type = analyze_expr(work, node.b, scope, ctx, no_type())
+    when not is_number_type(index_type) and not is_error_type(index_type) {
+        err(work, node.b, "MTX2004", "List index must be Number, but it is " + index_type.name + ".", "Use an integer expression, e.g. 'items[0]'.")
+    }
+    when not is_list_type(target_type) {
+        when not is_error_type(target_type) {
+            err(work, expr, "MTX2009", "Only a list can be indexed, but the target is " + target_type.name + ".", "Index a value declared as 'Type[]'.")
+        }
+        set_ty(work, expr, type_error())
+        return type_error()
+    }
+    entity element = Type(target_type.element, target_type.element_kind, "", "")
+    set_ty(work, expr, element)
+    return element
+}
+
+task analyze_member_access(work: Work, expr: Number, scope: Number, ctx: Ctx) -> Type {
+    entity node = work.analyzer.arena.nodes[expr]
+    entity target_type = analyze_expr(work, node.a, scope, ctx, no_type())
+    entity info = -1
+    when is_struct_type(target_type) {
+        info = find_structure(work.analyzer, target_type.name)
+    }
+    when info < 0 {
+        when not is_error_type(target_type) {
+            err(work, expr, "MTX2009", "Field access requires a structure, but the target is " + target_type.name + ".", "Field access works on structure values.")
+        }
+        set_ty(work, expr, type_error())
+        return type_error()
+    }
+
+    entity index = 0
+    loop collections.length(work.analyzer.structures[info].fields) {
+        when work.analyzer.structures[info].fields[index].name == node.s1 {
+            work.analyzer.arena.nodes[expr].field_index = index
+            entity field_type = work.analyzer.structures[info].fields[index].ty
+            set_ty(work, expr, field_type)
+            return field_type
+        }
+        index += 1
+    }
+    err(work, expr, "MTX2002", "Structure '" + work.analyzer.structures[info].name + "' has no field '" + node.s1 + "'.", did_you_mean(node.s1, "Available fields: " + field_names(work.analyzer.structures[info]) + "."))
+    set_ty(work, expr, type_error())
+    return type_error()
+}
+
+# ---------------------------------------------------------------------
+#  calls
+# ---------------------------------------------------------------------
+
+task signature_type(work: Work, name: Text, node: Number) -> Type {
+    when text.ends_with(name, "[]") {
+        entity base_name = text.slice(name, 0, text.length(name) - 2)
+        return list_type(signature_type(work, base_name, node))
+    }
+    when name == "Any" {
+        return type_any()
+    }
+    entity builtin = builtin_type(name)
+    when text.length(builtin.name) > 0 {
+        return builtin
+    }
+    when find_structure(work.analyzer, name) >= 0 {
+        return structure_type(name)
+    }
+    err(work, node, "MTX2001", "Standard library signature refers to unknown type '" + name + "'.", "")
+    return type_error()
+}
+
+task find_spec(work: Work, module: Text, name: Text) -> Number {
+    entity index = 0
+    loop collections.length(work.specs) {
+        when work.specs[index].module == module and work.specs[index].name == name {
+            return index
+        }
+        index += 1
+    }
+    return -1
+}
+
+task register_builtin(work: Work, qualified_name: Text) -> Number {
+    entity index = 0
+    loop collections.length(work.builtins) {
+        when work.builtins[index] == qualified_name {
+            return index
+        }
+        index += 1
+    }
+    collections.push(work.builtins, qualified_name)
+    return collections.length(work.builtins) - 1
+}
+
+task param_types_of(work: Work, spec: Number, node: Number) -> Type[] {
+    entity types: Type[] = []
+    entity joined = work.specs[spec].params
+    when text.length(joined) == 0 {
+        return types
+    }
+    entity parts = text.split(joined, ";")
+    loop each parts as name {
+        collections.push(types, signature_type(work, name, node))
+    }
+    return types
+}
+
+task resolve_call_target(work: Work, expr: Number) -> CallTarget {
+    entity node = work.analyzer.arena.nodes[expr]
+    entity empty_params: Type[] = []
+
+    when node.f1 {
+        entity module = node.s1
+        when not list_has(work.analyzer.included, module) and module != "core" {
+            when module_exists(module) {
+                err(work, expr, "MTX2003", "Module '" + module + "' is not included in this file.", "Add 'include " + module + "' at the top of the file.")
+            } else {
+                err(work, expr, "MTX2003", "Unknown module '" + module + "'.", did_you_mean(module, "Available modules: " + module_names(work) + "."))
+            }
+            return CallTarget(false, empty_params, type_error(), "", "", -1)
+        }
+
+        entity spec = find_spec(work, module, node.s2)
+        when spec < 0 {
+            err(work, expr, "MTX2005", "Module '" + module + "' has no function '" + node.s2 + "'.", "Available in " + module + ": " + module_function_list(work, module) + ".")
+            return CallTarget(false, empty_params, type_error(), "", "", -1)
+        }
+        entity params = param_types_of(work, spec, expr)
+        entity returns = signature_type(work, work.specs[spec].returns, expr)
+        entity qualified = module + "." + node.s2
+        return CallTarget(true, params, returns, qualified, "builtin", register_builtin(work, qualified))
+    }
+
+    entity struct = find_structure(work.analyzer, node.s2)
+    when struct >= 0 {
+        entity field_types: Type[] = []
+        loop each work.analyzer.structures[struct].fields as field {
+            collections.push(field_types, field.ty)
+        }
+        return CallTarget(true, field_types, structure_type(node.s2), "structure " + node.s2, "struct", struct)
+    }
+
+    entity task_node = find_task(work.analyzer, node.s2)
+    when task_node < 0 {
+        err(work, expr, "MTX2005", "Unknown task '" + node.s2 + "'.", unknown_task_suggestion(work, node.s2))
+        return CallTarget(false, empty_params, type_error(), "", "", -1)
+    }
+    return CallTarget(true, work.analyzer.tasks[task_node].param_types, work.analyzer.tasks[task_node].return_type, node.s2, "user", work.analyzer.tasks[task_node].function_index)
+}
+
+task check_call(work: Work, expr: Number, params: Type[], arg_types: Type[], label: Text) {
+    entity args = work.analyzer.arena.nodes[expr].many
+    when collections.length(params) != collections.length(arg_types) {
+        err(work, expr, "MTX2006", "'" + label + "' expects " + core.to_text(collections.length(params)) + " argument(s), but " + core.to_text(collections.length(arg_types)) + " were given.", argument_suggestion(params))
+        return
+    }
+    entity index = 0
+    loop collections.length(params) {
+        when not assignable(params[index], arg_types[index]) {
+            err(work, args[index], "MTX2013", "Argument " + core.to_text(index + 1) + " of '" + label + "' expects " + params[index].name + ", but got " + arg_types[index].name + ".", mismatch_suggestion(params[index], arg_types[index]))
+        }
+        index += 1
+    }
+}
+
+task analyze_call(work: Work, expr: Number, scope: Number, ctx: Ctx) -> Type {
+    entity target = resolve_call_target(work, expr)
+    entity args = work.analyzer.arena.nodes[expr].many
+    entity arg_types: Type[] = []
+    entity index = 0
+    loop collections.length(args) {
+        entity expected = no_type()
+        when target.ok and index < collections.length(target.params) {
+            expected = target.params[index]
+        }
+        collections.push(arg_types, analyze_expr(work, args[index], scope, ctx, expected))
+        index += 1
+    }
+
+    index = 0
+    loop collections.length(args) {
+        when is_void_type(arg_types[index]) {
+            err(work, args[index], "MTX2015", "A Void value cannot be passed as an argument.", "")
+        }
+        index += 1
+    }
+
+    when not target.ok {
+        set_ty(work, expr, type_error())
+        return type_error()
+    }
+
+    check_call(work, expr, target.params, arg_types, target.label)
+
+    entity joined = ""
+    index = 0
+    loop collections.length(target.params) {
+        when index > 0 {
+            joined = joined + ";"
+        }
+        joined = joined + target.params[index].name
+        index += 1
+    }
+    work.analyzer.arena.nodes[expr].param_types = joined
+    when target.kind == "user" {
+        work.analyzer.arena.nodes[expr].callee_kind = "user"
+        work.analyzer.arena.nodes[expr].function_index = target.payload
+    } elsewhen target.kind == "builtin" {
+        work.analyzer.arena.nodes[expr].callee_kind = "builtin"
+        work.analyzer.arena.nodes[expr].builtin_index = target.payload
+    } else {
+        work.analyzer.arena.nodes[expr].callee_kind = "struct"
+        work.analyzer.arena.nodes[expr].struct_index = target.payload
+    }
+    set_ty(work, expr, target.returns)
+    return target.returns
+}
+
+# ---------------------------------------------------------------------
+#  driver
+# ---------------------------------------------------------------------
+
+task analyze_task(work: Work, info_index: Number) {
+    entity info = work.analyzer.tasks[info_index]
+    entity task_node = info.decl
+    entity node = work.analyzer.arena.nodes[task_node]
+    entity ctx = Ctx(info.name, info.return_type, true, 0, 0, 0)
+    entity scope = scope_new(work, -1)
+
+    entity index = 0
+    loop collections.length(node.many) {
+        entity param = node.many[index]
+        entity slot = ctx_alloc(ctx)
+        work.analyzer.arena.nodes[param].slot = slot
+        when scope_declare(work, scope, work.analyzer.arena.nodes[param].s1, info.param_types[index], slot) {
+            err(work, param, "MTX2007", "Duplicate parameter '" + work.analyzer.arena.nodes[param].s1 + "'.", "")
+        }
+        index += 1
+    }
+
+    when node.a >= 0 {
+        analyze_block(work, node.a, scope, ctx, false)
+        when not is_void_type(info.return_type) and not block_terminates(work, node.a) {
+            err(work, task_node, "MTX2008", "Task '" + info.name + "' must return " + info.return_type.name + " on every path.", "Add 'return <" + info.return_type.name + " expression>' at the end of the task.")
+        }
+    }
+
+    work.analyzer.tasks[info_index].max_locals = ctx.max_slot
+}
+
+task analyze_script(work: Work) {
+    entity scope = scope_new(work, -1)
+    entity script = work.script
+    loop each work.analyzer.arena.nodes[work.root].many as stmt {
+        when not is_top_level_skip(work.analyzer.arena.nodes[stmt].kind) {
+            analyze_statement(work, stmt, scope, script)
+        }
+    }
+    work.script = script
+}
+
+task analyze_all(work: Work) {
+    entity index = 0
+    loop collections.length(work.analyzer.tasks) {
+        analyze_task(work, index)
+        index += 1
+    }
+    analyze_script(work)
+}
+
+#: Breadth-first node order, the same numbering ``dump_tree`` uses.
+task walk_order(work: Work) -> Number[] {
+    entity order: Number[] = []
+    entity queue: Number[] = []
+    collections.push(queue, work.root)
+    entity head = 0
+    loop {
+        when head >= collections.length(queue) {
+            break
+        }
+        entity node_index = queue[head]
+        head += 1
+        collections.push(order, node_index)
+        entity node = work.analyzer.arena.nodes[node_index]
+        when node.a >= 0 {
+            collections.push(queue, node.a)
+        }
+        when node.b >= 0 {
+            collections.push(queue, node.b)
+        }
+        when node.c >= 0 {
+            collections.push(queue, node.c)
+        }
+        loop each node.many as child {
+            collections.push(queue, child)
+        }
+    }
+    return order
+}

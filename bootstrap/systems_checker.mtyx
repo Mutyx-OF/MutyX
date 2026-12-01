@@ -1,0 +1,532 @@
+# Semantic checker for the currently supported native Systems language.
+include collections
+include core
+include "ast.mtyx"
+include "diagnostics.mtyx"
+
+structure SystemsNativeTask {
+    name: Text,
+    params: Number[],
+    param_types: Text[],
+    return_type: Text,
+    body: Number,
+    max_slots: Number,
+    index: Number
+}
+
+structure SystemsNativeScript {
+    statements: Number[],
+    max_slots: Number
+}
+
+structure SystemsNativeAnalysis {
+    tasks: SystemsNativeTask[],
+    script: SystemsNativeScript
+}
+
+structure SystemsNativeSymbol {
+    name: Text,
+    ty: Text,
+    slot: Number,
+    depth: Number
+}
+
+structure SystemsCheck {
+    arena: Arena,
+    bag: Bag,
+    tasks: SystemsNativeTask[],
+    symbols: SystemsNativeSymbol[],
+    scope_depth: Number,
+    scope_slots: Number[],
+    scope_symbols: Number[],
+    next_slot: Number,
+    max_slots: Number,
+    loop_depth: Number,
+    unsafe_depth: Number,
+    return_type: Text,
+    is_script: Boolean,
+    word_size: Number
+}
+
+task systems_check_new(arena: Arena, bag: Bag, word_size: Number) -> SystemsCheck {
+    entity tasks: SystemsNativeTask[] = []
+    entity symbols: SystemsNativeSymbol[] = []
+    entity scope_slots: Number[] = []
+    entity scope_symbols: Number[] = []
+    return SystemsCheck(arena, bag, tasks, symbols, -1, scope_slots, scope_symbols, 0, 0, 0, 0, "Void", true, word_size)
+}
+
+task systems_check_error(checker: SystemsCheck, node_index: Number, code: Text, message: Text, suggestion: Text) -> Void {
+    entity node = checker.arena.nodes[node_index]
+    bag_error(checker.bag, code, message, node.line, node.column, suggestion, "COMPILER", "")
+}
+
+task systems_check_unsupported(checker: SystemsCheck, node_index: Number, what: Text) -> Void {
+    systems_check_error(checker, node_index, "MTX5002", what + " is not supported by the native Systems compiler yet.", "Use Number, Boolean or Pointer values, tasks, when, loop, display and unsafe memory access.")
+}
+
+task systems_check_find_task(checker: SystemsCheck, name: Text) -> Number {
+    entity index = 0
+    loop each checker.tasks as item {
+        when item.name == name { return index }
+        index += 1
+    }
+    return -1
+}
+
+task systems_check_find_symbol(checker: SystemsCheck, name: Text, depth: Number) -> Number {
+    entity index = collections.length(checker.symbols) - 1
+    loop {
+        when index < 0 { break }
+        when checker.symbols[index].name == name and checker.symbols[index].depth == depth { return index }
+        index -= 1
+    }
+    return -1
+}
+
+task systems_check_lookup(checker: SystemsCheck, node_index: Number, name: Text) -> Number {
+    entity index = collections.length(checker.symbols) - 1
+    loop {
+        when index < 0 { break }
+        when checker.symbols[index].name == name { return index }
+        index -= 1
+    }
+    systems_check_error(checker, node_index, "MTX2002", "Unknown identifier '" + name + "'.", "Declare it with 'entity' before using it.")
+    return -1
+}
+
+task systems_check_push_scope(checker: SystemsCheck) -> Void {
+    collections.push(checker.scope_slots, checker.next_slot)
+    collections.push(checker.scope_symbols, collections.length(checker.symbols))
+    checker.scope_depth += 1
+}
+
+task systems_check_pop_scope(checker: SystemsCheck) -> Void {
+    entity last = collections.length(checker.scope_slots) - 1
+    checker.next_slot = checker.scope_slots[last]
+    entity symbol_start = checker.scope_symbols[last]
+    loop collections.length(checker.symbols) - symbol_start {
+        collections.remove_at(checker.symbols, symbol_start)
+    }
+    collections.remove_at(checker.scope_slots, last)
+    collections.remove_at(checker.scope_symbols, last)
+    checker.scope_depth -= 1
+}
+
+task systems_check_declare(checker: SystemsCheck, node_index: Number, name: Text, ty: Text) -> Number {
+    when systems_check_find_symbol(checker, name, checker.scope_depth) >= 0 {
+        systems_check_error(checker, node_index, "MTX2007", "'" + name + "' is already declared in this scope.", "Rename one of the entities.")
+    }
+    entity slot = checker.next_slot
+    checker.next_slot += 1
+    when checker.next_slot > checker.max_slots { checker.max_slots = checker.next_slot }
+    collections.push(checker.symbols, SystemsNativeSymbol(name, ty, slot, checker.scope_depth))
+    return slot
+}
+
+task systems_check_resolve_type(checker: SystemsCheck, node_index: Number, name: Text) -> Text {
+    when name == "Number" or name == "Boolean" or name == "Pointer" { return name }
+    when name == "Text" {
+        systems_check_error(checker, node_index, "MTX5002", "Text values are not supported in native Systems code yet.", "Use display with a text literal, or numbers.")
+        return "Number"
+    }
+    systems_check_unsupported(checker, node_index, "type '" + name + "'")
+    return "Number"
+}
+
+task systems_check_builtin_index(name: Text) -> Number {
+    when name == "memory.alloc" { return 0 }
+    when name == "memory.free" { return 1 }
+    when name == "memory.load" { return 2 }
+    when name == "memory.store" { return 3 }
+    when name == "memory.load_byte" { return 4 }
+    when name == "memory.store_byte" { return 5 }
+    when name == "memory.volatile_load" { return 6 }
+    when name == "memory.volatile_store" { return 7 }
+    when name == "io.outb" { return 8 }
+    when name == "io.inb" { return 9 }
+    return -1
+}
+
+task systems_check_builtin_type(name: Text, position: Number) -> Text {
+    when name == "memory.alloc" and position == 0 { return "Number" }
+    when name == "memory.free" and position == 0 { return "Pointer" }
+    when name == "memory.load" and position == 0 { return "Pointer" }
+    when name == "memory.store" and position == 0 { return "Pointer" }
+    when name == "memory.store" and position == 1 { return "Number" }
+    when name == "memory.load_byte" and position == 0 { return "Pointer" }
+    when name == "memory.store_byte" and position == 0 { return "Pointer" }
+    when name == "memory.store_byte" and position == 1 { return "Number" }
+    when name == "memory.volatile_load" and position == 0 { return "Pointer" }
+    when name == "memory.volatile_store" and position == 0 { return "Pointer" }
+    when name == "memory.volatile_store" and position == 1 { return "Number" }
+    when name == "io.outb" and position < 2 { return "Number" }
+    when name == "io.inb" and position == 0 { return "Number" }
+    return "Error"
+}
+
+task systems_check_builtin_return(name: Text) -> Text {
+    when name == "memory.free" or name == "memory.store" or name == "memory.store_byte" or name == "memory.volatile_store" or name == "io.outb" { return "Void" }
+    when name == "memory.alloc" { return "Pointer" }
+    return "Number"
+}
+
+task systems_check_builtin_unsafe(name: Text) -> Boolean {
+    return name != ""
+}
+
+task systems_check_collect_tasks(checker: SystemsCheck, root: Number) -> Number[] {
+    entity script: Number[] = []
+    loop each checker.arena.nodes[root].many as statement_index {
+        entity statement = checker.arena.nodes[statement_index]
+        when statement.kind == "TaskDecl" {
+            entity name = statement.s1
+            when systems_check_find_task(checker, name) >= 0 {
+                systems_check_error(checker, statement_index, "MTX2007", "Task '" + name + "' is already declared.", "Rename one of the tasks.")
+                continue
+            }
+            entity params: Number[] = []
+            entity param_types: Text[] = []
+            entity seen: Text[] = []
+            loop each statement.many as parameter_index {
+                entity parameter = checker.arena.nodes[parameter_index]
+                entity parameter_type = systems_check_resolve_type(checker, parameter_index, parameter.s2)
+                collections.push(params, parameter_index)
+                collections.push(param_types, parameter_type)
+                when systems_check_has_text(seen, parameter.s1) {
+                    systems_check_error(checker, parameter_index, "MTX2007", "Parameter '" + parameter.s1 + "' is declared twice.", "")
+                }
+                collections.push(seen, parameter.s1)
+            }
+            entity return_type = "Void"
+            when statement.f1 { return_type = systems_check_resolve_type(checker, statement_index, statement.s2) }
+            entity task_index = collections.length(checker.tasks)
+            collections.push(checker.tasks, SystemsNativeTask(name, params, param_types, return_type, statement.a, 0, task_index))
+            checker.arena.nodes[statement_index].function_index = task_index
+        } elsewhen statement.kind == "IncludeStmt" or statement.kind == "StructureDecl" {
+            systems_check_unsupported(checker, statement_index, "include/structure")
+        } else {
+            collections.push(script, statement_index)
+        }
+    }
+    return script
+}
+
+task systems_check_has_text(values: Text[], wanted: Text) -> Boolean {
+    loop each values as value { when value == wanted { return true } }
+    return false
+}
+
+task systems_check_check(checker: SystemsCheck, root: Number) -> SystemsNativeAnalysis {
+    entity script_statements = systems_check_collect_tasks(checker, root)
+    entity index = 0
+    loop collections.length(checker.tasks) {
+        systems_check_check_task(checker, index)
+        index += 1
+    }
+    checker.return_type = "Void"
+    checker.is_script = true
+    checker.next_slot = 0
+    checker.max_slots = 0
+    checker.loop_depth = 0
+    checker.unsafe_depth = 0
+    checker.scope_depth = -1
+    systems_check_push_scope(checker)
+    loop each script_statements as statement { systems_check_statement(checker, statement) }
+    entity script_max_slots = checker.max_slots
+    systems_check_pop_scope(checker)
+    return SystemsNativeAnalysis(checker.tasks, SystemsNativeScript(script_statements, script_max_slots))
+}
+
+task systems_check_check_task(checker: SystemsCheck, task_index: Number) -> Void {
+    entity current_task = checker.tasks[task_index]
+    checker.return_type = current_task.return_type
+    checker.is_script = false
+    checker.next_slot = collections.length(current_task.params)
+    checker.max_slots = checker.next_slot
+    checker.loop_depth = 0
+    checker.unsafe_depth = 0
+    checker.scope_depth = -1
+    systems_check_push_scope(checker)
+    entity index = 0
+    loop each current_task.params as parameter_index {
+        entity parameter = checker.arena.nodes[parameter_index]
+        checker.arena.nodes[parameter_index].slot = index
+        collections.push(checker.symbols, SystemsNativeSymbol(parameter.s1, current_task.param_types[index], index, checker.scope_depth))
+        index += 1
+    }
+    systems_check_block_body(checker, current_task.body)
+    when current_task.return_type != "Void" and not systems_check_terminates(checker, current_task.body) {
+        systems_check_error(checker, current_task.body, "MTX2008", "Task '" + current_task.name + "' must return a " + current_task.return_type + " value on every path.", "Add a return statement, or return Void.")
+    }
+    checker.tasks[task_index].max_slots = checker.max_slots
+    systems_check_pop_scope(checker)
+}
+
+task systems_check_block_body(checker: SystemsCheck, block_index: Number) -> Void {
+    when block_index < 0 { return }
+    systems_check_push_scope(checker)
+    loop each checker.arena.nodes[block_index].many as statement {
+        systems_check_statement(checker, statement)
+    }
+    systems_check_pop_scope(checker)
+}
+
+task systems_check_statement(checker: SystemsCheck, node_index: Number) -> Void {
+    entity statement = checker.arena.nodes[node_index]
+    when statement.kind == "Block" { systems_check_block_body(checker, node_index) }
+    elsewhen statement.kind == "EntityDecl" { systems_check_entity(checker, node_index) }
+    elsewhen statement.kind == "Assignment" { systems_check_assignment(checker, node_index) }
+    elsewhen statement.kind == "DisplayStmt" {
+        entity ty = systems_check_expr(checker, statement.a)
+        checker.arena.nodes[node_index].ty_name = ty
+        when ty != "Number" and ty != "Boolean" and ty != "Text" {
+            systems_check_error(checker, node_index, "MTX2015", "display needs a Number, Boolean or text literal.", "")
+        } elsewhen ty == "Text" and checker.arena.nodes[statement.a].kind != "TextLiteral" {
+            systems_check_unsupported(checker, node_index, "Text variables")
+        }
+    }
+    elsewhen statement.kind == "WhenStmt" { systems_check_when(checker, node_index) }
+    elsewhen statement.kind == "LoopStmt" { systems_check_loop(checker, node_index) }
+    elsewhen statement.kind == "BreakStmt" or statement.kind == "ContinueStmt" {
+        when checker.loop_depth == 0 {
+            entity word = "break"
+            when statement.kind == "ContinueStmt" { word = "continue" }
+            systems_check_error(checker, node_index, "MTX2014", "'" + word + "' used outside a loop.", "Put it inside a loop.")
+        }
+    }
+    elsewhen statement.kind == "ReturnStmt" { systems_check_return(checker, node_index) }
+    elsewhen statement.kind == "UnsafeStmt" {
+        checker.unsafe_depth += 1
+        systems_check_block_body(checker, statement.a)
+        checker.unsafe_depth -= 1
+    }
+    elsewhen statement.kind == "ExpressionStmt" { entity ignored = systems_check_expr(checker, statement.a) }
+    elsewhen statement.kind == "TaskDecl" { systems_check_unsupported(checker, node_index, "nested task") }
+    elsewhen statement.kind == "FieldAssignment" or statement.kind == "IndexAssignment" { systems_check_unsupported(checker, node_index, "structure/list assignment") }
+    elsewhen statement.kind == "EachLoopStmt" or statement.kind == "IncludeStmt" or statement.kind == "StructureDecl" { systems_check_unsupported(checker, node_index, statement.kind) }
+    else { systems_check_unsupported(checker, node_index, statement.kind) }
+}
+
+task systems_check_entity(checker: SystemsCheck, node_index: Number) -> Void {
+    entity statement = checker.arena.nodes[node_index]
+    entity value_type = systems_check_expr(checker, statement.a)
+    entity ty = value_type
+    when statement.f1 {
+        ty = systems_check_resolve_type(checker, node_index, statement.s2)
+        when ty != value_type and value_type != "Error" {
+            systems_check_error(checker, node_index, "MTX2016", "Cannot store " + value_type + " in a " + ty + " entity.", "")
+        }
+    }
+    when ty == "Text" { systems_check_unsupported(checker, node_index, "Text entities"); ty = "Number" }
+    when ty == "Void" { systems_check_error(checker, node_index, "MTX2015", "A Void call cannot be stored in an entity.", ""); ty = "Number" }
+    checker.arena.nodes[node_index].slot = systems_check_declare(checker, node_index, statement.s1, ty)
+}
+
+task systems_check_assignment(checker: SystemsCheck, node_index: Number) -> Void {
+    entity statement = checker.arena.nodes[node_index]
+    entity symbol_index = systems_check_lookup(checker, node_index, statement.s1)
+    entity value_type = systems_check_expr(checker, statement.a)
+    when symbol_index < 0 { return }
+    checker.arena.nodes[node_index].slot = checker.symbols[symbol_index].slot
+    when statement.s2 != "=" {
+        when checker.symbols[symbol_index].ty != "Number" or value_type != "Number" {
+            systems_check_error(checker, node_index, "MTX5002", "Compound assignment is only available for Numbers.", "")
+        }
+        return
+    }
+    when checker.symbols[symbol_index].ty != value_type {
+        systems_check_error(checker, node_index, "MTX2016", "Cannot store " + value_type + " in '" + statement.s1 + "' (" + checker.symbols[symbol_index].ty + ").", "")
+    }
+}
+
+task systems_check_when(checker: SystemsCheck, node_index: Number) -> Void {
+    entity branches = checker.arena.nodes[node_index].many
+    when collections.length(branches) == 0 { systems_check_error(checker, node_index, "MTX5002", "Empty 'when' statement.", ""); return }
+    loop each branches as branch_index {
+        entity branch = checker.arena.nodes[branch_index]
+        when branch.a >= 0 {
+            entity ty = systems_check_expr(checker, branch.a)
+            when ty != "Boolean" { systems_check_error(checker, branch.a, "MTX2016", "'when' condition must be Boolean, got " + ty + ".", "") }
+        }
+        systems_check_block_body(checker, branch.b)
+    }
+}
+
+task systems_check_loop(checker: SystemsCheck, node_index: Number) -> Void {
+    entity statement = checker.arena.nodes[node_index]
+    when statement.a >= 0 {
+        entity ty = systems_check_expr(checker, statement.a)
+        when ty != "Number" { systems_check_error(checker, statement.a, "MTX2016", "Loop count must be a Number, got " + ty + ".", "") }
+        entity counter_slot = checker.next_slot
+        checker.next_slot += 1
+        when checker.next_slot > checker.max_slots { checker.max_slots = checker.next_slot }
+        checker.arena.nodes[node_index].counter_slot = counter_slot
+    }
+    checker.loop_depth += 1
+    systems_check_block_body(checker, statement.b)
+    checker.loop_depth -= 1
+}
+
+task systems_check_return(checker: SystemsCheck, node_index: Number) -> Void {
+    entity statement = checker.arena.nodes[node_index]
+    when checker.is_script { systems_check_error(checker, node_index, "MTX2014", "'return' cannot be used outside a task.", ""); return }
+    when statement.a < 0 {
+        when checker.return_type != "Void" { systems_check_error(checker, node_index, "MTX2016", "Task must return a " + checker.return_type + " value.", "") }
+        return
+    }
+    entity ty = systems_check_expr(checker, statement.a)
+    when checker.return_type == "Void" { systems_check_error(checker, node_index, "MTX2016", "A Void task cannot return a value.", "") }
+    elsewhen ty != checker.return_type { systems_check_error(checker, node_index, "MTX2016", "Task returns " + checker.return_type + ", got " + ty + ".", "") }
+}
+
+task systems_check_terminates(checker: SystemsCheck, node_index: Number) -> Boolean {
+    when node_index < 0 { return false }
+    entity node = checker.arena.nodes[node_index]
+    when node.kind == "ReturnStmt" { return true }
+    when node.kind == "Block" {
+        loop each node.many as statement { when systems_check_terminates(checker, statement) { return true } }
+    }
+    when node.kind == "WhenStmt" {
+        entity has_else = false
+        loop each node.many as branch_index {
+            when checker.arena.nodes[branch_index].a < 0 { has_else = true }
+            when not systems_check_terminates(checker, checker.arena.nodes[branch_index].b) { return false }
+        }
+        return has_else and collections.length(node.many) > 0
+    }
+    when node.kind == "UnsafeStmt" { return systems_check_terminates(checker, node.a) }
+    return false
+}
+
+task systems_check_expr(checker: SystemsCheck, node_index: Number) -> Text {
+    when node_index < 0 { return "Error" }
+    entity node = checker.arena.nodes[node_index]
+    when node.kind == "NumberLiteral" {
+        when node.f1 { systems_check_unsupported(checker, node_index, "Decimal"); return "Number" }
+        when checker.word_size == 4 and (node.n1 < -2147483648 or node.n1 > 2147483647) {
+            systems_check_error(checker, node_index, "MTX5002", "Native Numbers are 32-bit signed integers on this target; this literal is out of range.", "Keep values between -2147483648 and 2147483647.")
+        }
+        return "Number"
+    }
+    when node.kind == "BooleanLiteral" { return "Boolean" }
+    when node.kind == "TextLiteral" { return "Text" }
+    when node.kind == "Identifier" {
+        entity symbol_index = systems_check_lookup(checker, node_index, node.s1)
+        when symbol_index < 0 { return "Error" }
+        checker.arena.nodes[node_index].slot = checker.symbols[symbol_index].slot
+        return checker.symbols[symbol_index].ty
+    }
+    when node.kind == "Unary" {
+        entity ty = systems_check_expr(checker, node.a)
+        when node.s1 == "-" {
+            when ty != "Number" { systems_check_error(checker, node_index, "MTX2016", "Unary '-' needs a Number.", "") }
+            return "Number"
+        }
+        when node.s1 == "not" {
+            when ty != "Boolean" { systems_check_error(checker, node_index, "MTX2016", "'not' needs a Boolean.", "") }
+            return "Boolean"
+        }
+        systems_check_unsupported(checker, node_index, "unary '" + node.s1 + "'")
+        return "Number"
+    }
+    when node.kind == "Binary" { return systems_check_binary(checker, node_index) }
+    when node.kind == "Call" { return systems_check_call(checker, node_index) }
+    systems_check_unsupported(checker, node_index, node.kind)
+    return "Error"
+}
+
+task systems_check_binary(checker: SystemsCheck, node_index: Number) -> Text {
+    entity node = checker.arena.nodes[node_index]
+    entity left = systems_check_expr(checker, node.a)
+    entity right = systems_check_expr(checker, node.b)
+    entity op = node.s1
+    when op == "+" or op == "-" or op == "*" or op == "/" or op == "%" {
+        when left != "Number" or right != "Number" { systems_check_error(checker, node_index, "MTX2016", "Operator '" + op + "' needs two Numbers.", "") }
+        return "Number"
+    }
+    when op == "<" or op == "<=" or op == ">" or op == ">=" {
+        when left != right or (left != "Number" and left != "Pointer") { systems_check_error(checker, node_index, "MTX2016", "Operator '" + op + "' needs two Numbers or two Pointers.", "") }
+        return "Boolean"
+    }
+    when op == "==" or op == "!=" {
+        when left != right { systems_check_error(checker, node_index, "MTX2016", "Cannot compare " + left + " with " + right + ".", "") }
+        return "Boolean"
+    }
+    when op == "and" or op == "or" {
+        when left != "Boolean" or right != "Boolean" { systems_check_error(checker, node_index, "MTX2016", "Operator '" + op + "' needs two Booleans.", "") }
+        return "Boolean"
+    }
+    systems_check_unsupported(checker, node_index, "operator '" + op + "'")
+    return "Error"
+}
+
+task systems_check_call(checker: SystemsCheck, node_index: Number) -> Text {
+    entity call = checker.arena.nodes[node_index]
+    when call.f1 {
+        entity qualified = call.s1 + "." + call.s2
+        entity builtin_index = systems_check_builtin_index(qualified)
+        when builtin_index < 0 {
+            systems_check_error(checker, node_index, "MTX2002", "Unknown Systems builtin '" + qualified + "'.", "Available: io.inb, io.outb, memory.alloc, memory.free, memory.load, memory.load_byte, memory.store, memory.store_byte, memory.volatile_load, memory.volatile_store.")
+            return "Error"
+        }
+        when systems_check_builtin_unsafe(qualified) and checker.unsafe_depth == 0 {
+            systems_check_error(checker, node_index, "MTX5002", "'" + qualified + "' must be used inside an 'unsafe' block.", "Wrap memory and port access in 'unsafe { ... }'.")
+        }
+        systems_check_check_call_args(checker, node_index, "", builtin_index)
+        checker.arena.nodes[node_index].callee_kind = "native_builtin"
+        checker.arena.nodes[node_index].builtin_index = builtin_index
+        return systems_check_builtin_return(qualified)
+    }
+    entity task_index = systems_check_find_task(checker, call.s2)
+    when task_index < 0 {
+        systems_check_error(checker, node_index, "MTX2002", "Unknown task '" + call.s2 + "'.", "Declare the task before the script runs.")
+        return "Error"
+    }
+    systems_check_check_call_args(checker, node_index, call.s2, task_index)
+    checker.arena.nodes[node_index].callee_kind = "native_task"
+    checker.arena.nodes[node_index].function_index = checker.tasks[task_index].index
+    return checker.tasks[task_index].return_type
+}
+
+task systems_check_check_call_args(checker: SystemsCheck, call_index: Number, task_name: Text, index: Number) -> Void {
+    entity call = checker.arena.nodes[call_index]
+    entity expected_count = 0
+    when task_name == "" {
+        when index == 0 or index == 2 or index == 4 or index == 6 or index == 9 { expected_count = 1 }
+        elsewhen index == 1 { expected_count = 1 }
+        elsewhen index == 3 or index == 5 or index == 7 or index == 8 { expected_count = 2 }
+    } else {
+        expected_count = collections.length(checker.tasks[index].param_types)
+    }
+    when collections.length(call.many) != expected_count {
+        systems_check_error(checker, call_index, "MTX2016", "Expected " + core.to_text(expected_count) + " argument(s), got " + core.to_text(collections.length(call.many)) + ".", "")
+    }
+    entity count = collections.length(call.many)
+    when count > expected_count { count = expected_count }
+    entity position = 0
+    loop count {
+        entity arg_index = call.many[position]
+        entity expected_type = ""
+        when task_name == "" { expected_type = systems_check_builtin_type(index_name(index), position) }
+        else { expected_type = checker.tasks[index].param_types[position] }
+        entity actual = systems_check_expr(checker, arg_index)
+        when actual != expected_type and actual != "Error" {
+            systems_check_error(checker, arg_index, "MTX2016", "Argument " + core.to_text(position + 1) + " must be " + expected_type + ", got " + actual + ".", "")
+        }
+        position += 1
+    }
+}
+
+task index_name(index: Number) -> Text {
+    when index == 0 { return "memory.alloc" }
+    when index == 1 { return "memory.free" }
+    when index == 2 { return "memory.load" }
+    when index == 3 { return "memory.store" }
+    when index == 4 { return "memory.load_byte" }
+    when index == 5 { return "memory.store_byte" }
+    when index == 6 { return "memory.volatile_load" }
+    when index == 7 { return "memory.volatile_store" }
+    when index == 8 { return "io.outb" }
+    return "io.inb"
+}

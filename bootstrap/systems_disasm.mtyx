@@ -1,0 +1,352 @@
+# Disassembler for the x86 subset emitted by the Systems assembler.
+include collections
+include core
+include text
+include "systems_assembler.mtyx"
+
+structure SystemsDisasmRm {
+    ok: Boolean,
+    reg: Number,
+    rm: Number,
+    length: Number,
+    direct: Boolean,
+    absolute: Number,
+    operand: Text
+}
+
+structure SystemsDisasmInstruction {
+    offset: Number,
+    length: Number,
+    text: Text,
+    target: Number,
+    references: Number[],
+    known: Boolean
+}
+
+task systems_disasm_hex(value: Number, digits: Number) -> Text {
+    return "0x" + systems_disasm_digits(value, digits)
+}
+
+task systems_disasm_digits(value: Number, digits: Number) -> Text {
+    entity output = ""
+    entity shift = (digits - 1) * 4
+    loop digits {
+        entity digit = (value >> shift) & 15
+        when digit < 10 { output += text.from_code(48 + digit) }
+        else { output += text.from_code(55 + digit) }
+        shift -= 4
+    }
+    return output
+}
+
+task systems_disasm_hex_compact(value: Number) -> Text {
+    entity digits = 1
+    entity remaining = value
+    loop {
+        when remaining < 16 { break }
+        remaining = remaining >> 4
+        digits += 1
+    }
+    return systems_disasm_hex(value, digits)
+}
+
+task systems_disasm_reg(index: Number, wide: Boolean) -> Text {
+    entity names: Text[] = ["eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi"]
+    when wide { names = ["rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi"] }
+    return names[index]
+}
+
+task systems_disasm_reg8(index: Number) -> Text {
+    entity names: Text[] = ["al", "cl", "dl", "bl", "ah", "ch", "dh", "bh"]
+    return names[index]
+}
+
+task systems_disasm_condition(index: Number) -> Text {
+    entity names: Text[] = ["o", "no", "b", "ae", "e", "ne", "be", "a", "s", "ns", "p", "np", "l", "ge", "le", "g"]
+    return names[index & 15]
+}
+
+task systems_disasm_read(code: Number[], at: Number, size: Number) -> Number {
+    entity value = 0
+    entity index = 0
+    loop size {
+        value = value | (code[at + index] << (index * 8))
+        index += 1
+    }
+    return value
+}
+
+task systems_disasm_can_read(code: Number[], at: Number, size: Number) -> Boolean {
+    return at >= 0 and size >= 0 and at + size <= collections.length(code)
+}
+
+task systems_disasm_signed(value: Number, size: Number) -> Number {
+    entity sign = 1 << (size * 8 - 1)
+    when (value & sign) != 0 { return value - (1 << (size * 8)) }
+    return value
+}
+
+task systems_disasm_memory(base: Text, displacement: Number) -> Text {
+    when displacement == 0 { return "[" + base + "]" }
+    when displacement > 0 { return "[" + base + "+" + systems_disasm_hex_compact(displacement) + "]" }
+    return "[" + base + "-" + systems_disasm_hex_compact(0 - displacement) + "]"
+}
+
+task systems_disasm_modrm(code: Number[], at: Number, byte_sized: Boolean, wide: Boolean) -> SystemsDisasmRm {
+    when not systems_disasm_can_read(code, at, 1) { return SystemsDisasmRm(false, 0, 0, 0, false, -1, "") }
+    entity modrm = code[at]
+    entity mode = modrm >> 6
+    entity reg = (modrm >> 3) & 7
+    entity rm = modrm & 7
+    when mode == 3 {
+        entity operand = systems_disasm_reg(rm, wide)
+        when byte_sized { operand = systems_disasm_reg8(rm) }
+        return SystemsDisasmRm(true, reg, rm, 1, true, -1, operand)
+    }
+    when rm == 4 {
+        when not wide or mode != 0 or not systems_disasm_can_read(code, at, 6) {
+            return SystemsDisasmRm(false, 0, 0, 0, false, -1, "")
+        }
+        entity sib = code[at + 1]
+        when (sib & 7) != 5 or ((sib >> 3) & 7) != 4 {
+            return SystemsDisasmRm(false, 0, 0, 0, false, -1, "")
+        }
+        entity absolute = systems_disasm_read(code, at + 2, 4)
+        return SystemsDisasmRm(true, reg, rm, 6, false, absolute, "[" + systems_disasm_hex(absolute, 8) + "]")
+    }
+    when mode == 0 and rm == 5 {
+        when wide or not systems_disasm_can_read(code, at, 5) { return SystemsDisasmRm(false, 0, 0, 0, false, -1, "") }
+        entity absolute = systems_disasm_read(code, at + 1, 4)
+        return SystemsDisasmRm(true, reg, rm, 5, false, absolute, "[" + systems_disasm_hex(absolute, 8) + "]")
+    }
+    entity base = systems_disasm_reg(rm, wide)
+    when mode == 0 { return SystemsDisasmRm(true, reg, rm, 1, false, -1, "[" + base + "]") }
+    when mode == 1 {
+        when not systems_disasm_can_read(code, at, 2) { return SystemsDisasmRm(false, 0, 0, 0, false, -1, "") }
+        entity displacement = systems_disasm_signed(code[at + 1], 1)
+        return SystemsDisasmRm(true, reg, rm, 2, false, -1, systems_disasm_memory(base, displacement))
+    }
+    when not systems_disasm_can_read(code, at, 5) { return SystemsDisasmRm(false, 0, 0, 0, false, -1, "") }
+    entity displacement = systems_disasm_signed(systems_disasm_read(code, at + 1, 4), 4)
+    return SystemsDisasmRm(true, reg, rm, 5, false, -1, systems_disasm_memory(base, displacement))
+}
+
+task systems_disasm_row(offset: Number, length: Number, value: Text, target: Number, references: Number[]) -> SystemsDisasmInstruction {
+    return SystemsDisasmInstruction(offset, length, value, target, references, true)
+}
+
+task systems_disasm_fallback(code: Number[], offset: Number) -> SystemsDisasmInstruction {
+    return SystemsDisasmInstruction(offset, 1, "db " + systems_disasm_hex(code[offset], 2), -1, [], false)
+}
+
+task systems_disasm_decode_one(code: Number[], offset: Number, base: Number) -> SystemsDisasmInstruction {
+    entity count = collections.length(code)
+    when offset < 0 or offset >= count { return SystemsDisasmInstruction(offset, 0, "", -1, [], false) }
+    entity start = offset
+    entity wide = false
+    when code[offset] >= 64 and code[offset] <= 79 {
+        when code[offset] != 72 or offset + 1 >= count { return systems_disasm_fallback(code, offset) }
+        wide = true
+        offset += 1
+    }
+    entity opcode = code[offset]
+    entity registers: Text[] = ["eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi"]
+    when wide { registers = ["rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi"] }
+    when opcode == 102 {
+        when not wide and systems_disasm_can_read(code, offset, 4) and code[offset + 1] >= 184 and code[offset + 1] <= 191 {
+            entity reg16: Text[] = ["ax", "cx", "dx", "bx", "sp", "bp", "si", "di"]
+            entity immediate = systems_disasm_read(code, offset + 2, 2)
+            return systems_disasm_row(start, offset - start + 4, "mov " + reg16[code[offset + 1] - 184] + ", " + systems_disasm_hex(immediate, 4), -1, [])
+        }
+        return systems_disasm_fallback(code, start)
+    }
+    when opcode >= 80 and opcode <= 87 { return systems_disasm_row(start, offset - start + 1, "push " + registers[opcode - 80], -1, []) }
+    when opcode >= 88 and opcode <= 95 { return systems_disasm_row(start, offset - start + 1, "pop " + registers[opcode - 88], -1, []) }
+    when opcode >= 184 and opcode <= 191 {
+        entity size = 4
+        entity width = 8
+        when wide { size = 8; width = 16 }
+        when not systems_disasm_can_read(code, offset, size + 1) { return systems_disasm_fallback(code, start) }
+        entity immediate = systems_disasm_read(code, offset + 1, size)
+        return systems_disasm_row(start, offset - start + size + 1, "mov " + registers[opcode - 184] + ", " + systems_disasm_hex(immediate, width), -1, [immediate])
+    }
+    when opcode == 195 { return systems_disasm_row(start, offset - start + 1, "ret", -1, []) }
+    when opcode == 153 { entity mnemonic = "cdq"; when wide { mnemonic = "cqo" }; return systems_disasm_row(start, offset - start + 1, mnemonic, -1, []) }
+    when opcode == 250 { return systems_disasm_row(start, offset - start + 1, "cli", -1, []) }
+    when opcode == 244 { return systems_disasm_row(start, offset - start + 1, "hlt", -1, []) }
+    when opcode == 238 { return systems_disasm_row(start, offset - start + 1, "out dx, al", -1, []) }
+    when opcode == 236 { return systems_disasm_row(start, offset - start + 1, "in al, dx", -1, []) }
+    when opcode == 230 {
+        when not systems_disasm_can_read(code, offset, 2) { return systems_disasm_fallback(code, start) }
+        return systems_disasm_row(start, offset - start + 2, "out " + systems_disasm_hex(code[offset + 1], 2) + ", al", -1, [])
+    }
+    when opcode == 232 or opcode == 233 {
+        when not systems_disasm_can_read(code, offset, 5) { return systems_disasm_fallback(code, start) }
+        entity displacement = systems_disasm_signed(systems_disasm_read(code, offset + 1, 4), 4)
+        entity target = base + offset + 5 + displacement
+        entity mnemonic = "call"; when opcode == 233 { mnemonic = "jmp" }
+        return systems_disasm_row(start, offset - start + 5, mnemonic + " " + systems_disasm_hex(target, 8), target, [])
+    }
+    when opcode == 234 {
+        when not systems_disasm_can_read(code, offset, 7) { return systems_disasm_fallback(code, start) }
+        entity target = systems_disasm_read(code, offset + 1, 4)
+        entity selector = systems_disasm_read(code, offset + 5, 2)
+        return systems_disasm_row(start, offset - start + 7, "jmp far " + systems_disasm_hex(selector, 4) + ":" + systems_disasm_hex(target, 8), target, [])
+    }
+    when opcode == 15 { return systems_disasm_decode_two(code, start, offset, base, wide) }
+
+    entity mnemonic = ""
+    when opcode == 1 { mnemonic = "add" }
+    elsewhen opcode == 9 { mnemonic = "or" }
+    elsewhen opcode == 33 { mnemonic = "and" }
+    elsewhen opcode == 41 { mnemonic = "sub" }
+    elsewhen opcode == 49 { mnemonic = "xor" }
+    elsewhen opcode == 57 { mnemonic = "cmp" }
+    elsewhen opcode == 133 { mnemonic = "test" }
+    when text.length(mnemonic) > 0 {
+        entity operand = systems_disasm_modrm(code, offset + 1, false, wide)
+        when not operand.ok { return systems_disasm_fallback(code, start) }
+        entity references: Number[] = []
+        when operand.absolute >= 0 { collections.push(references, operand.absolute) }
+        return systems_disasm_row(start, offset - start + 1 + operand.length, mnemonic + " " + operand.operand + ", " + registers[operand.reg], -1, references)
+    }
+    when opcode == 129 {
+        entity operand = systems_disasm_modrm(code, offset + 1, false, wide)
+        when not operand.ok or not systems_disasm_can_read(code, offset + 2 + operand.length, 4) { return systems_disasm_fallback(code, start) }
+        entity group: Text[] = ["add", "or", "adc", "sbb", "and", "sub", "xor", "cmp"]
+        entity immediate = systems_disasm_read(code, offset + 1 + operand.length, 4)
+        entity width = 8; when wide { width = 16; when (immediate & 2147483648) != 0 { immediate = immediate - 4294967296 } }
+        entity references: Number[] = []; when operand.absolute >= 0 { collections.push(references, operand.absolute) }
+        return systems_disasm_row(start, offset - start + 1 + operand.length + 4, group[operand.reg] + " " + operand.operand + ", " + systems_disasm_hex(immediate, width), -1, references)
+    }
+    when opcode == 137 or opcode == 139 or opcode == 199 or opcode == 198 or opcode == 136 or opcode == 142 or opcode == 247 or opcode == 255 {
+        entity byte_sized = opcode == 198 or opcode == 136
+        entity operand = systems_disasm_modrm(code, offset + 1, byte_sized, wide)
+        when not operand.ok { return systems_disasm_fallback(code, start) }
+        entity references: Number[] = []; when operand.absolute >= 0 { collections.push(references, operand.absolute) }
+        entity value = ""
+        entity length = 1 + operand.length
+        when opcode == 137 { value = "mov " + operand.operand + ", " + registers[operand.reg] }
+        elsewhen opcode == 139 { value = "mov " + registers[operand.reg] + ", " + operand.operand }
+        elsewhen opcode == 136 { value = "mov " + operand.operand + ", " + systems_disasm_reg8(operand.reg) }
+        elsewhen opcode == 142 {
+            entity segments: Text[] = ["es", "cs", "ss", "ds", "fs", "gs"]
+            entity source = operand.operand; when operand.direct { entity words: Text[] = ["ax", "cx", "dx", "bx", "sp", "bp", "si", "di"]; source = words[operand.rm] }
+            value = "mov " + segments[operand.reg] + ", " + source
+        } elsewhen opcode == 247 or opcode == 255 {
+            entity groups: Text[] = ["test", "test", "not", "neg", "mul", "imul", "div", "idiv"]
+            when opcode == 247 { when operand.reg != 3 and operand.reg != 6 and operand.reg != 7 { return systems_disasm_fallback(code, start) }; value = groups[operand.reg] + " " + operand.operand }
+            else { when operand.reg > 1 { return systems_disasm_fallback(code, start) }; entity group: Text[] = ["inc", "dec"]; value = group[operand.reg] + " " + operand.operand }
+        } else {
+            when operand.reg != 0 { return systems_disasm_fallback(code, start) }
+            entity immediate_size = 4; when opcode == 198 { immediate_size = 1 }
+            when not systems_disasm_can_read(code, offset + 1 + operand.length, immediate_size) { return systems_disasm_fallback(code, start) }
+            entity immediate = systems_disasm_read(code, offset + 1 + operand.length, immediate_size)
+            length += immediate_size
+            when opcode == 198 { value = "mov " + operand.operand + ", " + systems_disasm_hex(immediate, 2) }
+            else {
+                when wide and not operand.direct { value = "mov qword " + operand.operand + ", " + systems_disasm_hex(systems_disasm_signed(immediate, 4), 16) }
+                else { entity width = 8; when wide { width = 16 }; value = "mov " + operand.operand + ", " + systems_disasm_hex(immediate, width) }
+                collections.push(references, immediate)
+            }
+        }
+        return systems_disasm_row(start, offset - start + length, value, -1, references)
+    }
+    return systems_disasm_fallback(code, start)
+}
+
+task systems_disasm_decode_two(code: Number[], start: Number, offset: Number, base: Number, wide: Boolean) -> SystemsDisasmInstruction {
+    when not systems_disasm_can_read(code, offset, 2) { return systems_disasm_fallback(code, start) }
+    entity opcode = code[offset + 1]
+    when opcode >= 128 and opcode <= 143 {
+        when wide or not systems_disasm_can_read(code, offset, 6) { return systems_disasm_fallback(code, start) }
+        entity displacement = systems_disasm_signed(systems_disasm_read(code, offset + 2, 4), 4)
+        entity target = base + offset + 6 + displacement
+        return systems_disasm_row(start, offset - start + 6, "j" + systems_disasm_condition(opcode) + " " + systems_disasm_hex(target, 8), target, [])
+    }
+    when opcode >= 144 and opcode <= 159 or opcode == 182 or opcode == 175 {
+        entity byte_sized = opcode >= 144 and opcode <= 159 or opcode == 182
+        entity operand = systems_disasm_modrm(code, offset + 2, byte_sized, wide)
+        when not operand.ok { return systems_disasm_fallback(code, start) }
+        entity value = ""
+        when opcode >= 144 and opcode <= 159 { value = "set" + systems_disasm_condition(opcode) + " " + operand.operand }
+        elsewhen opcode == 182 { value = "movzx " + systems_disasm_reg(operand.reg, wide) + ", " + operand.operand }
+        else { value = "imul " + systems_disasm_reg(operand.reg, wide) + ", " + operand.operand }
+        entity references: Number[] = []; when operand.absolute >= 0 { collections.push(references, operand.absolute) }
+        return systems_disasm_row(start, offset - start + 2 + operand.length, value, -1, references)
+    }
+    when opcode == 48 or opcode == 50 { entity mnemonic = "wrmsr"; when opcode == 50 { mnemonic = "rdmsr" }; return systems_disasm_row(start, offset - start + 2, mnemonic, -1, []) }
+    when opcode == 32 or opcode == 34 or opcode == 1 {
+        entity operand = systems_disasm_modrm(code, offset + 2, false, wide)
+        when not operand.ok { return systems_disasm_fallback(code, start) }
+        when opcode == 1 {
+            when operand.reg != 2 { return systems_disasm_fallback(code, start) }
+            entity references: Number[] = []; when operand.absolute >= 0 { collections.push(references, operand.absolute) }
+            return systems_disasm_row(start, offset - start + 2 + operand.length, "lgdt " + operand.operand, -1, references)
+        }
+        entity value = "mov " + systems_disasm_reg(operand.rm, wide) + ", cr" + core.to_text(operand.reg)
+        when opcode == 34 { value = "mov cr" + core.to_text(operand.reg) + ", " + systems_disasm_reg(operand.rm, wide) }
+        return systems_disasm_row(start, offset - start + 2 + operand.length, value, -1, [])
+    }
+    return systems_disasm_fallback(code, start)
+}
+
+task systems_disasm_decode(code: Number[], base: Number) -> SystemsDisasmInstruction[] {
+    entity result: SystemsDisasmInstruction[] = []
+    entity offset = 0
+    loop {
+        when offset >= collections.length(code) { break }
+        entity row = systems_disasm_decode_one(code, offset, base)
+        when row.length <= 0 { break }
+        collections.push(result, row)
+        offset += row.length
+    }
+    return result
+}
+
+task systems_disasm_pad(value: Text, width: Number) -> Text {
+    when text.length(value) >= width { return value }
+    return value + text.repeat(" ", width - text.length(value))
+}
+
+task systems_disasm_address(value: Number) -> Text {
+    return systems_disasm_hex(value, 8)
+}
+
+task systems_disasm_listing(instructions: SystemsDisasmInstruction[], code: Number[], base: Number, symbols: SystemsAsmSymbol[], header: Text[]) -> Text {
+    entity result: Text[] = []
+    loop each header as line { collections.push(result, line) }
+    when collections.length(header) > 0 { collections.push(result, "") }
+    loop each instructions as instruction {
+        entity address = base + instruction.offset
+        entity names: Text[] = []
+        loop each symbols as symbol {
+            when symbol.section == "code" and symbol.offset == address { collections.push(names, symbol.name) }
+        }
+        collections.sort_text(names)
+        loop each names as name { collections.push(result, name + ":") }
+        entity value = instruction.text
+        when instruction.target >= 0 {
+            entity target_names: Text[] = []
+            loop each symbols as symbol { when symbol.section == "code" and symbol.offset == instruction.target { collections.push(target_names, symbol.name) } }
+            collections.sort_text(target_names)
+            when collections.length(target_names) > 0 { value += " <" + collections.join(target_names, ", ") + ">" }
+        } else {
+            loop each instruction.references as reference {
+                entity matched: Text[] = []
+                loop each symbols as symbol { when symbol.section != "code" and symbol.offset == reference { collections.push(matched, symbol.name) } }
+                collections.sort_text(matched)
+                when collections.length(matched) > 0 { value += "  ; " + matched[0]; break }
+            }
+        }
+        entity raw = ""
+        entity byte_at = 0
+        loop instruction.length {
+            when text.length(raw) > 0 { raw += " " }
+            raw += systems_disasm_digits(code[instruction.offset + byte_at], 2)
+            byte_at += 1
+        }
+        collections.push(result, systems_disasm_address(address) + "  " + systems_disasm_pad(raw, 30) + " " + value)
+    }
+    return collections.join(result, "\n")
+}

@@ -1,0 +1,317 @@
+# The MutyX textual LLVM IR builder used by the bootstrapped native backend.
+#
+# The Python implementation remains the reference while parity tests cover
+# this builder, the typed lowering helpers, and the MutyX AST lowerer. Ordered
+# rows keep rendered output deterministic without dictionary/set semantics.
+include collections
+include core
+include text
+
+structure LlvmBlock {
+    label: Text,
+    lines: Text[],
+    terminated: Boolean,
+    error: Text
+}
+
+structure LlvmFunction {
+    name: Text,
+    return_type: Text,
+    parameters: Text[],
+    counter: Number[],
+    block_labels: Text[],
+    block_lines: Text[],
+    block_terminated: Boolean[],
+    current: Number[],
+    error: Text[]
+}
+
+structure LlvmModule {
+    source_name: Text,
+    triple: Text,
+    string_keys: Text[],
+    string_payloads: Text[],
+    string_lengths: Number[],
+    declarations: Text[],
+    declared_names: Text[],
+    functions: LlvmFunction[],
+    comments: Text[],
+    error: Text[],
+    error_line: Number[],
+    error_column: Number[],
+    error_suggestion: Text[]
+}
+
+task llvm_block_new(label: Text) -> LlvmBlock {
+    return LlvmBlock(label, [], false, "")
+}
+
+task llvm_block_emit(block: LlvmBlock, instruction: Text) -> LlvmBlock {
+    when block.terminated {
+        block.error = "instruction emitted after a terminator in block '" + block.label + "'"
+        return block
+    }
+    collections.push(block.lines, "  " + instruction)
+    return block
+}
+
+task llvm_block_comment(block: LlvmBlock, comment: Text) -> LlvmBlock {
+    when block.terminated {
+        block.error = "comment after a terminator in block '" + block.label + "'"
+        return block
+    }
+    collections.push(block.lines, "  ; " + comment)
+    return block
+}
+
+task llvm_block_terminate(block: LlvmBlock, instruction: Text) -> LlvmBlock {
+    when block.terminated {
+        block.error = "block '" + block.label + "' already has a terminator"
+        return block
+    }
+    collections.push(block.lines, "  " + instruction)
+    block.terminated = true
+    return block
+}
+
+task llvm_block_render(block: LlvmBlock) -> Text {
+    when collections.length(block.lines) == 0 {
+        return ""
+    }
+    return block.label + ":\n" + collections.join(block.lines, "\n")
+}
+
+task llvm_function_new(name: Text, return_type: Text, parameters: Text[]) -> LlvmFunction {
+    return LlvmFunction(name, return_type, parameters, [0], ["entry"], [""], [false], [0], [""])
+}
+
+task llvm_function_temp(function: LlvmFunction) -> Text {
+    entity counter = function.counter
+    counter[0] = counter[0] + 1
+    return "%t" + core.to_text(counter[0])
+}
+
+task llvm_function_new_block(function: LlvmFunction, hint: Text) -> Number {
+    entity counter = function.counter
+    counter[0] = counter[0] + 1
+    entity label = hint + core.to_text(counter[0])
+    collections.push(function.block_labels, label)
+    collections.push(function.block_lines, "")
+    collections.push(function.block_terminated, false)
+    return collections.length(function.block_labels) - 1
+}
+
+task llvm_function_ensure_block(function: LlvmFunction) {
+    when llvm_function_terminated(function) {
+        entity current = function.current
+        current[0] = llvm_function_new_block(function, "dead")
+    }
+}
+
+task llvm_function_emit(function: LlvmFunction, instruction: Text) {
+    entity current = function.current
+    entity at = current[0]
+    entity terminated = function.block_terminated
+    when terminated[at] {
+        entity errors = function.error
+        errors[0] = "instruction emitted after a terminator in block '" + function.block_labels[at] + "'"
+        return
+    }
+    entity rows = function.block_lines
+    when text.length(rows[at]) > 0 { rows[at] = rows[at] + "\n" }
+    rows[at] = rows[at] + "  " + instruction
+}
+
+task llvm_function_comment(function: LlvmFunction, comment: Text) {
+    entity current = function.current
+    entity at = current[0]
+    entity terminated = function.block_terminated
+    when terminated[at] {
+        entity errors = function.error
+        errors[0] = "comment after a terminator in block '" + function.block_labels[at] + "'"
+        return
+    }
+    entity rows = function.block_lines
+    when text.length(rows[at]) > 0 { rows[at] = rows[at] + "\n" }
+    rows[at] = rows[at] + "  ; " + comment
+}
+
+task llvm_function_terminate(function: LlvmFunction, instruction: Text) {
+    entity current = function.current
+    entity at = current[0]
+    entity terminated = function.block_terminated
+    when terminated[at] {
+        entity errors = function.error
+        errors[0] = "block '" + function.block_labels[at] + "' already has a terminator"
+        return
+    }
+    entity rows = function.block_lines
+    when text.length(rows[at]) > 0 { rows[at] = rows[at] + "\n" }
+    rows[at] = rows[at] + "  " + instruction
+    terminated[at] = true
+}
+
+task llvm_function_start(function: LlvmFunction, block: Number) {
+    when block < 0 or block >= collections.length(function.block_labels) {
+        entity errors = function.error
+        errors[0] = "unknown block index " + core.to_text(block)
+        return
+    }
+    entity current = function.current
+    current[0] = block
+}
+
+task llvm_function_terminated(function: LlvmFunction) -> Boolean {
+    return function.block_terminated[function.current[0]]
+}
+
+task llvm_function_render(function: LlvmFunction) -> Text {
+    when text.length(function.error[0]) > 0 { return "" }
+    entity rows: Text[] = []
+    entity params = collections.join(function.parameters, ", ")
+    collections.push(rows, "define " + function.return_type + " @" + function.name + "(" + params + ") {")
+    entity at = 0
+    loop each function.block_labels as label {
+        when text.length(function.block_lines[at]) == 0 {
+            entity errors = function.error
+            errors[0] = "block '" + label + "' has no instructions"
+            return ""
+        }
+        collections.push(rows, label + ":\n" + function.block_lines[at])
+        at += 1
+    }
+    collections.push(rows, "}")
+    return collections.join(rows, "\n")
+}
+
+task llvm_hex_byte(value: Number) -> Text {
+    entity digits = "0123456789ABCDEF"
+    return text.char_at(digits, (value >> 4) & 15) + text.char_at(digits, value & 15)
+}
+
+task llvm_escape_byte(value: Number) -> Text {
+    when value == 34 { return "\\22" }
+    when value == 92 { return "\\5C" }
+    when value >= 32 and value < 127 { return text.from_code(value) }
+    return "\\" + llvm_hex_byte(value)
+}
+
+structure LlvmEncodedText {
+    key: Text,
+    payload: Text,
+    byte_length: Number
+}
+
+task llvm_encode_text(value: Text) -> LlvmEncodedText {
+    entity key = ""
+    entity payload = ""
+    entity byte_length = 0
+    entity at = 0
+    loop {
+        when at >= text.length(value) { break }
+        entity code = text.code_at(value, at)
+        at += 1
+        when code == 0 {
+            key += llvm_escape_byte(192) + llvm_escape_byte(128)
+            payload += llvm_escape_byte(192) + llvm_escape_byte(128)
+            byte_length += 2
+        } elsewhen code < 128 {
+            key += llvm_escape_byte(code)
+            payload += llvm_escape_byte(code)
+            byte_length += 1
+        } elsewhen code < 2048 {
+            entity first = 192 | (code >> 6)
+            entity second = 128 | (code & 63)
+            key += llvm_escape_byte(first) + llvm_escape_byte(second)
+            payload += llvm_escape_byte(first) + llvm_escape_byte(second)
+            byte_length += 2
+        } elsewhen code < 65536 {
+            entity first = 224 | (code >> 12)
+            entity second = 128 | ((code >> 6) & 63)
+            entity third = 128 | (code & 63)
+            key += llvm_escape_byte(first) + llvm_escape_byte(second) + llvm_escape_byte(third)
+            payload += llvm_escape_byte(first) + llvm_escape_byte(second) + llvm_escape_byte(third)
+            byte_length += 3
+        } else {
+            entity first = 240 | (code >> 18)
+            entity second = 128 | ((code >> 12) & 63)
+            entity third = 128 | ((code >> 6) & 63)
+            entity fourth = 128 | (code & 63)
+            key += llvm_escape_byte(first) + llvm_escape_byte(second) + llvm_escape_byte(third) + llvm_escape_byte(fourth)
+            payload += llvm_escape_byte(first) + llvm_escape_byte(second) + llvm_escape_byte(third) + llvm_escape_byte(fourth)
+            byte_length += 4
+        }
+    }
+    return LlvmEncodedText(key, payload + "\\00", byte_length + 1)
+}
+
+task llvm_module_new(source_name: Text, triple: Text) -> LlvmModule {
+    return LlvmModule(source_name, triple, [], [], [], [], [], [], [], [""], [1], [1], [""])
+}
+
+task llvm_module_string_constant(module: LlvmModule, value: Text) -> Text {
+    entity encoded = llvm_encode_text(value)
+    entity at = 0
+    loop each module.string_keys as key {
+        when key == encoded.key { return "@.str" + core.to_text(at) }
+        at += 1
+    }
+    collections.push(module.string_keys, encoded.key)
+    collections.push(module.string_payloads, encoded.payload)
+    collections.push(module.string_lengths, encoded.byte_length)
+    return "@.str" + core.to_text(collections.length(module.string_keys) - 1)
+}
+
+task llvm_module_declare(module: LlvmModule, return_type: Text, name: Text, parameters: Text[]) {
+    loop each module.declared_names as existing {
+        when existing == name { return }
+    }
+    collections.push(module.declared_names, name)
+    collections.push(module.declarations, "declare " + return_type + " @" + name + "(" + collections.join(parameters, ", ") + ")")
+}
+
+task llvm_module_function(module: LlvmModule, name: Text, return_type: Text, parameters: Text[]) -> Number {
+    collections.push(module.functions, llvm_function_new(name, return_type, parameters))
+    return collections.length(module.functions) - 1
+}
+
+task llvm_module_render(module: LlvmModule) -> Text {
+    entity rows: Text[] = [
+        "; MutyX LLVM module for " + module.source_name,
+        "; Generated by the MutyX LLVM back end - do not edit by hand.",
+        "source_filename = \"" + module.source_name + "\"",
+        "target triple = \"" + module.triple + "\"",
+        ""
+    ]
+    loop each module.comments as comment { collections.push(rows, comment) }
+    when collections.length(module.comments) > 0 { collections.push(rows, "") }
+    entity at = 0
+    loop each module.string_payloads as payload {
+        entity name = "@.str" + core.to_text(at)
+        collections.push(rows, name + " = private unnamed_addr constant [" + core.to_text(module.string_lengths[at]) + " x i8] c\"" + payload + "\", align 1")
+        at += 1
+    }
+    when collections.length(module.string_payloads) > 0 { collections.push(rows, "") }
+    loop each module.declarations as declaration { collections.push(rows, declaration) }
+    when collections.length(module.declarations) > 0 { collections.push(rows, "") }
+    loop each module.functions as function {
+        when text.length(function.error[0]) > 0 {
+            entity errors = module.error
+            errors[0] = function.error[0]
+            return ""
+        }
+        entity rendered = llvm_function_render(function)
+        when text.length(rendered) == 0 {
+            entity errors = module.error
+            when text.length(function.error[0]) > 0 { errors[0] = function.error[0] }
+            else { errors[0] = "function '" + function.name + "' contains an empty block" }
+            return ""
+        }
+        collections.push(rows, rendered)
+        collections.push(rows, "")
+    }
+    entity result = collections.join(rows, "\n")
+    when text.length(result) == 0 { return "\n" }
+    when text.char_at(result, text.length(result) - 1) == "\n" { return result }
+    return result + "\n"
+}

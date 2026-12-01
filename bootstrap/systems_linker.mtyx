@@ -1,0 +1,189 @@
+# Static linker for the Systems x86 object format.
+include collections
+include core
+include "systems_assembler.mtyx"
+include "systems_elf.mtyx"
+
+structure SystemsLinkObject {
+    name: Text,
+    code: Number[],
+    data: Number[],
+    code_symbols: SystemsAsmSymbol[],
+    data_symbols: SystemsAsmSymbol[],
+    relocations: SystemsAsmRelocation[]
+}
+
+structure SystemsLinkResult {
+    ok: Boolean,
+    message: Text,
+    payload: Number[],
+    entry: Number,
+    code_size: Number,
+    symbols: SystemsAsmSymbol[]
+}
+
+task systems_link_align(value: Number, alignment: Number) -> Number {
+    return (value + alignment - 1) & (0 - alignment)
+}
+
+task systems_link_object_index(objects: SystemsLinkObject[], name: Text) -> Number {
+    entity index = 0
+    loop each objects as object {
+        when object.name == name { return index }
+        index += 1
+    }
+    return -1
+}
+
+task systems_link_symbol_index(symbols: SystemsAsmSymbol[], name: Text) -> Number {
+    entity index = 0
+    loop each symbols as symbol {
+        when symbol.name == name { return index }
+        index += 1
+    }
+    return -1
+}
+
+task systems_link_failure(message: Text) -> SystemsLinkResult {
+    return SystemsLinkResult(false, message, [], 0, 0, [])
+}
+
+task systems_link_objects(objects: SystemsLinkObject[], entry_symbol: Text) -> SystemsLinkResult {
+    entity object_count = collections.length(objects)
+    when object_count == 0 { return systems_link_failure("no objects to link") }
+    entity entry_owner = -1
+    loop each objects as object {
+        when collections.length(object.code) == 0 {
+            return systems_link_failure("object '" + object.name + "' has no code")
+        }
+    }
+    entity object_index = 0
+    loop each objects as object {
+        entity code_symbol_index = systems_link_symbol_index(object.code_symbols, entry_symbol)
+        when code_symbol_index >= 0 {
+            entry_owner = object_index
+            when object.code_symbols[code_symbol_index].offset != 0 {
+                return systems_link_failure("entry symbol '" + entry_symbol + "' must be at code offset 0")
+            }
+            break
+        }
+        object_index += 1
+    }
+    when entry_owner < 0 {
+        return systems_link_failure("no object defines entry symbol '" + entry_symbol + "'")
+    }
+
+    entity ordered: Number[] = [entry_owner]
+    object_index = 0
+    loop object_count {
+        when object_index != entry_owner { collections.push(ordered, object_index) }
+        object_index += 1
+    }
+    entity code_offsets: Number[] = []
+    entity data_offsets: Number[] = []
+    entity code_cursor = 0
+    entity data_cursor = 0
+    loop each ordered as original_index {
+        collections.push(code_offsets, code_cursor)
+        collections.push(data_offsets, data_cursor)
+        code_cursor = systems_link_align(code_cursor + collections.length(objects[original_index].code), 16)
+        data_cursor = systems_link_align(data_cursor + collections.length(objects[original_index].data), 8)
+    }
+    entity total_code = systems_link_align(code_cursor, 8)
+    entity total_data = data_cursor
+    entity symbols: SystemsAsmSymbol[] = []
+    entity position = 0
+    loop object_count {
+        entity original_index = ordered[position]
+        entity object = objects[original_index]
+        loop each object.code_symbols as symbol {
+            when systems_link_symbol_index(symbols, symbol.name) >= 0 {
+                return systems_link_failure("duplicate symbol '" + symbol.name + "'")
+            }
+            collections.push(symbols, SystemsAsmSymbol(symbol.name, 1048592 + code_offsets[position] + symbol.offset, "code"))
+        }
+        loop each object.data_symbols as symbol {
+            when systems_link_symbol_index(symbols, symbol.name) >= 0 {
+                return systems_link_failure("duplicate symbol '" + symbol.name + "'")
+            }
+            collections.push(symbols, SystemsAsmSymbol(symbol.name, 1048592 + total_code + data_offsets[position] + symbol.offset, "data"))
+        }
+        position += 1
+    }
+    entity heap_start = 1048592 + total_code + total_data
+    when heap_start > 2031616 {
+        return systems_link_failure("linked image data ends at 0x" + systems_elf_hex32(heap_start) + ", above the heap limit 0x001F0000")
+    }
+    collections.push(symbols, SystemsAsmSymbol("__heap_start", heap_start, "data"))
+    collections.push(symbols, SystemsAsmSymbol("__heap_end", 2031616, "data"))
+
+    entity payload: Number[] = []
+    loop total_code + total_data { collections.push(payload, 0) }
+    position = 0
+    loop object_count {
+        entity original_index = ordered[position]
+        entity object = objects[original_index]
+        entity code_at = code_offsets[position]
+        entity data_at = total_code + data_offsets[position]
+        entity index = 0
+        loop collections.length(object.code) {
+            payload[code_at + index] = object.code[index]
+            index += 1
+        }
+        index = 0
+        loop collections.length(object.data) {
+            payload[data_at + index] = object.data[index]
+            index += 1
+        }
+        position += 1
+    }
+
+    position = 0
+    loop object_count {
+        entity original_index = ordered[position]
+        entity object = objects[original_index]
+        entity code_at = code_offsets[position]
+        entity data_at = total_code + data_offsets[position]
+        loop each object.relocations as relocation {
+            entity symbol_index = systems_link_symbol_index(symbols, relocation.symbol)
+            when symbol_index < 0 {
+                return systems_link_failure("unresolved symbol '" + relocation.symbol + "' referenced by '" + object.name + "'")
+            }
+            entity target = symbols[symbol_index].offset + relocation.addend
+            entity patch_at = 0
+            entity section_base = 0
+            when relocation.section == "code" {
+                patch_at = code_at + relocation.offset
+                section_base = 1048592 + code_at
+            } elsewhen relocation.section == "data" {
+                patch_at = data_at + relocation.offset
+                section_base = 1048592 + data_at
+            } else {
+                return systems_link_failure("unknown section '" + relocation.section + "'")
+            }
+            entity value = target
+            when relocation.kind == "rel32" {
+                value = target - (section_base + relocation.offset + 4)
+                when value < -2147483648 or value > 2147483647 {
+                    return systems_link_failure("rel32 relocation value does not fit in 32 bits")
+                }
+            } elsewhen relocation.kind == "abs32" {
+                when value < 0 or value > 4294967295 {
+                    return systems_link_failure("abs32 relocation value does not fit in 32 bits")
+                }
+            } else {
+                return systems_link_failure("unknown relocation kind '" + relocation.kind + "'")
+            }
+            entity bits = value & 4294967295
+            payload[patch_at] = bits & 255
+            payload[patch_at + 1] = (bits >> 8) & 255
+            payload[patch_at + 2] = (bits >> 16) & 255
+            payload[patch_at + 3] = (bits >> 24) & 255
+        }
+        position += 1
+    }
+    entity entry_index = systems_link_symbol_index(symbols, entry_symbol)
+    entity entry = symbols[entry_index].offset
+    when entry != 1048592 { return systems_link_failure("entry point is not at the start of the code section") }
+    return SystemsLinkResult(true, "", payload, entry, total_code, symbols)
+}

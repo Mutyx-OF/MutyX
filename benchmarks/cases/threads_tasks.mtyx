@@ -1,0 +1,24 @@
+include threads
+
+# Four independent compute tasks, each 50 000 loop iterations.  This measures
+# task setup, isolated heaps and joining; CPython's GIL means the compute
+# itself interleaves rather than running in parallel.
+task work(n: Number) -> Number {
+    entity total = 0
+    entity i = 0
+    loop n {
+        total += i % 7
+        i += 1
+    }
+    return total
+}
+
+entity a = threads.spawn("work", [50000])
+entity b = threads.spawn("work", [50000])
+entity c = threads.spawn("work", [50000])
+entity d = threads.spawn("work", [50000])
+display threads.join_number(a)
+display threads.join_number(b)
+display threads.join_number(c)
+display threads.join_number(d)
+display threads.join_number(a) + threads.join_number(b)

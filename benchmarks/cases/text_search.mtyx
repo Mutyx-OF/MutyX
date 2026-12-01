@@ -1,0 +1,22 @@
+include text
+
+# Search predicates on a 10 000-character Text.
+entity s = ""
+loop 1000 {
+    s = s + "abcdefghij"
+}
+entity found = 0
+entity located = 0
+loop 5000 {
+    when text.contains(s, "zzz") {
+        found += 1
+    }
+    when text.index_of(s, "defgh") == 3 {
+        located += 1
+    }
+}
+display found
+display located
+display text.index_of(s, "zzz")
+display text.starts_with(s, "abc")
+display text.ends_with(s, "hij")

@@ -1,0 +1,11 @@
+# Lesson 6 - Your own modules
+# Run: python mutyx.py run learn/06_include.mtyx
+#
+# The path is relative to THIS file, not to the working directory.
+
+include "lib/stats.mtyx"
+
+entity s = stats_of([10, 20, 30, 40])
+display s.count      # 4
+display s.total      # 100.0
+display s.mean       # 25.0

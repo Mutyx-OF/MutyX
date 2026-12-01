@@ -1,0 +1,9 @@
+# 500 000 arithmetic loop iterations: interpreter baseline, no allocation.
+entity total = 0
+entity i = 0
+loop 500000 {
+    total += i % 7
+    i += 1
+}
+display total
+display i

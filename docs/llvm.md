@@ -1,20 +1,20 @@
-# The MutyX LLVM back end
+﻿# The MutyX LLVM back end
 
 MutyX Systems (the hand-written x86 encoder, linker and kernel entry) is
-**paused**. The language still needs real native output, so MutyX now has a
-second, independent native path built on LLVM:
+**paused**. The compiler also has a native LLVM path, and a native CLI has
+verified self-build and source/bytecode execution paths:
 
 ```
 .mtyx source
-   │  compiler/lexer.py, compiler/parser.py       (unchanged front end)
-   ▼
+   â”‚  compiler/lexer.py, compiler/parser.py       (unchanged front end)
+   â–¼
 annotated AST  (compiler/semantic.py, full type checking)
-   │  compiler/llvm/backend.py                    LLVM lowering
-   ▼
+   â”‚  compiler/llvm/backend.py                    LLVM lowering
+   â–¼
 LLVM IR text  (.ll)
-   │  compiler/llvm/toolchain.py + clang + lld
-   ▼
-native executable:  Windows PE32+  ·  Linux ELF  ·  FreeBSD ELF
+   â”‚  compiler/llvm/toolchain.py + clang + lld
+   â–¼
+native executable:  Windows PE32+  Â·  Linux ELF  Â·  FreeBSD ELF
 ```
 
 Managed mode is untouched: `mutyx build` still produces `.mtyxc` and `mutyx run`
@@ -51,6 +51,17 @@ Options:
 
 `llvm run` refuses to run a binary built for a different operating system; use
 `llvm build` and copy the file to that system.
+
+The same four LLVM actions are implemented in `bootstrap/cli.mtyx`. Its build
+and run commands use the MutyX IR/runtime/argument/discovery modules, while
+`system.run`, `system.run_until`, `filesystem.file_size`, and `filesystem.remove_file` are host
+capabilities supplied by managed mode. The native runtime now implements
+`system.run` too, including separate stdout/stderr capture and child exit
+status; `system.run_until` merges both streams, captures through a marker, and
+terminates on marker or timeout. The MutyX CLI's `llvm info` output is compared byte for byte with the
+Python CLI; its native build output and retained IR are checked against
+Python, and the resulting executable is run to verify output and exit-code
+behavior.
 
 ## Targets
 
@@ -100,29 +111,52 @@ Implemented natively, with the same type rules as managed mode:
 | Operators | `+ - * / %`, comparisons, `and`/`or` (short-circuit), `not`, unary `-`, bitwise `& \| ^ << >> ~` |
 | Control flow | `when`/`elsewhen`/`else`, counted and infinite `loop`, `break`, `continue` |
 | Tasks | parameters, return values, forward references, recursion |
-| Text | `+` concatenation, `==`/`!=`/`<`/`<=`/`>`/`>=`, `length`, `trim`, `slice`, `char_at`, `code_at`, `from_code`, `from_codes`, `starts_with`, `ends_with`, `contains`, `index_of`, printing |
+| Text | `+` concatenation, `==`/`!=`/`<`/`<=`/`>`/`>=`, Unicode code-point `length`, `trim`, `slice`, `char_at`, `code_at`, `starts_with`, `ends_with`, `contains`, `index_of`, printing, embedded U+0000 in literals/read/write |
 | Input | `core.read_line` - one line, CRLF stripped, `""` at end of input |
-| Lists | literals, indexing, element assignment, `loop each`, `collections.length`, `collections.push`, `display`/`core.to_text`; element types `Number`, `Decimal`, `Text`, `Boolean`, structures |
-| Structures | construction, field read, field assignment (including `+=`), nested access, parameters, returns, lists of structures. `display` of a structure is `MTX5002`. |
-| Files | `filesystem.exists`, `filesystem.read_bytes` (bytes as `Number[]`, `MTX4006` on failure, 5 MiB limit taken from `runtime/limits.py` so managed mode fails at the same size) |
+| Lists | literals, indexing, element assignment, `loop each`, `collections.length`, `clear`, `contains`, `index_of`, `is_empty`, `push`, `remove_at`, `insert`, `reverse`, `sort_numbers`, `sort_text`, `join`, `display`/`core.to_text`; membership/index lookup supports Number, Decimal, Text, Boolean and structure elements (Number/Decimal compare numerically with exact integer handling; structures use reference identity); element types `Number`, `Decimal`, Text, Boolean, structures |
+| Structures | construction, field read, field assignment (including `+=`), nested access, parameters, returns, lists of structures; `display` and `core.to_text` recursively format fields and lists of structures. |
+| Files | `filesystem.exists`, `filesystem.file_size`, `filesystem.remove_file`, `filesystem.read_bytes` (bytes as `Number[]`, `MTX4006` on failure, 5 MiB limit taken from `runtime/limits.py` so managed mode fails at the same size) |
 | Video | `system.blit(frame, width, height)`: ANSI truecolour cells, `0xRRGGBB` per pixel |
 | Cell frames | `system.blit_cells(codes, styles, width, height)`: 256-colour character cells written straight to stdout with no Text allocated. Every code point 1..0x10FFFF is encoded as UTF-8 in both modes |
 | Desktop windows | The eighteen `window` calls (`open`, `close`, `frameless`/`drag` for a borderless window,
 `opacity` for a translucent one, `fill`, `round`, `ring`, `line`, `text`, `text_width`, `text_height`, `present`, `event`, `mouse_x`, `mouse_y`, `closed`, `visible`) create a real Win32 window with a GDI back buffer, drawn with Segoe UI at the monitor's DPI, with antialiased rounded shapes. Windows targets only: Linux/FreeBSD binaries compile and panic with `MTX4006` at `window.open`. `--gui` links the desktop subsystem. The runtime is freestanding, so the Win32 and GDI entry points, `WNDCLASSA`/`MSG`/`BITMAPINFO` layouts and the window procedure are declared by hand, exactly like the console and socket layers |
 | Output | `display` for every supported type, `core.write` without a newline |
-| Builtins | `core.to_text`, `core.write`, `core.read_line`, `core.to_number`, `core.to_decimal`, `core.assert`, `core.gc`, `text.length`, `text.trim`, `text.slice`, `text.char_at`, `text.code_at`, `text.from_code`, `text.from_codes`, `text.starts_with`, `text.ends_with`, `text.contains`, `text.index_of`, `text.split`, `collections.length`, `collections.push`, `collections.join`, `math.abs`, `math.min`, `math.max`, `math.pi`, `math.floor`, `math.ceil`, `math.round`, `math.sqrt`, `time.millis`, `time.sleep`, `system.read_key`, `system.is_console`, `system.console_width`, `system.console_height`, `system.env`, `system.blit_cells`, `window.open`/`close`/`fill`/`round`/`ring`/`line`/`text`/`text_width`/`text_height`/`present`/`event`/`mouse_x`/`mouse_y`/`closed`/`visible`, `networking.listen`, `networking.listen_public`, `networking.port`, `networking.accept`, `networking.connect`, `networking.send`, `networking.recv`, `networking.address`, `networking.close` |
+| Builtins | `core.to_text`, `core.write`, `core.write_error`, `core.read_line`, `core.to_number`, `core.to_decimal`, `core.assert`, `core.gc`, `text.length`, `text.trim`, `text.slice`, `text.char_at`, `text.code_at`, `text.from_code`, `text.from_codes`, `text.starts_with`, `text.ends_with`, `text.contains`, `text.index_of`, `text.split`, `text.repeat`, `text.lower`, `text.upper`, `text.replace`, `collections.length`, `collections.clear`, `collections.contains`, `collections.index_of`, `collections.is_empty`, `collections.push`, `collections.sort_numbers`, `collections.sort_text`, `collections.remove_at`, `collections.insert`, `collections.reverse`, `collections.join`, `filesystem.exists`, `filesystem.is_directory`, `filesystem.basename`, `filesystem.join`, `filesystem.read_text`, `filesystem.read_bytes`, `filesystem.write_text`, `filesystem.write_bytes`, `filesystem.file_size`, `filesystem.remove_file`, `math.abs`, `math.min`, `math.max`, `math.pi`, `math.floor`, `math.ceil`, `math.round`, `math.float_bits`, `math.bits_float`, `math.sqrt`, `math.pow`, `random.seed`, `random.int`, `random.decimal`, `random.bool`, `time.now`, `time.millis`, `time.iso8601`, `time.sleep`, `system.args`, `system.run`, `system.run_until`, `system.process_stdout`, `system.process_stderr`, `system.process_started`, `system.exit`, `system.os`, `system.arch`, `system.runtime`, `system.read_key`, `system.is_console`, `system.stdout_is_console`, `system.console_width`, `system.console_height`, `system.env`, `system.blit`, `system.blit_cells`, `window.*`, `networking.*`, `threads.cpu_count` |
 
 Rejected with `MTX5002` (never silently mismatched with managed mode):
 
 * lists of lists;
-* `display` of a structure or of a list of structures (print the fields
-  instead - the native runtime carries no field names);
-* every standard-library function not listed above (`math.pow`,
-  `collections.sort_numbers`, `filesystem.write_text`, `random.*`,
-  `time.now`, `system.os`, ...).
+* any standard-library function not listed in the supported table above.
+
+Native thread-task lowering supports scalar, list, and structure arguments,
+including copied lists and nested structures. Dynamic task names can select
+tasks with different arities when their parameter types share a common prefix;
+the argument list must use the common type. Typed joins,
+`wait`, `done`, worker runtime-error propagation, and invalid-handle/type
+diagnostics are implemented. The LLVM lowerer recognizes all 129 registered
+builtin names. This count describes implemented lowering paths; it does not
+claim exact behavior for every edge case. Same-arity dynamic task sets may
+also use different parameter types: literal scalar arguments and homogeneous
+list variables are checked against the task selected at runtime, with a
+synchronous `MTX4011` diagnostic naming an incompatible task and argument.
+Other dynamic argument expressions for differing signatures remain unsupported.
 
 The message names the construct and lists the supported builtins. Managed mode
 (`mutyx run`) still supports the whole language.
+
+### Standalone managed-image compiler
+
+`bootstrap/standalone.mtyx` is a small entry point around the managed pipeline.
+It can be built with `mutyx llvm build bootstrap/standalone.mtyx`; the native
+executable then compiles `.mtyx` files and writes `.mtyxc` without starting
+Python. `tests/test_llvm_standalone_port.py` builds that executable, then has it
+compile `bootstrap/standalone.mtyx` itself. Its image matches
+`compiler.pipeline.compile_file` byte for byte and loads through `mutyx
+inspect`, so the source-to-bytecode compiler now has a verified standalone
+self-compilation path. The full CLI also builds through LLVM: native workers
+now marshal the `RunRequest` structure used by the VM's run path. Native
+`system.run` and `system.run_until` have managed/native status, output, marker,
+and timeout coverage in `tests/test_llvm_system_run_port.py`.
 
 ## Semantics that matter
 
@@ -134,9 +168,11 @@ The message names the construct and lists the supported builtins. Managed mode
   zero: `2.5 + 0.0` and `2.5 * 0.0` are ordinary arithmetic, exactly as in the
   VM. (Phase 16 lowered a zero guard in front of *every* `Decimal` operation,
   so `x + 0.0` panicked; fixed in Phase 17.)
-* **`%` on `Number`** is `srem` with an explicit `-1` case, because
-  `INT64_MIN % -1` faults on x86-64. MutyX (like Python) says the result is
-  `0`, so the back end branches there instead of letting the CPU trap.
+* **`%` on `Number` is floored**, matching the VM: the result takes the sign
+  of the divisor, so `7 % -3` is `-2` in both modes. LLVM's `srem` truncates,
+  so the back end adds the divisor when the remainder and divisor have
+  opposite signs. `x % -1` is folded to `0` because
+  `INT64_MIN % -1` faults on x86-64.
 * **Lists are reference values.** A literal allocates a header (`length`,
   `capacity`, element kind) plus an element block of `i64` slots, so
   `entity ys = xs` aliases and a task receives the same list. Growth replaces
@@ -157,7 +193,10 @@ The message names the construct and lists the supported builtins. Managed mode
   exactly where the managed checker allows it.
 * **Booleans short-circuit** through real branches and a `phi`, not by
   evaluating both sides.
-* **Text is immutable** and NUL-terminated; concatenation allocates.
+* **Text is immutable** and NUL-terminated; concatenation allocates. Internal
+  U+0000 uses modified UTF-8 (`C0 80`) so it survives C string operations;
+  Text output and file writes decode it back to a zero byte. Text indexing and
+  length count Unicode code points, matching managed mode.
 * **Structures are one arena block** of `i64` field slots in declaration
   order. The analyser already knows each field index, so access is a
   `getelementptr inbounds i64` plus `load`/`store` - no runtime call. A list of
@@ -166,10 +205,9 @@ The message names the construct and lists the supported builtins. Managed mode
   `<<`); `>>` is arithmetic. A shift count outside 0..63 branches to
   `MTX4011`, because LLVM treats an out-of-range shift as poison rather than an
   error.
-* **`text.from_code` takes 1..127 only** and `text.code_at` returns one of
-  those, in both modes. Native Text is UTF-8 bytes and managed Text counts code
-  points, so a code   above 127 would be a different value on each side (and code
-  0 would truncate the native string). Both raise `MTX4011` instead.
+* **`text.from_code` takes 1..127 only** in both modes. `text.code_at` returns
+  the full Unicode code point, and the internal `core._text_from_codes`
+  decoder supports all Unicode scalar values including U+0000.
 * **A game loop can be written natively**: `time.millis`/`time.sleep`
   (`QueryPerformanceCounter` anchored once to `GetSystemTimeAsFileTime`, so
   the value is Unix epoch milliseconds with sub-millisecond resolution, not
@@ -181,22 +219,25 @@ The message names the construct and lists the supported builtins. Managed mode
   `ReadConsoleInputA`, never blocking, `""` when stdin is not a console) and
   `system.env` (`GetEnvironmentVariableA`). Keys are lower-case names -
   `"w"`, `"left"`, `"escape"` - so a program never sees raw scan codes.
-  On the ELF targets `read_key` returns `""` and `env` returns `""`:
-  there is no console layer and no environment plumbed through `_start` yet.
+  On the ELF targets `read_key` returns `""` because there is no console
+  input layer. `system.env` reads the environment block captured from the
+  initial stack by `_start`.
 * **`Decimal` to `Number` is explicit**: `math.floor`, `math.ceil` and
   `math.round` now lower natively (`mutyx_floor`/`mutyx_ceil`/`mutyx_round`).
   `round` follows the VM, which is Python - halves go to the even neighbour,
   not away from zero - and a non-finite operand is `MTX4010` in both modes.
-* **Memory** comes from a static 64 MiB arena in the runtime. There is no
-  `free` and no collector, so Text, list and structure temporaries accumulate;
-  exhausting the arena prints `native arena exhausted` and exits 70. Both
-  numbers live in `runtime/limits.py`: 64 MiB of arena and a 5 MiB
+* **Memory** comes from a 2 GiB virtual arena reserved from the OS at runtime.
+  Windows commits pages as the bump allocator reaches them; Linux and FreeBSD
+  use demand-paged mappings. There is no `free` and no collector, so Text, list
+  and structure temporaries accumulate; exhausting the arena prints
+  `native arena exhausted` and exits 70. Both numbers live in
+  `runtime/limits.py`: 2 GiB of arena and a 5 MiB
   `filesystem.read_bytes` limit, because 5 MiB of bytes still owns ~40 MiB of
   `Number[]` elements plus ~16 MiB of growth buffers. The limit is checked, so
   a larger file fails with `MTX4006` instead of dying on the arena. A native
-  allocator/GC is future work and is *not* claimed.
+  collector remains future work and is *not* claimed.
 * **Decimal printing** uses six fractional digits with trailing zeros trimmed
-  (`2.5`, `4.0`), and switches to exponential form outside `1e-4 … 1e18`. The
+  (`2.5`, `4.0`), and switches to exponential form outside `1e-4 â€¦ 1e18`. The
   VM prints host `repr(float64)`; results agree for ordinary values and can
   differ in the last digits for long fractions, so
   `core.to_text(math.sqrt(2.0))` prints `1.414214` here and
@@ -213,7 +254,7 @@ The message names the construct and lists the supported builtins. Managed mode
 
 ## Generated code
 
-`mutyx llvm ir` shows the module. A slice of `examples/functions.mtyx`:
+`mutyx llvm ir` shows the module. A small two-argument function lowers to code like this:
 
 ```llvm
 define i64 @mutyx_task_1_multiply(i64 %p0, i64 %p1) {
@@ -252,43 +293,19 @@ Design notes:
   and type checker are the managed ones. Only lowering differs, so a program
   that type-checks for the VM lowers natively or is rejected with `MTX5002`.
 
-## The calculator, natively
+## Native runtime verification
 
-`examples/calculator.mtyx` is the project's non-trivial program: Text scanning,
-`when`/`elsewhen` chains, two nested loops, tasks with parameters and returns,
-Decimal arithmetic and error recovery. It needs the whole Text and input
-surface, so it is the practical proof that the subset is usable:
+The maintained native runtime tests live in `tests/test_llvm_args_port.py`.
+They build and execute Windows binaries, compare managed and native behavior
+for arguments, filesystem operations, Unicode and embedded NUL, collection
+operations, mixed Number/Decimal lookup, structure identity, time, random/math,
+stdout terminal detection and exit codes, and cross-build Unicode programs for
+Linux and FreeBSD.
 
-```bash
-python mutyx.py llvm build examples/calculator.mtyx -o build/calculator.exe
-python mutyx.py llvm build examples/calculator.mtyx --target linux   -o build/calculator-linux
-python mutyx.py llvm build examples/calculator.mtyx --target freebsd -o build/calculator-freebsd
-```
-
-```
-==================================
-       MUTYX CALCULATOR
-==================================
-calc> 2 + 3
-5
-calc> 10 / 4
-2.5
-calc> 2 + 3 * 4
-20
-calc> 1 + 0.0
-1
-calc> 1 / 0
-Error: division by zero.
-calc> abc + 1
-Error: 'abc' is not a number.
-calc> quit
-Goodbye.
-```
-
-The native executable prints the same bytes as `mutyx run` for the same input,
-except for the LF/CRLF difference above. `tests/test_llvm.py` builds it and
-feeds it a scripted session on every Windows run of the suite.
-
+`tests/test_llvm_standalone_port.py` builds the native standalone compiler and
+checks that it compiles its own bootstrap source to the same bytecode image as
+the Python compiler. That verifies standalone source-to-bytecode compilation;
+it does not establish Python-free execution of arbitrary `.mtyxc` files.
 ## Review pass (Phase 17)
 
 A fresh read of the Phase 16 back end found and fixed:
@@ -313,54 +330,14 @@ as equality.
 
 ## Verification status
 
-Verified on this machine (Windows, clang 22.1.7 + lld):
+The latest focused LLVM runtime suite ran on Windows with clang/lld: all 12
+`tests/test_llvm_args_port.py` tests passed, including native execution and
+Linux/FreeBSD cross-builds. The standalone self-compilation test also exists
+as a dedicated gate; its earlier run passed and took about 2.5 minutes.
 
-* Windows executables build and run; output matches managed mode for
-  `hello.mtyx`, recursion, Text concatenation, `Decimal` arithmetic,
-  comparisons, `text.length`, and Boolean display.
-* `MTX4001` (division by zero) and `MTX4003` (overflow) panic with exit code 1.
-* The **calculator example** builds natively and reproduces the managed output
-  for a scripted session (`2 + 3`, `10 / 4`, `7 % 4`, `abc`, `quit`), including
-  prompts, error messages and `Goodbye.`
-* `text.trim`, `text.slice`, `text.char_at`, `text.starts_with`,
-  `text.ends_with`, `text.contains` and `text.index_of` are exercised by that
-  executable, and `core.read_line` reads a pipe to end of input.
-* `build/calculator.exe` was also driven **interactively** in a real console
-  session (not a pipe): typing `2 + 3` returned `5` and `10 / 4` returned
-  `2.5` at the `calc> ` prompt, with the console echoing the typed line.
-* `examples/lists.mtyx` (literals, `xs[0] = 1`, `loop each`, `collections.push`,
-  `collections.length`, Text/Decimal/Boolean element kinds, list display and
-  `core.to_text`) produces byte-identical output natively and in managed mode.
-* Linux and FreeBSD cross builds produce valid static ELF64 x86-64 executables
-  (magic, class, `ET_EXEC`, machine `0x3E`), for the calculator too.
-* Bitwise operators, structures (including a field `+=`, a structure
-  parameter/return and a list of structures) and `examples/framebuffer.mtyx`
-  build and run natively with the expected output.
-* `examples/wad_info.mtyx` parses a synthesised PWAD in both modes and prints
-  the header identifier, lump count and every lump entry from the 16-byte
-  directory - the first real binary format read by a native MutyX executable.
-* `examples/doom_picture.mtyx` decodes a WAD's `PLAYPAL` into 256 colours and a
-  `patch_t` picture into palette indices, then draws it: managed and native
-  output are identical for a synthesised WAD, and a `test_llvm` case checks the
-  red/green/blue cells in the ANSI frame.
-* `examples/doom_map.mtyx` reads a map's `VERTEXES`/`THINGS`/`LINEDEFS`/`SECTORS`
-  into structures and prints its geometry; managed and native output are equal
-  and the automated case pins the exact block.
-* `text.from_code`, `text.code_at` and the `filesystem.read_bytes` limit are
-  checked in both modes and fail with the same `MTX4xxx` code; a WAD whose lump
-  name holds a byte above 127 (`BAD\xc8NAME`) is handled, not fatal.
-* 67 automated tests in `tests/test_llvm.py`, plus `tests/test_doom_port.py`
-  for the translated DOOM modules under `doom/`.
-* `doom/tables.mtyx` (16 385 table entries from `tables.c`) and
-  `doom/fixed.mtyx` (`m_fixed.c`) produce byte-identical output natively and in
-  managed mode.
-
-Not verified:
-
-* Linux and FreeBSD binaries were **not executed**: this machine has no
-  Linux/FreeBSD host, no user-mode emulator (QEMU here is the system emulator
-  only) and no kernel to boot them with. Only their ELF headers and structure
-  were checked.
-* No visual/terminal check of the FreeBSD binary's `.note` branding; it links
-  with lld for the FreeBSD triple but hardware boot is untested.
-* Native garbage collection and an arena-free allocator do not exist yet.
+Linux and FreeBSD executables are cross-built but were not executed on this
+Windows host. Native workers currently support scalar and primitive-list values,
+but structure transfer and worker error propagation remain incomplete. The
+runtime still uses a fixed-capacity 2 GiB arena without a garbage collector. Windows native
+output uses LF, while managed Python text output uses CRLF; tests account for
+that platform difference where they compare printed lines.

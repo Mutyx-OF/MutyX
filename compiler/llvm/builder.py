@@ -120,7 +120,10 @@ class Module:
 
     # -- symbols -------------------------------------------------------
     def string_constant(self, text: str) -> str:
-        data = text.encode("utf-8")
+        # The freestanding runtime stores Text as a C-compatible UTF-8 string.
+        # Modified UTF-8 keeps U+0000 inside that representation; text helpers
+        # decode C0 80 back to the original code point.
+        data = text.encode("utf-8").replace(b"\x00", b"\xC0\x80")
         existing = self._string_indices.get(data)
         if existing is not None:
             return existing
@@ -148,9 +151,9 @@ class Module:
         out: list[str] = []
         for byte in data:
             if byte == 0x22:
-                out.append('\\"')
+                out.append("\\22")
             elif byte == 0x5C:
-                out.append("\\\\")
+                out.append("\\5C")
             elif 0x20 <= byte < 0x7F:
                 out.append(chr(byte))
             else:

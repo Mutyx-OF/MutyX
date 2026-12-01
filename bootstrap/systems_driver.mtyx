@@ -1,0 +1,84 @@
+# MutyX-native source-to-ELF Systems compiler driver.
+include collections
+include core
+include "parser.mtyx"
+include "systems_checker.mtyx"
+include "systems_codegen.mtyx"
+include "systems_kernel.mtyx"
+include "systems_kernel64.mtyx"
+
+structure SystemsNativeCompilation {
+    ok: Boolean,
+    code: Number[],
+    data: Number[],
+    payload: Number[],
+    image: Number[],
+    entry: Number,
+    code_size: Number,
+    symbols: SystemsAsmSymbol[],
+    diagnostics: Diag[]
+}
+
+task systems_driver_failure(bag: Bag) -> SystemsNativeCompilation {
+    entity empty: Number[] = []
+    return SystemsNativeCompilation(false, empty, empty, empty, empty, 0, 0, [], bag.diagnostics)
+}
+
+task systems_driver_add_error(bag: Bag, code: Text, message: Text, suggestion: Text) -> Void {
+    bag_error(bag, code, message, 1, 1, suggestion, "COMPILER", "")
+}
+
+task systems_driver_has_non_ascii_display(arena: Arena) -> Boolean {
+    loop each arena.nodes as node {
+        when node.kind == "DisplayStmt" and node.a >= 0 and arena.nodes[node.a].kind == "TextLiteral" {
+            entity value = arena.nodes[node.a].s1
+            entity index = 0
+            loop text.length(value) {
+                when text.code_at(value, index) >= 128 { return true }
+                index += 1
+            }
+        }
+    }
+    return false
+}
+
+task systems_driver_compile(source: Text, file: Text, target: Text) -> SystemsNativeCompilation {
+    entity bag = bag_new(file, source)
+    entity lexed = lexer_tokenize(source)
+    entity parser = parser_new(lexed.tokens)
+    entity root = p_program(parser)
+    loop each lexed.errors as row { bag_add(bag, diag_from_row(row, file)) }
+    loop each parser.errors as row { bag_add(bag, diag_from_row(row, file)) }
+    when bag_has_errors(bag) { return systems_driver_failure(bag) }
+
+    when target != "i386" and target != "x86_64" {
+        systems_driver_add_error(bag, "MTX5003", "Unknown native target '" + target + "'.", "Use 'i386' or 'x86_64'.")
+        return systems_driver_failure(bag)
+    }
+    entity slot_size = 4
+    when target == "x86_64" { slot_size = 8 }
+    entity checker = systems_check_new(parser.arena, bag, slot_size)
+    entity analysis = systems_check_check(checker, root)
+    when bag_has_errors(bag) { return systems_driver_failure(bag) }
+
+    when systems_driver_has_non_ascii_display(parser.arena) {
+        systems_driver_add_error(bag, "MTX5003", "Native code generation failed: text literals must be ASCII in native Systems code", "")
+        return systems_driver_failure(bag)
+    }
+
+    entity program_object = systems_codegen_generate(checker, analysis, slot_size)
+    entity kernel = systems_kernel_build_object()
+    when target == "x86_64" { kernel = systems_kernel64_build_object() }
+    entity linked = systems_link_objects([kernel, program_object], "_start")
+    when not linked.ok {
+        systems_driver_add_error(bag, "MTX5003", "Native code generation failed: " + linked.message, "")
+        return systems_driver_failure(bag)
+    }
+    entity image = systems_elf_build_multiboot_image(linked.payload)
+    entity parsed = systems_elf_parse_multiboot_image(image)
+    when not parsed.ok {
+        systems_driver_add_error(bag, "MTX5003", "Native code generation failed: " + parsed.message, "")
+        return systems_driver_failure(bag)
+    }
+    return SystemsNativeCompilation(true, program_object.code, program_object.data, linked.payload, image, linked.entry, linked.code_size, linked.symbols, bag.diagnostics)
+}

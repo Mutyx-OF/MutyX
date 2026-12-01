@@ -1,0 +1,33 @@
+# Lesson 1 - Values, types and text
+# Run: python mutyx.py run learn/01_basics.mtyx
+
+include math
+include text
+
+entity name = "MutyX learner"      # Text
+entity year = 2026                 # Number  (signed 64-bit integer)
+entity ratio = 0.75                # Decimal (IEEE-754 double)
+entity ready = true                # Boolean
+
+display "Hello, " + name + "!"
+display year
+display ratio
+display ready
+
+# + concatenates Text, and both sides must already be Text.
+display "Name length: " + core.to_text(text.length(name))
+
+# / always produces a Decimal, even for two whole numbers.
+display 10 / 4                     # 2.5
+display math.floor(10 / 4)         # 2
+display 10 % 3                     # 1   (floored remainder)
+display -10 % 3                    # 2   (floored: the result follows the divisor)
+
+# Number widens to Decimal automatically; narrowing has to be explicit.
+entity price: Decimal = 12         # 12 -> 12.0
+display price * ratio              # 9.0
+
+# Conversions between Text and numbers are always explicit.
+display core.to_number("42") + 8    # 50
+display core.to_decimal("2.5") * 2  # 5.0
+display core.to_text(123) + "!"     # 123!

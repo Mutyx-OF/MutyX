@@ -1,0 +1,65 @@
+# ---------------------------------------------------------------------
+#  bootstrap/bytewrite.mtyx - load each .mtyxc image and write it back
+# ---------------------------------------------------------------------
+#  Reads the file list from MUTYX_BYTES_WRITE_FILES.  For every image:
+#
+#    "=== <path>"
+#    "ERR|<code>"                    the loader's or writer's first error, or
+#    "B|<offset>|<hex>"              64 bytes per row, the whole image
+#
+#  tests/test_bytecode_writer_port.py computes the same rows from Python's
+#  BytecodeProgram.from_bytes(...).to_bytes(), so one differing byte fails.
+# ---------------------------------------------------------------------
+
+include collections
+include core
+include filesystem
+include system
+include text
+
+include "bytecode.mtyx"
+
+task display_bytes(data: Number[]) {
+    entity total = collections.length(data)
+    entity offset = 0
+    loop {
+        when offset >= total {
+            break
+        }
+        entity end = offset + 64
+        when end > total {
+            end = total
+        }
+        entity line = ""
+        entity at = offset
+        loop {
+            when at >= end {
+                break
+            }
+            line = line + writer_hex_byte(data[at])
+            at += 1
+        }
+        display "B|" + core.to_text(offset) + "|" + line
+        offset = end
+    }
+}
+
+entity files = text.split(system.env("MUTYX_BYTES_WRITE_FILES"), "\n")
+loop each files as path {
+    when text.length(path) > 0 {
+        display "=== " + path
+        entity meta = json_parse("{}")
+        entity debug = json_parse("{}")
+        entity image = load_image(filesystem.read_bytes(path), meta, debug)
+        when not image.ok {
+            display "ERR|" + image.error
+        } else {
+            entity encoded = to_bytes(image, meta)
+            when encoded.ok {
+                display_bytes(encoded.bytes)
+            } else {
+                display "ERR|" + encoded.error
+            }
+        }
+    }
+}

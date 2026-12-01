@@ -1,0 +1,318 @@
+# ---------------------------------------------------------------------
+#  bootstrap/diagnostics.mtyx - the diagnostic model and block format
+# ---------------------------------------------------------------------
+#  Ports compiler/diagnostics.py.  A diagnostic renders as
+#
+#    MUTYX COMPILER ERROR
+#
+#    Code: MTX2004
+#    File: hello.mtyx
+#    Line: 8
+#    Column: 14
+#
+#    Problem:
+#    Cannot assign Text to Number.
+#
+#    Suggestion:
+#    Use a compatible Number expression.
+#
+#  and, when it belongs to the file being compiled and its line is short
+#  enough, the quoted source line and a caret under the column.
+#
+#  The ANSI colors are ported too, because the CLI's output is part of the
+#  format; the caller passes `color` explicitly (cli.py resolves the terminal
+#  itself).
+#
+#  Deliberately not ported - host or exception plumbing, not formatting:
+#    * ``color_enabled`` (isatty and NO_COLOR/MUTYX_NO_COLOR/MUTYX_FORCE_COLOR);
+#    * ``CompilerError`` and ``raise_if_errors``: the pipeline returns a Build
+#      instead of raising, so there is nothing to raise;
+#    * ``DiagnosticBag.extend``: used only by the include expander, which folds
+#      included-file diagnostics itself (see the limitation in pipeline.mtyx).
+#
+#  The error-code registry is not a table: as in the other ports, codes are
+#  string literals at the call site where Python uses a named constant.
+# ---------------------------------------------------------------------
+
+include collections
+include core
+include text
+
+structure Diag {
+    code: Text,
+    message: Text,
+    line: Number,
+    column: Number,
+    file: Text,
+    suggestion: Text,
+    severity: Text,
+    phase: Text,
+    note: Text
+}
+
+structure Bag {
+    file: Text,
+    source: Text,
+    diagnostics: Diag[]
+}
+
+#: ``DiagnosticBag.MAX_QUOTED_LINE``.
+#: A longer source line would bury the message it is meant to illustrate.
+task max_quoted_line() -> Number {
+    return 200
+}
+
+# -- colors ------------------------------------------------------------
+
+#: ESC + "[" + rest, so the style names stay readable.
+task ansi(rest: Text) -> Text {
+    return text.from_code(27) + "[" + rest
+}
+
+task style_bold() -> Text {
+    return ansi("1m")
+}
+
+task style_dim() -> Text {
+    return ansi("2m")
+}
+
+task style_red() -> Text {
+    return ansi("38;5;203m")
+}
+
+task style_purple() -> Text {
+    return ansi("38;5;141m")
+}
+
+task style_cyan() -> Text {
+    return ansi("38;5;51m")
+}
+
+task style_reset() -> Text {
+    return ansi("0m")
+}
+
+#: ``paint``: the styles are concatenated, then the reset closes them.
+task paint(value: Text, style: Text, color: Boolean) -> Text {
+    when not color {
+        return value
+    }
+    when text.length(style) == 0 {
+        return value
+    }
+    return style + value + style_reset()
+}
+
+# -- the diagnostic ----------------------------------------------------
+
+task diag_new(code: Text, message: Text, line: Number, column: Number, file: Text, suggestion: Text, note: Text) -> Diag {
+    return Diag(code, message, line, column, file, suggestion, "ERROR", "COMPILER", note)
+}
+
+task diag_header(diag: Diag) -> Text {
+    return "MUTYX " + diag.phase + " " + diag.severity
+}
+
+structure Quoted {
+    found: Boolean,
+    text: Text
+}
+
+task spaces_of(count: Number) -> Text {
+    entity out = ""
+    entity index = 0
+    loop count {
+        out = out + " "
+        index += 1
+    }
+    return out
+}
+
+#: ``DiagnosticBag._source_line``.  A line is quoted only when it exists and
+#: is at most MAX_QUOTED_LINE characters; ``found`` keeps an empty line
+#: distinct from "no line".  Splitting on "\n" (and trimming a CR before it)
+#: matches ``str.splitlines`` for every line ending a source file can have
+#: after Python's universal-newline read; a lone CR in an inline source would
+#: differ, which nothing in the pipeline produces.
+task source_line(source: Text, line: Number) -> Quoted {
+    when text.length(source) == 0 {
+        return Quoted(false, "")
+    }
+    entity rows = text.split(source, "\n")
+    entity count = collections.length(rows)
+    when text.ends_with(source, "\n") {
+        count = count - 1
+    }
+    when line < 1 or line > count {
+        return Quoted(false, "")
+    }
+    entity value = rows[line - 1]
+    when text.ends_with(value, "\r") {
+        value = text.slice(value, 0, text.length(value) - 1)
+    }
+    when text.length(value) > max_quoted_line() {
+        return Quoted(false, "")
+    }
+    return Quoted(true, value)
+}
+
+task diag_render(diag: Diag, quoted: Quoted, color: Boolean) -> Text {
+    entity title = style_purple()
+    when diag.severity == "ERROR" {
+        title = style_red()
+    }
+    entity lines: Text[] = []
+    collections.push(lines, paint(diag_header(diag), style_bold() + title, color))
+    collections.push(lines, "")
+    collections.push(lines, paint("Code: " + diag.code, style_cyan(), color))
+    when text.length(diag.file) > 0 {
+        collections.push(lines, paint("File: " + diag.file, style_cyan(), color))
+    }
+    collections.push(lines, paint("Line: " + core.to_text(diag.line), style_cyan(), color))
+    collections.push(lines, paint("Column: " + core.to_text(diag.column), style_cyan(), color))
+    collections.push(lines, "")
+    collections.push(lines, paint("Problem:", style_bold() + style_purple(), color))
+    collections.push(lines, diag.message)
+    when quoted.found {
+        collections.push(lines, "")
+        collections.push(lines, paint("  " + core.to_text(diag.line) + " | " + quoted.text, style_dim(), color))
+        entity offset = diag.column - 1
+        when offset < 0 {
+            offset = 0
+        }
+        collections.push(lines, paint(spaces_of(6 + offset) + "^", style_red() + style_bold(), color))
+    }
+    when text.length(diag.note) > 0 {
+        collections.push(lines, "")
+        collections.push(lines, paint("Note:", style_bold() + style_purple(), color))
+        collections.push(lines, diag.note)
+    }
+    when text.length(diag.suggestion) > 0 {
+        collections.push(lines, "")
+        collections.push(lines, paint("Suggestion:", style_bold() + style_purple(), color))
+        collections.push(lines, diag.suggestion)
+    }
+    return collections.join(lines, "\n")
+}
+
+# -- the bag -----------------------------------------------------------
+
+task bag_new(file: Text, source: Text) -> Bag {
+    entity diagnostics: Diag[] = []
+    return Bag(file, source, diagnostics)
+}
+
+task clamp(value: Number) -> Number {
+    when value < 1 {
+        return 1
+    }
+    return value
+}
+
+task bag_error(bag: Bag, code: Text, message: Text, line: Number, column: Number, suggestion: Text, phase: Text, note: Text) {
+    entity diag = Diag(code, message, clamp(line), clamp(column), bag.file, suggestion, "ERROR", phase, note)
+    collections.push(bag.diagnostics, diag)
+}
+
+task bag_warning(bag: Bag, code: Text, message: Text, line: Number, column: Number, suggestion: Text, phase: Text) {
+    entity diag = Diag(code, message, clamp(line), clamp(column), bag.file, suggestion, "WARNING", phase, "")
+    collections.push(bag.diagnostics, diag)
+}
+
+#: ``bag.diagnostics.append(diag)``: no file is filled in, unlike ``extend``
+#: (which the include expander ports itself; see the header).
+task bag_add(bag: Bag, diag: Diag) {
+    collections.push(bag.diagnostics, diag)
+}
+
+task bag_errors(bag: Bag) -> Diag[] {
+    entity out: Diag[] = []
+    loop each bag.diagnostics as diag {
+        when diag.severity == "ERROR" {
+            collections.push(out, diag)
+        }
+    }
+    return out
+}
+
+task bag_has_errors(bag: Bag) -> Boolean {
+    return collections.length(bag_errors(bag)) > 0
+}
+
+#: ``first_error``: index into ``bag.diagnostics``, or -1 when there is none.
+task bag_first_error(bag: Bag) -> Number {
+    entity index = 0
+    loop each bag.diagnostics as diag {
+        when diag.severity == "ERROR" {
+            return index
+        }
+        index += 1
+    }
+    return -1
+}
+
+#: ``DiagnosticBag._context_for``: an included file's diagnostic is not quoted
+#: against the including file's source.
+task context_for(bag: Bag, diag: Diag) -> Quoted {
+    when text.length(diag.file) > 0 and text.length(bag.file) > 0 and diag.file != bag.file {
+        return Quoted(false, "")
+    }
+    return source_line(bag.source, diag.line)
+}
+
+task render_list(diagnostics: Diag[], bag: Bag, color: Boolean) -> Text {
+    entity chunks: Text[] = []
+    loop each diagnostics as diag {
+        collections.push(chunks, diag_render(diag, context_for(bag, diag), color))
+    }
+    return collections.join(chunks, "\n\n")
+}
+
+task bag_render(bag: Bag, color: Boolean) -> Text {
+    return render_list(bag.diagnostics, bag, color)
+}
+
+task bag_render_errors(bag: Bag, color: Boolean) -> Text {
+    return render_list(bag_errors(bag), bag, color)
+}
+
+# -- the row format shared by the stage ports --------------------------
+
+#: ``code|line|column|message|suggestion`` -> a compiler-phase error in
+#: ``file``.  A message that itself contains '|' is reassembled; the
+#: suggestion is always the last field.
+task diag_from_row(row: Text, file: Text) -> Diag {
+    entity parts = text.split(row, "|")
+    entity count = collections.length(parts)
+    when count < 3 {
+        return Diag(row, "", 1, 1, file, "", "ERROR", "COMPILER", "")
+    }
+    entity message = ""
+    when count >= 4 {
+        message = parts[3]
+        entity cursor = 4
+        loop {
+            when cursor >= count - 1 {
+                break
+            }
+            message = message + "|" + parts[cursor]
+            cursor += 1
+        }
+    }
+    entity suggestion = ""
+    when count >= 5 {
+        suggestion = parts[count - 1]
+    }
+    return Diag(
+        parts[0],
+        message,
+        core.to_number(parts[1]),
+        core.to_number(parts[2]),
+        file,
+        suggestion,
+        "ERROR",
+        "COMPILER",
+        ""
+    )
+}

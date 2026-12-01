@@ -1,0 +1,54 @@
+# ---------------------------------------------------------------------
+#  bootstrap/astdump.mtyx - lex, parse and dump the syntax tree
+# ---------------------------------------------------------------------
+#  The differential harness (tests/test_parser_port.py) compares this output
+#  with the tree the Python parser builds for the same bytes.
+#
+#  Output per source:
+#    "=== <path>"
+#    one dump line for the Program node
+#    "ERR|CODE|line|column"    per lexical error
+#    "PERR|CODE|line|column"   per syntax error
+# ---------------------------------------------------------------------
+
+include collections
+include core
+include filesystem
+include system
+include text
+
+include "parser.mtyx"
+include "source.mtyx"
+
+task dump_source(label: Text, source: Text) {
+    display "=== " + label
+    entity lex = lexer_tokenize(source)
+    entity parser = parser_new(lex.tokens)
+    entity root = p_program(parser)
+    dump_tree(parser.arena, root)
+
+    loop each lex.errors as row {
+        entity parts = text.split(row, "|")
+        display "ERR|" + parts[0] + "|" + parts[1] + "|" + parts[2]
+    }
+    loop each parser.errors as row {
+        entity parts = text.split(row, "|")
+        display "PERR|" + parts[0] + "|" + parts[1] + "|" + parts[2]
+    }
+}
+
+task dump_file(path: Text) {
+    dump_source(path, read_source_file(path))
+}
+
+entity inline = system.env("MUTYX_AST_TEXT")
+when text.length(inline) > 0 {
+    dump_source("<inline>", inline)
+} else {
+    entity files = text.split(system.env("MUTYX_AST_FILES"), "\n")
+    loop each files as path {
+        when text.length(path) > 0 {
+            dump_file(path)
+        }
+    }
+}

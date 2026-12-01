@@ -1,0 +1,75 @@
+# ---------------------------------------------------------------------
+#  bootstrap/semdump.mtyx - declarations, types and modules after pass 1
+# ---------------------------------------------------------------------
+#  Output per source:
+#    "=== <path>"
+#    "STRUCT|name|field:Type,..."     in declaration order
+#    "TASK|index|name|p:Type,...|Return"
+#    "MODULE|name"
+#    "SERR|CODE|line|column"          pass-1 diagnostics
+# ---------------------------------------------------------------------
+
+include collections
+include core
+include filesystem
+include system
+include text
+
+include "includes.mtyx"
+include "semantic.mtyx"
+
+task dump_file(path: Text) {
+    display "=== " + path
+    entity source = filesystem.read_text(path)
+    entity arena = arena_new()
+    entity lex = lexer_tokenize(source)
+    entity parser = parser_new_in(arena, lex.tokens)
+    entity root = p_program(parser)
+    entity expander = expander_new(arena)
+    entity expanded = expand_file_includes(expander, root, path, path_dir(path))
+
+    entity analyzer = analyzer_new(arena)
+    analyze_pass1(analyzer, expanded)
+
+    loop each analyzer.structures as info {
+        entity fields = ""
+        entity index = 0
+        loop collections.length(info.fields) {
+            when index > 0 {
+                fields = fields + ","
+            }
+            fields = fields + info.fields[index].name + ":" + info.fields[index].ty.name
+            index += 1
+        }
+        display "STRUCT|" + info.name + "|" + fields
+    }
+
+    loop each analyzer.tasks as info {
+        entity params = ""
+        entity index = 0
+        loop collections.length(info.param_names) {
+            when index > 0 {
+                params = params + ","
+            }
+            params = params + info.param_names[index] + ":" + info.param_types[index].name
+            index += 1
+        }
+        display "TASK|" + core.to_text(info.function_index) + "|" + info.name + "|" + params + "|" + info.return_type.name
+    }
+
+    loop each analyzer.included as module {
+        display "MODULE|" + module
+    }
+
+    loop each analyzer.errors as row {
+        entity parts = text.split(row, "|")
+        display "SERR|" + parts[0] + "|" + parts[1] + "|" + parts[2]
+    }
+}
+
+entity files = text.split(system.env("MUTYX_SEM_FILES"), "\n")
+loop each files as path {
+    when text.length(path) > 0 {
+        dump_file(path)
+    }
+}

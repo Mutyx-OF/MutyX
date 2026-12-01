@@ -31,6 +31,10 @@ class Expression(Node):
 class NumberLiteral(Expression):
     value: int = 0
     is_decimal: bool = False
+    #: The literal exactly as written.  A Decimal's value is a host float,
+    #: which a MutyX implementation cannot reproduce; the spelling keeps the
+    #: constant pool deterministic for the bootstrap port.
+    raw: str = ""
 
 
 @dataclass(kw_only=True)

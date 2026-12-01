@@ -1,0 +1,116 @@
+# ---------------------------------------------------------------------
+#  bootstrap/typedump.mtyx - the whole operator/type matrix
+# ---------------------------------------------------------------------
+#  Prints one line per operator and type pair, and one per unary operator
+#  and type, so tests/test_typecheck_port.py can compare the port with
+#  SemanticAnalyzer._binary_type over every combination.
+#
+#      B|op|left|right|result
+#      U|op|operand|result
+#
+#  The type list and its order must match TYPES in the test.
+# ---------------------------------------------------------------------
+
+include collections
+include core
+include text
+
+include "typecheck.mtyx"
+
+task type_at(index: Number) -> Type {
+    when index == 0 {
+        return type_number()
+    } elsewhen index == 1 {
+        return type_decimal()
+    } elsewhen index == 2 {
+        return type_text()
+    } elsewhen index == 3 {
+        return type_boolean()
+    } elsewhen index == 4 {
+        return type_void()
+    } elsewhen index == 5 {
+        return type_any()
+    } elsewhen index == 6 {
+        return list_type(type_number())
+    } elsewhen index == 7 {
+        return list_type(type_text())
+    } elsewhen index == 8 {
+        return structure_type("P")
+    } elsewhen index == 9 {
+        return structure_type("Q")
+    }
+    return type_error()
+}
+
+task op_at(index: Number) -> Text {
+    when index == 0 {
+        return "+"
+    } elsewhen index == 1 {
+        return "-"
+    } elsewhen index == 2 {
+        return "*"
+    } elsewhen index == 3 {
+        return "/"
+    } elsewhen index == 4 {
+        return "%"
+    } elsewhen index == 5 {
+        return "=="
+    } elsewhen index == 6 {
+        return "!="
+    } elsewhen index == 7 {
+        return "<"
+    } elsewhen index == 8 {
+        return "<="
+    } elsewhen index == 9 {
+        return ">"
+    } elsewhen index == 10 {
+        return ">="
+    } elsewhen index == 11 {
+        return "&"
+    } elsewhen index == 12 {
+        return "|"
+    } elsewhen index == 13 {
+        return "^"
+    } elsewhen index == 14 {
+        return "<<"
+    } elsewhen index == 15 {
+        return ">>"
+    } elsewhen index == 16 {
+        return "and"
+    } elsewhen index == 17 {
+        return "or"
+    }
+    return "?"
+}
+
+entity op_index = 0
+loop 18 {
+    entity left_index = 0
+    loop 11 {
+        entity right_index = 0
+        loop 11 {
+            entity result = binary_type(op_at(op_index), type_at(left_index), type_at(right_index))
+            display "B|" + op_at(op_index) + "|" + type_at(left_index).name + "|" + type_at(right_index).name + "|" + result.name
+            right_index += 1
+        }
+        left_index += 1
+    }
+    op_index += 1
+}
+
+entity unary_index = 0
+loop 3 {
+    entity operand_index = 0
+    loop 11 {
+        entity unary_op = "-"
+        when unary_index == 1 {
+            unary_op = "not"
+        } elsewhen unary_index == 2 {
+            unary_op = "~"
+        }
+        entity result = unary_type(unary_op, type_at(operand_index))
+        display "U|" + unary_op + "|" + type_at(operand_index).name + "|" + result.name
+        operand_index += 1
+    }
+    unary_index += 1
+}

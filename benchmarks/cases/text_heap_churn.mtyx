@@ -1,0 +1,19 @@
+include text
+include collections
+
+# Heap churn with structures holding Text and a list: 20 000 short-lived
+# objects, enough to exercise list/structure GC together.
+structure Node {
+    label: Text,
+    values: Number[]
+}
+
+entity i = 0
+entity total = 0
+loop 20000 {
+    entity n = Node("node", [1, 2, 3])
+    collections.push(n.values, i)
+    total += text.length(n.label) + collections.length(n.values)
+    i += 1
+}
+display total

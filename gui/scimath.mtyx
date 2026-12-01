@@ -1,0 +1,679 @@
+# ---------------------------------------------------------------------
+#  GUI - scimath.mtyx: the scientific calculator's evaluator
+# ---------------------------------------------------------------------
+#  A complete expression evaluator written in MutyX: numbers, + - * / ^,
+#  parentheses, unary signs, postfix ! and %, constants pi/e, and the
+#  functions sin cos tan asin acos atan ln log sqrt exp abs.
+#
+#  There is no libm here.  sin/cos use range reduction and a Taylor series,
+#  atan uses the half-angle identity plus a series, ln uses range reduction
+#  and the atanh series, and exp uses repeated halving plus a series.  All of
+#  it is Decimal arithmetic, so it runs identically in managed mode and in a
+#  native build (only builtins the LLVM back end supports are used).
+#
+#  Grammar (recursive descent):
+#
+#      expression := term (("+"|"-") term)*
+#      term       := unary (("*"|"/") unary)*
+#      unary      := ("+"|"-") unary | power
+#      power      := postfix ("^" unary)?          # right associative
+#      postfix    := primary ("!"|"%")*
+#      primary    := number | "pi" | "e" | "(" expression ")"
+#                  | name "(" expression ")"
+#
+#  The parser is a structure because MutyX passes structures by reference:
+#  `pos` and `error` are the cursor and the first failure.
+#
+#  Run this file directly for its conformance table:
+#      python mutyx.py run gui/scimath.mtyx
+# ---------------------------------------------------------------------
+
+include core
+include math
+include text
+
+structure SciResult {
+    value: Decimal
+    error: Text
+}
+
+structure Parser {
+    source: Text
+    pos: Number
+    error: Text
+}
+
+# -- constants ----------------------------------------------------------
+
+task sci_pi() -> Decimal {
+    return math.pi()
+}
+
+task sci_e() -> Decimal {
+    return 2.718281828459045
+}
+
+task sci_ln2() -> Decimal {
+    return 0.6931471805599453
+}
+
+# -- small helpers ------------------------------------------------------
+
+task sci_abs(value: Decimal) -> Decimal {
+    when value < 0.0 {
+        return 0.0 - value
+    }
+    return value
+}
+
+task sci_is_digit(ch: Text) -> Boolean {
+    when text.length(ch) != 1 {
+        return false
+    }
+    entity code = text.code_at(ch, 0)
+    return code >= 48 and code <= 57
+}
+
+task sci_is_letter(ch: Text) -> Boolean {
+    when text.length(ch) != 1 {
+        return false
+    }
+    entity code = text.code_at(ch, 0)
+    return code >= 97 and code <= 122
+}
+
+#: Display form: integers without a decimal point, everything else with at
+#: most six fractional digits.  Very large and very small values keep the
+#: host's exponential form instead of overflowing an integer conversion.
+task sci_format(value: Decimal) -> Text {
+    when value != value {
+        return "NAN"
+    }
+    entity magnitude = sci_abs(value)
+    when magnitude != 0.0 and magnitude / 2.0 == magnitude {
+        return "OVERFLOW"
+    }
+    when magnitude != 0.0 and magnitude < 0.000000001 {
+        return core.to_text(value)
+    }
+    when magnitude >= 1000000000000.0 {
+        return core.to_text(value)
+    }
+    entity rounded = math.round(value * 1000000.0) / 1000000.0
+    entity whole = math.floor(rounded)
+    entity as_decimal: Decimal = whole
+    when as_decimal == rounded {
+        return core.to_text(whole)
+    }
+    return core.to_text(rounded)
+}
+
+# -- transcendental functions ------------------------------------------
+
+#: exp(x) = exp(x/256)^2 applied eight times; 20 series terms per stage.
+task sci_exp(x: Decimal) -> Decimal {
+    entity scaled = x / 256.0
+    entity term = 1.0
+    entity sum = 1.0
+    entity n = 1
+    loop 20 {
+        entity count: Decimal = n
+        term = term * scaled / count
+        sum = sum + term
+        n = n + 1
+    }
+    loop 8 {
+        sum = sum * sum
+    }
+    return sum
+}
+
+#: ln(x) for x > 0: reduce into (0.5, 2), then the atanh series.
+task sci_ln(x: Decimal) -> Decimal {
+    entity value = x
+    entity scale = 0
+    loop {
+        when value >= 2.0 {
+            value = value / 2.0
+            scale = scale + 1
+        } elsewhen value <= 0.5 {
+            value = value * 2.0
+            scale = scale - 1
+        } else {
+            break
+        }
+    }
+    entity t = (value - 1.0) / (value + 1.0)
+    entity square = t * t
+    entity term = t
+    entity sum = t
+    entity k = 3
+    loop 25 {
+        entity divisor: Decimal = k
+        term = term * square
+        sum = sum + term / divisor
+        k = k + 2
+    }
+    entity steps: Decimal = scale
+    return 2.0 * sum + steps * sci_ln2()
+}
+
+#: Bring an angle into [-pi, pi] before the series.
+task sci_reduce(angle: Decimal) -> Decimal {
+    entity value = angle
+    entity two_pi = sci_pi() * 2.0
+    loop {
+        when value > sci_pi() {
+            value = value - two_pi
+        } elsewhen value < 0.0 - sci_pi() {
+            value = value + two_pi
+        } else {
+            break
+        }
+    }
+    return value
+}
+
+task sci_sin(x: Decimal) -> Decimal {
+    entity angle = sci_reduce(x)
+    entity term = angle
+    entity sum = angle
+    # First correction is -x^3/3! = -x^3/(2*3), so the divisor starts at 2*3.
+    entity k = 2
+    loop 14 {
+        entity left: Decimal = k
+        entity right: Decimal = k + 1
+        term = 0.0 - term * angle * angle / (left * right)
+        sum = sum + term
+        k = k + 2
+    }
+    return sum
+}
+
+task sci_cos(x: Decimal) -> Decimal {
+    entity angle = sci_reduce(x)
+    entity term = 1.0
+    entity sum = 1.0
+    entity k = 1
+    loop 14 {
+        entity left: Decimal = k
+        entity right: Decimal = k + 1
+        term = 0.0 - term * angle * angle / (left * right)
+        sum = sum + term
+        k = k + 2
+    }
+    return sum
+}
+
+#: atan(x) = sign * (pi/2 if |x|>1 else 0 + 2^d * series(v)), where v has been
+#: halved d times with atan(v) = 2*atan(v / (1 + sqrt(1 + v*v))).
+task sci_atan(x: Decimal) -> Decimal {
+    entity value = x
+    entity sign = 1.0
+    when value < 0.0 {
+        sign = 0.0 - 1.0
+        value = 0.0 - value
+    }
+    entity offset = 0.0
+    when value > 1.0 {
+        offset = sci_pi() / 2.0
+        value = 1.0 / value
+    }
+    entity doublings = 0
+    loop 4 {
+        when value > 0.4 {
+            value = value / (1.0 + math.sqrt(1.0 + value * value))
+            doublings = doublings + 1
+        }
+    }
+    entity square = value * value
+    entity term = value
+    entity sum = value
+    entity k = 3
+    entity negative = true
+    loop 24 {
+        entity divisor: Decimal = k
+        term = term * square
+        when negative {
+            sum = sum - term / divisor
+        } else {
+            sum = sum + term / divisor
+        }
+        negative = not negative
+        k = k + 2
+    }
+    entity factor = 1.0
+    loop doublings {
+        factor = factor * 2.0
+    }
+    return sign * (offset + sum * factor)
+}
+
+task sci_asin(x: Decimal) -> Decimal {
+    entity value = x
+    when value > 1.0 {
+        value = 1.0
+    } elsewhen value < -1.0 {
+        value = 0.0 - 1.0
+    }
+    when value == 1.0 {
+        return sci_pi() / 2.0
+    }
+    when value == -1.0 {
+        return (0.0 - sci_pi()) / 2.0
+    }
+    return sci_atan(value / math.sqrt(1.0 - value * value))
+}
+
+task sci_acos(x: Decimal) -> Decimal {
+    return sci_pi() / 2.0 - sci_asin(x)
+}
+
+#: factorial for a whole Number-valued Decimal, 0..170.
+task sci_factorial(value: Decimal) -> SciResult {
+    when value < 0.0 {
+        return SciResult(0.0, "FACTORIAL NEEDS INTEGER")
+    }
+    entity whole = math.floor(value)
+    entity as_decimal: Decimal = whole
+    when as_decimal != value {
+        return SciResult(0.0, "FACTORIAL NEEDS INTEGER")
+    }
+    when whole > 170 {
+        return SciResult(0.0, "FACTORIAL TOO LARGE")
+    }
+    entity result = 1.0
+    entity i = 2
+    loop whole {
+        when i > whole {
+            break
+        }
+        entity factor: Decimal = i
+        result = result * factor
+        i = i + 1
+    }
+    return SciResult(result, "")
+}
+
+#: Integer exponents use repeated squaring (they may have a negative base);
+#: fractional exponents go through exp(y*ln(x)), so the base must be positive.
+task sci_power(base: Decimal, exponent: Decimal) -> SciResult {
+    entity whole = math.floor(exponent)
+    entity as_decimal: Decimal = whole
+    when as_decimal == exponent {
+        when base == 0.0 and exponent < 0.0 {
+            return SciResult(0.0, "DIVIDE BY ZERO")
+        }
+        entity result = 1.0
+        entity factor = base
+        entity power = whole
+        when power < 0 {
+            power = 0 - power
+        }
+        loop {
+            when power == 0 {
+                break
+            }
+            when power % 2 == 1 {
+                result = result * factor
+            }
+            factor = factor * factor
+            power = math.floor(power / 2.0)
+        }
+        when whole < 0 {
+            result = 1.0 / result
+        }
+        return SciResult(result, "")
+    }
+    when base <= 0.0 {
+        return SciResult(0.0, "DOMAIN ERROR")
+    }
+    return SciResult(sci_exp(exponent * sci_ln(base)), "")
+}
+
+#: Apply one named function, including the DEG/RAD conversion.
+task sci_apply(name: Text, value: Decimal, degrees: Boolean) -> SciResult {
+    when name == "sqrt" {
+        when value < 0.0 {
+            return SciResult(0.0, "SQRT OF NEGATIVE")
+        }
+        return SciResult(math.sqrt(value), "")
+    } elsewhen name == "ln" {
+        when value <= 0.0 {
+            return SciResult(0.0, "LOG NEEDS POSITIVE")
+        }
+        return SciResult(sci_ln(value), "")
+    } elsewhen name == "log" {
+        when value <= 0.0 {
+            return SciResult(0.0, "LOG NEEDS POSITIVE")
+        }
+        return SciResult(sci_ln(value) / sci_ln(10.0), "")
+    } elsewhen name == "exp" {
+        return SciResult(sci_exp(value), "")
+    } elsewhen name == "abs" {
+        return SciResult(sci_abs(value), "")
+    } elsewhen name == "sin" or name == "cos" or name == "tan" {
+        entity angle = value
+        when degrees {
+            angle = value * sci_pi() / 180.0
+        }
+        when name == "sin" {
+            return SciResult(sci_sin(angle), "")
+        }
+        when name == "cos" {
+            return SciResult(sci_cos(angle), "")
+        }
+        entity cosine = sci_cos(angle)
+        when cosine == 0.0 {
+            return SciResult(0.0, "TAN UNDEFINED")
+        }
+        return SciResult(sci_sin(angle) / cosine, "")
+    } elsewhen name == "asin" or name == "acos" or name == "atan" {
+        entity limited = value
+        when (name == "asin" or name == "acos") and (value > 1.0 or value < -1.0) {
+            return SciResult(0.0, "DOMAIN ERROR")
+        }
+        entity radians = 0.0
+        when name == "asin" {
+            radians = sci_asin(limited)
+        } elsewhen name == "acos" {
+            radians = sci_acos(limited)
+        } else {
+            radians = sci_atan(limited)
+        }
+        when degrees {
+            radians = radians * 180.0 / sci_pi()
+        }
+        return SciResult(radians, "")
+    }
+    return SciResult(0.0, "UNKNOWN FUNCTION")
+}
+
+# -- parser -------------------------------------------------------------
+
+task parser_new(source: Text) -> Parser {
+    return Parser(source, 0, "")
+}
+
+task parser_at_end(p: Parser) -> Boolean {
+    return p.pos >= text.length(p.source)
+}
+
+task parser_peek(p: Parser) -> Text {
+    when parser_at_end(p) {
+        return ""
+    }
+    return text.char_at(p.source, p.pos)
+}
+
+task parser_skip(p: Parser) {
+    loop {
+        when parser_peek(p) == " " {
+            p.pos = p.pos + 1
+        } else {
+            break
+        }
+    }
+    return
+}
+
+task parse_number(p: Parser) -> Decimal {
+    entity start = p.pos
+    entity seen_dot = false
+    loop {
+        entity ch = parser_peek(p)
+        when sci_is_digit(ch) {
+            p.pos = p.pos + 1
+        } elsewhen ch == "." and not seen_dot {
+            seen_dot = true
+            p.pos = p.pos + 1
+        } else {
+            break
+        }
+    }
+    entity digits = text.slice(p.source, start, p.pos)
+    when digits == "" or digits == "." {
+        p.error = "SYNTAX ERROR"
+        return 0.0
+    }
+    return core.to_decimal(digits)
+}
+
+task parse_name(p: Parser) -> Text {
+    entity start = p.pos
+    loop {
+        when sci_is_letter(parser_peek(p)) {
+            p.pos = p.pos + 1
+        } else {
+            break
+        }
+    }
+    return text.slice(p.source, start, p.pos)
+}
+
+task parse_expression(p: Parser, degrees: Boolean) -> Decimal {
+    entity value = parse_term(p, degrees)
+    loop {
+        when p.error != "" {
+            return 0.0
+        }
+        parser_skip(p)
+        entity ch = parser_peek(p)
+        when ch == "+" {
+            p.pos = p.pos + 1
+            value = value + parse_term(p, degrees)
+        } elsewhen ch == "-" {
+            p.pos = p.pos + 1
+            value = value - parse_term(p, degrees)
+        } else {
+            break
+        }
+    }
+    return value
+}
+
+task parse_term(p: Parser, degrees: Boolean) -> Decimal {
+    entity value = parse_unary(p, degrees)
+    loop {
+        when p.error != "" {
+            return 0.0
+        }
+        parser_skip(p)
+        entity ch = parser_peek(p)
+        when ch == "*" {
+            p.pos = p.pos + 1
+            value = value * parse_unary(p, degrees)
+        } elsewhen ch == "/" {
+            p.pos = p.pos + 1
+            entity divisor = parse_unary(p, degrees)
+            when p.error != "" {
+                return 0.0
+            }
+            when divisor == 0.0 {
+                p.error = "DIVIDE BY ZERO"
+                return 0.0
+            }
+            value = value / divisor
+        } else {
+            break
+        }
+    }
+    return value
+}
+
+task parse_unary(p: Parser, degrees: Boolean) -> Decimal {
+    parser_skip(p)
+    entity ch = parser_peek(p)
+    when ch == "-" {
+        p.pos = p.pos + 1
+        return 0.0 - parse_unary(p, degrees)
+    } elsewhen ch == "+" {
+        p.pos = p.pos + 1
+        return parse_unary(p, degrees)
+    }
+    return parse_power(p, degrees)
+}
+
+task parse_power(p: Parser, degrees: Boolean) -> Decimal {
+    entity base = parse_postfix(p, degrees)
+    when p.error != "" {
+        return 0.0
+    }
+    parser_skip(p)
+    when parser_peek(p) != "^" {
+        return base
+    }
+    p.pos = p.pos + 1
+    entity exponent = parse_unary(p, degrees)
+    when p.error != "" {
+        return 0.0
+    }
+    entity powered = sci_power(base, exponent)
+    when powered.error != "" {
+        p.error = powered.error
+        return 0.0
+    }
+    return powered.value
+}
+
+task parse_postfix(p: Parser, degrees: Boolean) -> Decimal {
+    entity value = parse_primary(p, degrees)
+    loop {
+        when p.error != "" {
+            return 0.0
+        }
+        parser_skip(p)
+        entity ch = parser_peek(p)
+        when ch == "!" {
+            p.pos = p.pos + 1
+            entity factorial = sci_factorial(value)
+            when factorial.error != "" {
+                p.error = factorial.error
+                return 0.0
+            }
+            value = factorial.value
+        } elsewhen ch == "%" {
+            p.pos = p.pos + 1
+            value = value / 100.0
+        } else {
+            break
+        }
+    }
+    return value
+}
+
+task parse_primary(p: Parser, degrees: Boolean) -> Decimal {
+    when p.error != "" {
+        return 0.0
+    }
+    parser_skip(p)
+    entity ch = parser_peek(p)
+    when ch == "" {
+        p.error = "UNEXPECTED END"
+        return 0.0
+    }
+    when ch == "(" {
+        p.pos = p.pos + 1
+        entity value = parse_expression(p, degrees)
+        parser_skip(p)
+        when parser_peek(p) != ")" {
+            p.error = "MISSING )"
+            return 0.0
+        }
+        p.pos = p.pos + 1
+        return value
+    }
+    when sci_is_digit(ch) or ch == "." {
+        return parse_number(p)
+    }
+    when sci_is_letter(ch) {
+        entity name = parse_name(p)
+        when name == "pi" {
+            return sci_pi()
+        }
+        when name == "e" {
+            return sci_e()
+        }
+        parser_skip(p)
+        when parser_peek(p) != "(" {
+            p.error = "MISSING ("
+            return 0.0
+        }
+        p.pos = p.pos + 1
+        entity argument = parse_expression(p, degrees)
+        parser_skip(p)
+        when parser_peek(p) != ")" {
+            p.error = "MISSING )"
+            return 0.0
+        }
+        p.pos = p.pos + 1
+        entity applied = sci_apply(name, argument, degrees)
+        when applied.error != "" {
+            p.error = applied.error
+            return 0.0
+        }
+        return applied.value
+    }
+    p.error = "SYNTAX ERROR"
+    return 0.0
+}
+
+# -- entry point --------------------------------------------------------
+
+task sci_evaluate(expression: Text, degrees: Boolean) -> SciResult {
+    when text.trim(expression) == "" {
+        return SciResult(0.0, "")
+    }
+    entity p = parser_new(expression)
+    entity value = parse_expression(p, degrees)
+    when p.error != "" {
+        return SciResult(0.0, p.error)
+    }
+    parser_skip(p)
+    when not parser_at_end(p) {
+        return SciResult(0.0, "SYNTAX ERROR")
+    }
+    when value != value {
+        return SciResult(0.0, "DOMAIN ERROR")
+    }
+    entity magnitude = sci_abs(value)
+    when magnitude != 0.0 and magnitude / 2.0 == magnitude {
+        return SciResult(0.0, "OVERFLOW")
+    }
+    return SciResult(value, "")
+}
+
+# -- conformance table (runs only when this file is compiled directly) ---
+
+task sci_check(expression: Text, degrees: Boolean, expected: Text) {
+    entity result = sci_evaluate(expression, degrees)
+    entity shown = "ERR " + result.error
+    when result.error == "" {
+        shown = sci_format(result.value)
+    }
+    display expression + " = " + shown + "   [" + expected + "]"
+    return
+}
+
+sci_check("2+3*4", false, "14")
+sci_check("(2+3)*4", false, "20")
+sci_check("2^10", false, "1024")
+sci_check("2^0.5", false, "1.414214")
+sci_check("-3^2", false, "-9")
+sci_check("sin(30)", true, "0.5")
+sci_check("cos(60)", true, "0.5")
+sci_check("tan(45)", true, "1")
+sci_check("sin(pi/2)", false, "1")
+sci_check("asin(0.5)", true, "30")
+sci_check("acos(0)", true, "90")
+sci_check("atan(1)", true, "45")
+sci_check("ln(e)", false, "1")
+sci_check("log(1000)", false, "3")
+sci_check("sqrt(2)^2", false, "2")
+sci_check("5!", false, "120")
+sci_check("50%", false, "0.5")
+sci_check("sqrt(-1)", false, "SQRT OF NEGATIVE")
+sci_check("1/0", false, "DIVIDE BY ZERO")
+sci_check("2+", false, "UNEXPECTED END")
+sci_check("2 3", false, "SYNTAX ERROR")
+sci_check("2^-2", false, "0.25")

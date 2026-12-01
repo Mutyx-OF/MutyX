@@ -1,0 +1,1834 @@
+# ---------------------------------------------------------------------
+#  bootstrap/bytecode.mtyx - the .mtyxc image reader, verifier and writer
+# ---------------------------------------------------------------------
+#  A port of the decoding half of compiler/bytecode.py:
+#
+#    * CRC-32 over the body (the same reflected IEEE polynomial as zlib);
+#    * the 40-byte header, magic, trailer, format and runtime versions;
+#    * the constant pool (i64, f64, Text, Boolean) and the function table;
+#    * the code, metadata and debug sections (the last two are JSON, read
+#      with bootstrap/json.mtyx);
+#    * instruction decoding from the single OPERAND_FORMATS table;
+#    * the verifier: entry, builtin and structure metadata, function ranges
+#      and overlap, constant/local/function/builtin references, display and
+#      conversion type codes, structure and field references, jump targets,
+#      the RET/HALT requirement and a full operand-stack depth analysis with
+#      underflow, max_stack and merge-consistency checks.
+#
+#  The port is *not* byte-oriented like the Python original: MutyX has no
+#  byte type, so a file is a Number[] of 0..255, and a u32 is a Number.
+#
+#  Text constants are carried as code points (Constant.codes), decoded from
+#  UTF-8 exactly as Python's `bytes.decode("utf-8")` does, so a constant may
+#  hold any character, including U+0000 and characters above ASCII.  Function
+#  names and the metadata/debug JSON sections still require ASCII: a MutyX
+#  Text cannot hold a non-ASCII character and the JSON reader builds Text.
+#  Every image the compiler produces for this repository has ASCII names and
+#  sections, and its Text constants are covered completely.
+#
+#  to_bytes (the writer) rebuilds the image from this model: header, constant
+#  pool, function table, code, canonical metadata/debug JSON, CRC-32 and
+#  trailer.  It refuses a fractional number in the metadata with MTX3013
+#  rather than approximating Python's float formatting.
+# ---------------------------------------------------------------------
+
+include collections
+include core
+include math
+include text
+
+include "builtins.mtyx"
+include "json.mtyx"
+
+# -- error codes (compiler/diagnostics.py) -----------------------------
+
+
+
+# -- data model --------------------------------------------------------
+
+structure Constant {
+    tag: Text,
+    number: Number,
+    #: The code points of a "text" constant; empty for the other tags.
+    codes: Number[],
+    flag: Boolean
+}
+
+structure FunctionInfo {
+    name: Text,
+    kind: Number,
+    params: Text[],
+    returns: Text,
+    offset: Number,
+    length: Number,
+    locals: Number,
+    stack: Number
+}
+
+structure StructLayout {
+    name: Text,
+    field_count: Number,
+    fields: Text[]
+}
+
+structure Instr {
+    offset: Number,
+    opcode: Number,
+    a: Number,
+    b: Number,
+    count: Number
+}
+
+structure Effect {
+    pops: Number,
+    pushes: Number
+}
+
+structure Image {
+    ok: Boolean,
+    error: Text,
+    constants: Constant[],
+    functions: FunctionInfo[],
+    code: Number[],
+    entry: Number,
+    metadata_root: Number,
+    debug_lines: Number[],
+    format_major: Number,
+    format_minor: Number,
+    runtime_major: Number,
+    runtime_minor: Number,
+    flags: Number,
+    metadata_size: Number,
+    debug_size: Number
+}
+
+structure BytesReader {
+    data: Number[],
+    position: Number,
+    end: Number,
+    ok: Boolean,
+    error: Text
+}
+
+# -- small helpers -----------------------------------------------------
+
+task empty_image() -> Image {
+    return Image(
+        true, "", [], [], [], 0, -1, [],
+        0, 0, 0, 0, 0, 0, 0
+    )
+}
+
+task image_fail(image: Image, code: Text) -> Image {
+    when image.ok {
+        image.ok = false
+        image.error = code
+    }
+    return image
+}
+
+task reader_fail(reader: BytesReader, code: Text) {
+    when reader.ok {
+        reader.ok = false
+        reader.error = code
+    }
+}
+
+task u32_of(reader: BytesReader) -> Number {
+    entity at = reader.position
+    return reader.data[at]
+        + reader.data[at + 1] * 256
+        + reader.data[at + 2] * 65536
+        + reader.data[at + 3] * 16777216
+}
+
+task u16_of(reader: BytesReader) -> Number {
+    entity at = reader.position
+    return reader.data[at] + reader.data[at + 1] * 256
+}
+
+task take(reader: BytesReader, size: Number, code: Text) -> Number[] {
+    entity out: Number[] = []
+    when size < 0 or reader.position + size > reader.end {
+        reader_fail(reader, code)
+        return out
+    }
+    loop size {
+        collections.push(out, reader.data[reader.position])
+        reader.position = reader.position + 1
+    }
+    return out
+}
+
+task read_u8(reader: BytesReader, code: Text) -> Number {
+    when reader.position + 1 > reader.end {
+        reader_fail(reader, code)
+        return 0
+    }
+    entity value = reader.data[reader.position]
+    reader.position = reader.position + 1
+    return value
+}
+
+task read_u16(reader: BytesReader, code: Text) -> Number {
+    when reader.position + 2 > reader.end {
+        reader_fail(reader, code)
+        return 0
+    }
+    entity value = u16_of(reader)
+    reader.position = reader.position + 2
+    return value
+}
+
+task read_u32(reader: BytesReader, code: Text) -> Number {
+    when reader.position + 4 > reader.end {
+        reader_fail(reader, code)
+        return 0
+    }
+    entity value = u32_of(reader)
+    reader.position = reader.position + 4
+    return value
+}
+
+task all_ascii(bytes: Number[]) -> Boolean {
+    # A MutyX Text is UTF-8 and NUL terminated, so code 0 cannot be stored;
+    # text.from_code already rejects it, this keeps the check ahead of the
+    # conversion so the image fails with a diagnostic instead of a crash.
+    loop each bytes as byte {
+        when byte < 1 or byte > 127 {
+            return false
+        }
+    }
+    return true
+}
+
+task ascii_text(bytes: Number[]) -> Text {
+    entity out = ""
+    loop each bytes as byte {
+        out = out + text.from_code(byte)
+    }
+    return out
+}
+
+#: ``bytes.decode("utf-8")``, strict, returning code points.
+#:
+#: A Text constant has to survive as a value the writer can re-encode, and a
+#: MutyX Text cannot hold a character above ASCII or U+0000, so the model
+#: keeps code points instead.  Overlong forms, surrogates, truncated
+#: sequences and values above U+10FFFF are rejected exactly as Python does.
+task utf8_codes(reader: BytesReader, bytes: Number[]) -> Number[] {
+    entity codes: Number[] = []
+    entity total = collections.length(bytes)
+    entity at = 0
+    loop {
+        when at >= total {
+            break
+        }
+        entity first = bytes[at]
+        when first < 128 {
+            collections.push(codes, first)
+            at = at + 1
+        } elsewhen first >= 194 and first <= 223 {
+            when at + 1 >= total {
+                reader_fail(reader, "MTX3013")
+                return codes
+            }
+            entity second = bytes[at + 1]
+            when second < 128 or second > 191 {
+                reader_fail(reader, "MTX3013")
+                return codes
+            }
+            collections.push(codes, (first & 31) * 64 + (second & 63))
+            at = at + 2
+        } elsewhen first >= 224 and first <= 239 {
+            when at + 2 >= total {
+                reader_fail(reader, "MTX3013")
+                return codes
+            }
+            entity second = bytes[at + 1]
+            entity third = bytes[at + 2]
+            when second < 128 or second > 191 or third < 128 or third > 191 {
+                reader_fail(reader, "MTX3013")
+                return codes
+            }
+            # E0 80..9F is an overlong form; ED A0..BF is a surrogate.
+            when first == 224 and second < 160 {
+                reader_fail(reader, "MTX3013")
+                return codes
+            }
+            when first == 237 and second >= 160 {
+                reader_fail(reader, "MTX3013")
+                return codes
+            }
+            collections.push(codes, (first & 15) * 4096 + (second & 63) * 64 + (third & 63))
+            at = at + 3
+        } elsewhen first >= 240 and first <= 244 {
+            when at + 3 >= total {
+                reader_fail(reader, "MTX3013")
+                return codes
+            }
+            entity second = bytes[at + 1]
+            entity third = bytes[at + 2]
+            entity fourth = bytes[at + 3]
+            when second < 128 or second > 191 {
+                reader_fail(reader, "MTX3013")
+                return codes
+            }
+            when third < 128 or third > 191 or fourth < 128 or fourth > 191 {
+                reader_fail(reader, "MTX3013")
+                return codes
+            }
+            # F0 80..8F is an overlong form; F4 90..BF is above U+10FFFF.
+            when first == 240 and second < 144 {
+                reader_fail(reader, "MTX3013")
+                return codes
+            }
+            when first == 244 and second > 143 {
+                reader_fail(reader, "MTX3013")
+                return codes
+            }
+            collections.push(
+                codes,
+                (first & 7) * 262144 + (second & 63) * 4096 + (third & 63) * 64 + (fourth & 63)
+            )
+            at = at + 4
+        } else {
+            reader_fail(reader, "MTX3013")
+            return codes
+        }
+    }
+    return codes
+}
+
+# -- CRC-32 ------------------------------------------------------------
+
+task crc_table() -> Number[] {
+    entity table: Number[] = []
+    loop 256 {
+        entity entry = collections.length(table)
+        loop 8 {
+            # '&' binds looser than '==', so the mask is parenthesised.
+            when (entry & 1) == 1 {
+                entry = 3988292384 ^ (entry >> 1)
+            } else {
+                entry = entry >> 1
+            }
+        }
+        collections.push(table, entry)
+    }
+    return table
+}
+
+task crc32(bytes: Number[], start: Number, end: Number) -> Number {
+    entity table = crc_table()
+    entity crc = 4294967295
+    entity at = start
+    loop {
+        when at >= end {
+            break
+        }
+        crc = table[(crc ^ bytes[at]) & 255] ^ (crc >> 8)
+        at = at + 1
+    }
+    return crc ^ 4294967295
+}
+
+# -- decoded scalars ---------------------------------------------------
+
+task signed_word(bytes: Number[]) -> Number {
+    entity top = bytes[7]
+    when top >= 128 {
+        top = top - 256
+    }
+    return bytes[0]
+        + bytes[1] * 256
+        + bytes[2] * 65536
+        + bytes[3] * 16777216
+        + bytes[4] * 4294967296
+        + bytes[5] * 1099511627776
+        + bytes[6] * 281474976710656
+        + top * 72057594037927936
+}
+
+task type_code_name(code: Number) -> Text {
+    when code == 1 { return "Number" }
+    when code == 2 { return "Decimal" }
+    when code == 3 { return "Text" }
+    when code == 4 { return "Boolean" }
+    when code == 5 { return "Void" }
+    when code == 6 { return "Any" }
+    when code == 7 { return "List" }
+    when code == 8 { return "Struct" }
+    return ""
+}
+
+task read_constant(reader: BytesReader) -> Constant {
+    entity tag = read_u8(reader, "MTX3004")
+    when not reader.ok {
+        return Constant("bad", 0, [], false)
+    }
+    when tag == 1 {
+        entity bytes = take(reader, 8, "MTX3011")
+        when not reader.ok {
+            return Constant("bad", 0, [], false)
+        }
+        return Constant("number", signed_word(bytes), [], false)
+    }
+    when tag == 2 {
+        entity bytes = take(reader, 8, "MTX3011")
+        when not reader.ok {
+            return Constant("bad", 0, [], false)
+        }
+        return Constant("decimal", signed_word(bytes), [], false)
+    }
+    when tag == 3 {
+        entity length = read_u32(reader, "MTX3011")
+        when not reader.ok {
+            return Constant("bad", 0, [], false)
+        }
+        entity bytes = take(reader, length, "MTX3011")
+        when not reader.ok {
+            return Constant("bad", 0, [], false)
+        }
+        entity codes = utf8_codes(reader, bytes)
+        when not reader.ok {
+            return Constant("bad", 0, [], false)
+        }
+        return Constant("text", 0, codes, false)
+    }
+    when tag == 4 {
+        entity flag = read_u8(reader, "MTX3004")
+        when not reader.ok {
+            return Constant("bad", 0, [], false)
+        }
+        when flag != 0 and flag != 1 {
+            reader_fail(reader, "MTX3004")
+            return Constant("bad", 0, [], false)
+        }
+        return Constant("bool", 0, [], flag == 1)
+    }
+    reader_fail(reader, "MTX3004")
+    return Constant("bad", 0, [], false)
+}
+
+task read_function(reader: BytesReader) -> FunctionInfo {
+    entity name_length = read_u16(reader, "MTX3011")
+    when not reader.ok {
+        return FunctionInfo("", 0, [], "", 0, 0, 0, 0)
+    }
+    entity raw = take(reader, name_length, "MTX3011")
+    when not reader.ok {
+        return FunctionInfo("", 0, [], "", 0, 0, 0, 0)
+    }
+    when not all_ascii(raw) {
+        reader_fail(reader, "MTX3009")
+        return FunctionInfo("", 0, [], "", 0, 0, 0, 0)
+    }
+    entity name = ascii_text(raw)
+    entity kind = read_u8(reader, "MTX3009")
+    entity arity = read_u16(reader, "MTX3011")
+    when not reader.ok {
+        return FunctionInfo("", 0, [], "", 0, 0, 0, 0)
+    }
+    entity params: Text[] = []
+    loop arity {
+        entity code = read_u8(reader, "MTX3013")
+        when not reader.ok {
+            return FunctionInfo(name, kind, [], "", 0, 0, 0, 0)
+        }
+        entity type_name = type_code_name(code)
+        when text.length(type_name) == 0 {
+            reader_fail(reader, "MTX3013")
+            return FunctionInfo(name, kind, [], "", 0, 0, 0, 0)
+        }
+        collections.push(params, type_name)
+    }
+    entity return_code = read_u8(reader, "MTX3013")
+    when not reader.ok {
+        return FunctionInfo(name, kind, [], "", 0, 0, 0, 0)
+    }
+    entity returns = type_code_name(return_code)
+    when text.length(returns) == 0 {
+        reader_fail(reader, "MTX3013")
+        return FunctionInfo(name, kind, [], "", 0, 0, 0, 0)
+    }
+    entity offset = read_u32(reader, "MTX3011")
+    entity length = read_u32(reader, "MTX3011")
+    entity locals = read_u16(reader, "MTX3011")
+    entity stack = read_u16(reader, "MTX3011")
+    when not reader.ok {
+        return FunctionInfo(name, kind, params, returns, 0, 0, 0, 0)
+    }
+    return FunctionInfo(name, kind, params, returns, offset, length, locals, stack)
+}
+
+# -- JSON section helpers ----------------------------------------------
+
+task copy_json(target: Json, source: Json) {
+    target.nodes = source.nodes
+    target.root = source.root
+    target.ok = source.ok
+    target.error = source.error
+    target.position = source.position
+}
+
+task json_member(document: Json, node: Number, key: Text) -> Number {
+    when node < 0 or node >= collections.length(document.nodes) {
+        return -1
+    }
+    when document.nodes[node].kind != "object" {
+        return -1
+    }
+    entity children = document.nodes[node].children
+    entity found = -1
+    entity pairs = math.floor(collections.length(children) / 2)
+    entity index = 0
+    loop pairs {
+        entity key_node = children[index * 2]
+        when document.nodes[key_node].text == key {
+            found = children[index * 2 + 1]
+        }
+        index += 1
+    }
+    return found
+}
+
+task json_array(document: Json, node: Number) -> Boolean {
+    when node < 0 or node >= collections.length(document.nodes) {
+        return false
+    }
+    return document.nodes[node].kind == "array"
+}
+
+task json_string(document: Json, node: Number) -> Boolean {
+    when node < 0 or node >= collections.length(document.nodes) {
+        return false
+    }
+    return document.nodes[node].kind == "string"
+}
+
+task json_number(document: Json, node: Number) -> Boolean {
+    when node < 0 or node >= collections.length(document.nodes) {
+        return false
+    }
+    return document.nodes[node].kind == "number"
+}
+
+# -- header and sections -----------------------------------------------
+
+task u16_at(data: Number[], at: Number) -> Number {
+    return data[at] + data[at + 1] * 256
+}
+
+task u32_at(data: Number[], at: Number) -> Number {
+    return data[at]
+        + data[at + 1] * 256
+        + data[at + 2] * 65536
+        + data[at + 3] * 16777216
+}
+
+task metadata_lines_empty() -> Number[] {
+    return []
+}
+
+task load_image(data: Number[], meta: Json, debug: Json) -> Image {
+    entity image = empty_image()
+    when collections.length(data) < 48 {
+        return image_fail(image, "MTX3011")
+    }
+    when data[0] != 77 or data[1] != 84 or data[2] != 88 or data[3] != 67 {
+        return image_fail(image, "MTX3002")
+    }
+    entity total = collections.length(data)
+    when data[total - 4] != 77
+        or data[total - 3] != 84
+        or data[total - 2] != 88
+        or data[total - 1] != 69 {
+        return image_fail(image, "MTX3011")
+    }
+    entity body_end = total - 8
+    entity stored = u32_at(data, body_end)
+    when crc32(data, 0, body_end) != stored {
+        return image_fail(image, "MTX3010")
+    }
+
+    image.format_major = u16_at(data, 4)
+    image.format_minor = u16_at(data, 6)
+    image.runtime_major = u16_at(data, 8)
+    image.runtime_minor = u16_at(data, 10)
+    image.flags = u32_at(data, 12)
+    entity constant_count = u32_at(data, 16)
+    entity function_count = u32_at(data, 20)
+    image.entry = u32_at(data, 24)
+    entity code_size = u32_at(data, 28)
+    entity metadata_size = u32_at(data, 32)
+    entity debug_size = u32_at(data, 36)
+    image.metadata_size = metadata_size
+    image.debug_size = debug_size
+
+    when image.format_major != 1 {
+        return image_fail(image, "MTX3003")
+    }
+    when image.runtime_major != 1 {
+        return image_fail(image, "MTX3003")
+    }
+
+    entity reader = BytesReader(data, 40, body_end, true, "")
+    loop constant_count {
+        when reader.ok {
+            collections.push(image.constants, read_constant(reader))
+        }
+    }
+    loop function_count {
+        when reader.ok {
+            collections.push(image.functions, read_function(reader))
+        }
+    }
+    when reader.ok {
+        image.code = take(reader, code_size, "MTX3011")
+    }
+    entity metadata_bytes = metadata_lines_empty()
+    entity debug_bytes = metadata_lines_empty()
+    when reader.ok {
+        metadata_bytes = take(reader, metadata_size, "MTX3011")
+    }
+    when reader.ok {
+        debug_bytes = take(reader, debug_size, "MTX3011")
+    }
+    when not reader.ok {
+        return image_fail(image, reader.error)
+    }
+    when reader.position != body_end {
+        return image_fail(image, "MTX3013")
+    }
+
+    when metadata_size > 0 {
+        when not all_ascii(metadata_bytes) {
+            return image_fail(image, "MTX3013")
+        }
+        entity parsed = json_parse(ascii_text(metadata_bytes))
+        when not parsed.ok {
+            return image_fail(image, "MTX3013")
+        }
+        when parsed.nodes[parsed.root].kind != "object" {
+            return image_fail(image, "MTX3013")
+        }
+        copy_json(meta, parsed)
+        image.metadata_root = parsed.root
+    }
+
+    when debug_size > 0 {
+        when not all_ascii(debug_bytes) {
+            return image_fail(image, "MTX3013")
+        }
+        entity parsed = json_parse(ascii_text(debug_bytes))
+        when not parsed.ok {
+            return image_fail(image, "MTX3013")
+        }
+        copy_json(debug, parsed)
+        entity lines = json_member(debug, debug.root, "lines")
+        when lines >= 0 {
+            when not json_array(debug, lines) {
+                return image_fail(image, "MTX3013")
+            }
+            loop each debug.nodes[lines].children as pair {
+                when not json_array(debug, pair) {
+                    return image_fail(image, "MTX3013")
+                }
+                entity items = debug.nodes[pair].children
+                when collections.length(items) != 2 {
+                    return image_fail(image, "MTX3013")
+                }
+                when not json_number(debug, items[0]) or not json_number(debug, items[1]) {
+                    return image_fail(image, "MTX3013")
+                }
+                collections.push(image.debug_lines, core.to_number(debug.nodes[items[0]].text))
+                collections.push(image.debug_lines, core.to_number(debug.nodes[items[1]].text))
+            }
+        }
+    }
+
+    restore_types(image, meta)
+    return validate_image(image, meta)
+}
+
+# -- metadata restoration ----------------------------------------------
+
+task restore_types(image: Image, meta: Json) {
+    entity signatures = json_member(meta, image.metadata_root, "functions")
+    when not json_array(meta, signatures) {
+        return
+    }
+    entity children = meta.nodes[signatures].children
+    when collections.length(children) != collections.length(image.functions) {
+        return
+    }
+    entity index = 0
+    loop each children as signature {
+        entity function = image.functions[index]
+        index += 1
+        when meta.nodes[signature].kind == "object" {
+            entity params = json_member(meta, signature, "params")
+            when json_array(meta, params) {
+                entity param_nodes = meta.nodes[params].children
+                entity matching = collections.length(param_nodes) == collections.length(function.params)
+                when matching {
+                    loop each param_nodes as param_node {
+                        when not json_string(meta, param_node) {
+                            matching = false
+                        }
+                    }
+                }
+                when matching {
+                    entity rebuilt: Text[] = []
+                    loop each param_nodes as param_node {
+                        collections.push(rebuilt, meta.nodes[param_node].text)
+                    }
+                    function.params = rebuilt
+                }
+            }
+            entity returns = json_member(meta, signature, "returns")
+            when json_string(meta, returns) and text.length(meta.nodes[returns].text) > 0 {
+                function.returns = meta.nodes[returns].text
+            }
+        }
+    }
+}
+
+# -- builtins and structures -------------------------------------------
+
+task spec_arity(spec: BuiltinSpec) -> Number {
+    when text.length(spec.params) == 0 {
+        return 0
+    }
+    return collections.length(text.split(spec.params, ";"))
+}
+
+task find_builtin(name: Text) -> BuiltinSpec {
+    entity table = builtin_specs()
+    loop each table as spec {
+        when spec.module + "." + spec.name == name {
+            return spec
+        }
+    }
+    return BuiltinSpec("", "", "", "")
+}
+
+task collect_builtins(image: Image, meta: Json) -> Text[] {
+    entity node = json_member(meta, image.metadata_root, "builtins")
+    entity names: Text[] = []
+    when node < 0 {
+        return names
+    }
+    when not json_array(meta, node) {
+        image_fail(image, "MTX3013")
+        return names
+    }
+    loop each meta.nodes[node].children as item {
+        when not json_string(meta, item) {
+            image_fail(image, "MTX3013")
+            return names
+        }
+        entity name = meta.nodes[item].text
+        when text.length(find_builtin(name).module) == 0 {
+            image_fail(image, "MTX3013")
+            return names
+        }
+        collections.push(names, name)
+    }
+    return names
+}
+
+task collect_structs(image: Image, meta: Json) -> StructLayout[] {
+    entity node = json_member(meta, image.metadata_root, "structs")
+    entity structs: StructLayout[] = []
+    when node < 0 {
+        return structs
+    }
+    when not json_array(meta, node) {
+        image_fail(image, "MTX3013")
+        return structs
+    }
+    loop each meta.nodes[node].children as entry {
+        when meta.nodes[entry].kind != "object" {
+            image_fail(image, "MTX3013")
+            return structs
+        }
+        entity name_node = json_member(meta, entry, "name")
+        entity fields_node = json_member(meta, entry, "fields")
+        when not json_string(meta, name_node) {
+            image_fail(image, "MTX3013")
+            return structs
+        }
+        when not json_array(meta, fields_node) {
+            image_fail(image, "MTX3013")
+            return structs
+        }
+        entity field_names: Text[] = []
+        loop each meta.nodes[fields_node].children as field {
+            when not json_array(meta, field) {
+                image_fail(image, "MTX3013")
+                return structs
+            }
+            entity items = meta.nodes[field].children
+            when collections.length(items) != 2 {
+                image_fail(image, "MTX3013")
+                return structs
+            }
+            when not json_string(meta, items[0]) or not json_string(meta, items[1]) {
+                image_fail(image, "MTX3013")
+                return structs
+            }
+            collections.push(field_names, meta.nodes[items[0]].text)
+        }
+        collections.push(structs, StructLayout(meta.nodes[name_node].text, collections.length(field_names), field_names))
+    }
+    return structs
+}
+
+task prime_type_name(name: Text) -> Boolean {
+    when name == "Number" or name == "Decimal" or name == "Text" {
+        return true
+    }
+    when name == "Boolean" or name == "Void" or name == "Any" {
+        return true
+    }
+    return name == "List" or name == "Struct"
+}
+
+task valid_type_name(name: Text, structs: StructLayout[]) -> Boolean {
+    when prime_type_name(name) {
+        return true
+    }
+    when text.ends_with(name, "[]") {
+        return true
+    }
+    loop each structs as layout {
+        when layout.name == name {
+            return true
+        }
+    }
+    return false
+}
+
+task max_field_count(structs: StructLayout[]) -> Number {
+    entity most = 0
+    loop each structs as layout {
+        when layout.field_count > most {
+            most = layout.field_count
+        }
+    }
+    return most
+}
+
+# -- instruction decoding ----------------------------------------------
+
+structure Bytecode {
+    offsets: Number[],
+    opcodes: Number[],
+    first: Number[],
+    second: Number[],
+    counts: Number[]
+}
+
+task operand_layout(opcode: Number) -> Text {
+    when opcode == 1 or opcode == 2 or opcode == 3 {
+        return "H"
+    }
+    when opcode == 112 or opcode == 113 {
+        return "H"
+    }
+    when opcode == 64 or opcode == 65 or opcode == 66 {
+        return "I"
+    }
+    when opcode == 80 or opcode == 81 {
+        return "HB"
+    }
+    when opcode == 96 or opcode == 97 or opcode == 114 or opcode == 115 {
+        return "B"
+    }
+    return ""
+}
+
+task known_opcode(opcode: Number) -> Boolean {
+    when opcode >= 0 and opcode <= 5 {
+        return true
+    }
+    when opcode >= 16 and opcode <= 27 {
+        return true
+    }
+    when opcode == 32 {
+        return true
+    }
+    when opcode >= 48 and opcode <= 53 {
+        return true
+    }
+    when opcode >= 64 and opcode <= 66 {
+        return true
+    }
+    when opcode >= 80 and opcode <= 83 {
+        return true
+    }
+    when opcode == 96 or opcode == 97 {
+        return true
+    }
+    when opcode >= 112 and opcode <= 118 {
+        return true
+    }
+    return false
+}
+
+task decode_code(image: Image, function: FunctionInfo) -> Bytecode {
+    entity block = Bytecode([], [], [], [], [])
+    entity position = function.offset
+    entity end = function.offset + function.length
+    loop {
+        when position >= end {
+            break
+        }
+        entity offset = position
+        entity opcode = image.code[position]
+        position = position + 1
+        when not known_opcode(opcode) {
+            image_fail(image, "MTX3005")
+            return block
+        }
+        entity layout = operand_layout(opcode)
+        entity count = 0
+        entity first = 0
+        entity second = 0
+        when layout == "H" {
+            when position + 2 > end {
+                image_fail(image, "MTX3011")
+                return block
+            }
+            first = image.code[position] + image.code[position + 1] * 256
+            position = position + 2
+            count = 1
+        }
+        when layout == "I" {
+            when position + 4 > end {
+                image_fail(image, "MTX3011")
+                return block
+            }
+            first = image.code[position]
+                + image.code[position + 1] * 256
+                + image.code[position + 2] * 65536
+                + image.code[position + 3] * 16777216
+            position = position + 4
+            count = 1
+        }
+        when layout == "B" {
+            when position + 1 > end {
+                image_fail(image, "MTX3011")
+                return block
+            }
+            first = image.code[position]
+            position = position + 1
+            count = 1
+        }
+        when layout == "HB" {
+            when position + 2 > end {
+                image_fail(image, "MTX3011")
+                return block
+            }
+            first = image.code[position] + image.code[position + 1] * 256
+            position = position + 2
+            when position + 1 > end {
+                image_fail(image, "MTX3011")
+                return block
+            }
+            second = image.code[position]
+            position = position + 1
+            count = 2
+        }
+        collections.push(block.offsets, offset)
+        collections.push(block.opcodes, opcode)
+        collections.push(block.first, first)
+        collections.push(block.second, second)
+        collections.push(block.counts, count)
+    }
+    return block
+}
+
+# -- stack effects -----------------------------------------------------
+
+task effect_static(opcode: Number) -> Effect {
+    when opcode == 0 {
+        return Effect(0, 0)
+    }
+    when opcode == 1 or opcode == 2 {
+        return Effect(0, 1)
+    }
+    when opcode == 3 or opcode == 4 {
+        return Effect(1, 0)
+    }
+    when opcode == 5 {
+        return Effect(1, 2)
+    }
+    when opcode >= 16 and opcode <= 20 {
+        return Effect(2, 1)
+    }
+    when opcode == 21 or opcode == 27 {
+        return Effect(1, 1)
+    }
+    when opcode >= 22 and opcode <= 26 {
+        return Effect(2, 1)
+    }
+    when opcode == 32 {
+        return Effect(1, 1)
+    }
+    when opcode >= 48 and opcode <= 53 {
+        return Effect(2, 1)
+    }
+    when opcode == 64 {
+        return Effect(0, 0)
+    }
+    when opcode == 65 or opcode == 66 {
+        return Effect(1, 0)
+    }
+    when opcode == 82 or opcode == 83 {
+        return Effect(0, 0)
+    }
+    when opcode == 96 {
+        return Effect(1, 0)
+    }
+    when opcode == 97 {
+        return Effect(1, 1)
+    }
+    when opcode == 112 or opcode == 113 {
+        return Effect(0, 1)
+    }
+    when opcode == 114 {
+        return Effect(1, 1)
+    }
+    when opcode == 116 {
+        return Effect(2, 1)
+    }
+    when opcode == 115 {
+        return Effect(2, 0)
+    }
+    when opcode == 117 {
+        return Effect(3, 0)
+    }
+    when opcode == 118 {
+        return Effect(1, 1)
+    }
+    return Effect(0, 0)
+}
+
+task effect_at(image: Image, function: FunctionInfo, block: Bytecode, at: Number, builtins: Text[], structs: StructLayout[]) -> Effect {
+    entity opcode = block.opcodes[at]
+    entity argc = block.second[at]
+    when opcode == 80 {
+        when image.functions[block.first[at]].returns == "Void" {
+            return Effect(argc, 0)
+        }
+        return Effect(argc, 1)
+    }
+    when opcode == 81 {
+        when find_builtin(builtins[block.first[at]]).returns == "Void" {
+            return Effect(argc, 0)
+        }
+        return Effect(argc, 1)
+    }
+    when opcode == 82 {
+        when function.returns == "Void" {
+            return Effect(0, 0)
+        }
+        return Effect(1, 0)
+    }
+    when opcode == 112 {
+        return Effect(block.first[at], 1)
+    }
+    when opcode == 113 {
+        return Effect(structs[block.first[at]].field_count, 1)
+    }
+    return effect_static(opcode)
+}
+
+# -- verification ------------------------------------------------------
+
+task index_of_offset(block: Bytecode, target: Number) -> Number {
+    entity low = 0
+    entity high = collections.length(block.offsets) - 1
+    loop {
+        when low > high {
+            return -1
+        }
+        entity middle = math.floor((low + high) / 2)
+        entity value = block.offsets[middle]
+        when value == target {
+            return middle
+        }
+        when value < target {
+            low = middle + 1
+        } else {
+            high = middle - 1
+        }
+    }
+    return -1
+}
+
+task validate_function(image: Image, index: Number, function: FunctionInfo, builtins: Text[], structs: StructLayout[]) {
+    entity block = decode_code(image, function)
+    when not image.ok {
+        return
+    }
+    when collections.length(block.offsets) == 0 {
+        image_fail(image, "MTX3005")
+        return
+    }
+    entity max_fields = max_field_count(structs)
+    entity jump_targets: Number[] = []
+    entity at = 0
+    loop collections.length(block.offsets) {
+        entity opcode = block.opcodes[at]
+        entity offset = block.offsets[at]
+        entity a = block.first[at]
+        when opcode == 1 {
+            when a >= collections.length(image.constants) {
+                image_fail(image, "MTX3007")
+                return
+            }
+        }
+        when opcode == 2 or opcode == 3 {
+            when a >= function.locals {
+                image_fail(image, "MTX3008")
+                return
+            }
+        }
+        when opcode == 80 {
+            when a >= collections.length(image.functions) {
+                image_fail(image, "MTX3009")
+                return
+            }
+            when block.second[at] != collections.length(image.functions[a].params) {
+                image_fail(image, "MTX3009")
+                return
+            }
+        }
+        when opcode == 81 {
+            when a >= collections.length(builtins) {
+                image_fail(image, "MTX3009")
+                return
+            }
+            entity spec = find_builtin(builtins[a])
+            when text.length(spec.module) == 0 {
+                image_fail(image, "MTX3013")
+                return
+            }
+            when block.second[at] != spec_arity(spec) {
+                image_fail(image, "MTX3009")
+                return
+            }
+        }
+        when opcode == 96 {
+            entity code = a
+            entity ok = code == 1 or code == 2 or code == 3 or code == 4
+            ok = ok or code == 6 or code == 7 or code == 8
+            when not ok {
+                image_fail(image, "MTX3005")
+                return
+            }
+        }
+        when opcode == 97 {
+            when a < 1 or a > 4 {
+                image_fail(image, "MTX3005")
+                return
+            }
+        }
+        when opcode == 113 {
+            when a >= collections.length(structs) {
+                image_fail(image, "MTX3005")
+                return
+            }
+        }
+        when opcode == 114 or opcode == 115 {
+            when a >= max_fields {
+                image_fail(image, "MTX3005")
+                return
+            }
+        }
+        when opcode == 64 or opcode == 65 or opcode == 66 {
+            collections.push(jump_targets, a)
+        }
+        at += 1
+    }
+
+    loop each jump_targets as target {
+        when index_of_offset(block, target) < 0 {
+            image_fail(image, "MTX3006")
+            return
+        }
+    }
+
+    entity last = collections.length(block.offsets) - 1
+    when block.opcodes[last] != 82 and block.opcodes[last] != 83 {
+        image_fail(image, "MTX3005")
+        return
+    }
+
+    verify_stack(image, function, block, builtins, structs)
+}
+
+task verify_stack(image: Image, function: FunctionInfo, block: Bytecode, builtins: Text[], structs: StructLayout[]) {
+    entity count = collections.length(block.offsets)
+    entity depths: Number[] = []
+    entity visited: Boolean[] = []
+    loop count {
+        collections.push(depths, -1)
+        collections.push(visited, false)
+    }
+    entity start = index_of_offset(block, function.offset)
+    when start < 0 {
+        image_fail(image, "MTX3006")
+        return
+    }
+    depths[start] = 0
+    visited[start] = true
+    entity queue: Number[] = []
+    collections.push(queue, start)
+    entity cursor = 0
+    loop {
+        when cursor >= collections.length(queue) {
+            break
+        }
+        entity at = queue[cursor]
+        cursor += 1
+        entity depth = depths[at]
+        entity effect = effect_at(image, function, block, at, builtins, structs)
+        when depth < effect.pops {
+            image_fail(image, "MTX3005")
+            return
+        }
+        entity new_depth = depth - effect.pops + effect.pushes
+        when new_depth > function.stack {
+            image_fail(image, "MTX3005")
+            return
+        }
+
+        entity opcode = block.opcodes[at]
+        entity successors: Number[] = []
+        when opcode == 64 {
+            collections.push(successors, index_of_offset(block, block.first[at]))
+        } elsewhen opcode == 65 or opcode == 66 {
+            collections.push(successors, index_of_offset(block, block.first[at]))
+            when at + 1 < count {
+                collections.push(successors, at + 1)
+            } else {
+                collections.push(successors, -1)
+            }
+        } elsewhen opcode == 82 or opcode == 83 {
+            # no successors
+        } else {
+            when at + 1 < count {
+                collections.push(successors, at + 1)
+            } else {
+                collections.push(successors, -1)
+            }
+        }
+
+        loop each successors as successor {
+            when successor < 0 {
+                image_fail(image, "MTX3006")
+                return
+            }
+            when visited[successor] {
+                when depths[successor] != new_depth {
+                    image_fail(image, "MTX3006")
+                    return
+                }
+            } else {
+                visited[successor] = true
+                depths[successor] = new_depth
+                collections.push(queue, successor)
+            }
+        }
+    }
+}
+
+task validate_image(image: Image, meta: Json) -> Image {
+    when not image.ok {
+        return image
+    }
+    when collections.length(image.functions) == 0 {
+        return image_fail(image, "MTX3012")
+    }
+    when image.entry < 0 or image.entry >= collections.length(image.functions) {
+        return image_fail(image, "MTX3012")
+    }
+    entity builtins = collect_builtins(image, meta)
+    when not image.ok {
+        return image
+    }
+    entity structs = collect_structs(image, meta)
+    when not image.ok {
+        return image
+    }
+
+    entity starts: Number[] = []
+    entity ends: Number[] = []
+    entity order: Number[] = []
+    entity index = 0
+    loop each image.functions as function {
+        when text.length(function.name) == 0 {
+            return image_fail(image, "MTX3009")
+        }
+        when function.kind != 0 and function.kind != 1 {
+            return image_fail(image, "MTX3009")
+        }
+        when function.length <= 0 {
+            return image_fail(image, "MTX3005")
+        }
+        when function.offset < 0 or function.offset + function.length > collections.length(image.code) {
+            return image_fail(image, "MTX3005")
+        }
+        collections.push(starts, function.offset)
+        collections.push(ends, function.offset + function.length)
+        collections.push(order, index)
+        when not valid_type_name(function.returns, structs) {
+            return image_fail(image, "MTX3013")
+        }
+        index += 1
+    }
+
+    # insertion sort by (start, end, index), as Python's tuple sort does
+    entity position = 1
+    entity total = collections.length(starts)
+    loop total {
+        when position >= total {
+            break
+        }
+        entity key_start = starts[position]
+        entity key_end = ends[position]
+        entity key_index = order[position]
+        entity scan = position - 1
+        loop {
+            when scan < 0 {
+                break
+            }
+            entity before = false
+            when starts[scan] > key_start {
+                before = true
+            }
+            when starts[scan] == key_start and ends[scan] > key_end {
+                before = true
+            }
+            when starts[scan] == key_start and ends[scan] == key_end and order[scan] > key_index {
+                before = true
+            }
+            when not before {
+                break
+            }
+            starts[scan + 1] = starts[scan]
+            ends[scan + 1] = ends[scan]
+            order[scan + 1] = order[scan]
+            scan = scan - 1
+        }
+        starts[scan + 1] = key_start
+        ends[scan + 1] = key_end
+        order[scan + 1] = key_index
+        position += 1
+    }
+
+    entity pair = 0
+    loop total - 1 {
+        when starts[pair + 1] < ends[pair] {
+            return image_fail(image, "MTX3005")
+        }
+        pair += 1
+    }
+
+    index = 0
+    loop each image.functions as function {
+        when image.ok {
+            validate_function(image, index, function, builtins, structs)
+        }
+        index += 1
+    }
+    return image
+}
+
+# ======================================================================
+#  Writer (compiler/bytecode.py: BytecodeProgram.to_bytes)
+# ======================================================================
+#  The image is rebuilt from the loaded model:
+#
+#    * the 40-byte header (magic, both versions, flags, the three counts,
+#      entry, and the code/metadata/debug sizes), the CRC-32 and the trailer;
+#    * every constant - i64, f64 bit pattern, UTF-8 Text from code points,
+#      Boolean - in pool order;
+#    * every function-table entry: name, kind, arity, parameter and return
+#      type codes, code offset and length, max locals and max stack;
+#    * the code section verbatim;
+#    * the metadata section as canonical JSON - keys sorted by code point,
+#      a duplicate key collapsing to its last value (what json.loads does),
+#      separators "," and ":", and Python's json escapes with
+#      ensure_ascii=False (short escapes for \b \t \n \f \r, \u00xx for the
+#      other control characters, nothing else escaped);
+#    * the debug section as {"lines":[[offset,line],...]}.
+#
+#  Refused rather than approximated: a fractional number in the metadata.
+#  json.dumps re-renders a float with Python's repr and MutyX has no
+#  equivalent formatter, so such an image fails with MTX3013 instead of
+#  producing different bytes.  compiler/codegen.py only ever puts strings,
+#  arrays, objects and integers in the metadata, so every image the compiler
+#  produces is written exactly.
+
+structure Encoded {
+    ok: Boolean,
+    error: Text,
+    bytes: Number[]
+}
+
+structure ByteWriter {
+    data: Number[],
+    ok: Boolean,
+    error: Text
+}
+
+structure TextSink {
+    parts: Text[],
+    ok: Boolean,
+    error: Text
+}
+
+task writer_fail(writer: ByteWriter, code: Text) {
+    when writer.ok {
+        writer.ok = false
+        writer.error = code
+    }
+}
+
+task sink_fail(sink: TextSink, code: Text) {
+    when sink.ok {
+        sink.ok = false
+        sink.error = code
+    }
+}
+
+task push_u8(writer: ByteWriter, value: Number) {
+    collections.push(writer.data, value & 255)
+}
+
+task push_u16(writer: ByteWriter, value: Number) {
+    push_u8(writer, value & 255)
+    push_u8(writer, (value >> 8) & 255)
+}
+
+task push_u32(writer: ByteWriter, value: Number) {
+    push_u8(writer, value & 255)
+    push_u8(writer, (value >> 8) & 255)
+    push_u8(writer, (value >> 16) & 255)
+    push_u8(writer, (value >> 24) & 255)
+}
+
+#: ``struct.pack("<q", value)``: two's complement, little endian.
+task push_i64(writer: ByteWriter, value: Number) {
+    push_u8(writer, value & 255)
+    push_u8(writer, (value >> 8) & 255)
+    push_u8(writer, (value >> 16) & 255)
+    push_u8(writer, (value >> 24) & 255)
+    push_u8(writer, (value >> 32) & 255)
+    push_u8(writer, (value >> 40) & 255)
+    push_u8(writer, (value >> 48) & 255)
+    push_u8(writer, (value >> 56) & 255)
+}
+
+task push_all(writer: ByteWriter, data: Number[]) {
+    loop each data as byte {
+        push_u8(writer, byte)
+    }
+}
+
+#: Prefixed because ``ir.mtyx`` names the same helpers for code assembly.
+task writer_hex_digit(value: Number) -> Text {
+    entity digits = "0123456789abcdef"
+    return text.slice(digits, value, value + 1)
+}
+
+task writer_hex_byte(value: Number) -> Text {
+    entity high = math.floor(value / 16) & 15
+    entity low = value & 15
+    return writer_hex_digit(high) + writer_hex_digit(low)
+}
+
+# -- text ---------------------------------------------------------------
+
+#: ``value.encode("utf-8")`` for a constant's code points.
+task utf8_bytes(codes: Number[]) -> Number[] {
+    entity out: Number[] = []
+    loop each codes as code {
+        when code < 128 {
+            collections.push(out, code)
+        } elsewhen code < 2048 {
+            collections.push(out, 192 + (code >> 6))
+            collections.push(out, 128 + (code & 63))
+        } elsewhen code < 65536 {
+            collections.push(out, 224 + (code >> 12))
+            collections.push(out, 128 + ((code >> 6) & 63))
+            collections.push(out, 128 + (code & 63))
+        } else {
+            collections.push(out, 240 + (code >> 18))
+            collections.push(out, 128 + ((code >> 12) & 63))
+            collections.push(out, 128 + ((code >> 6) & 63))
+            collections.push(out, 128 + (code & 63))
+        }
+    }
+    return out
+}
+
+#: The code points of an ASCII Text (function names reach the writer this way).
+task text_codes(value: Text) -> Number[] {
+    entity codes: Number[] = []
+    entity index = 0
+    loop text.length(value) {
+        collections.push(codes, text.code_at(value, index))
+        index += 1
+    }
+    return codes
+}
+
+# -- canonical JSON -----------------------------------------------------
+
+task emit_string(sink: TextSink, value: Text) {
+    collections.push(sink.parts, "\"")
+    entity start = 0
+    entity index = 0
+    loop text.length(value) {
+        entity code = text.code_at(value, index)
+        entity escaped = ""
+        when code == 34 {
+            escaped = "\\\""
+        } elsewhen code == 92 {
+            escaped = "\\\\"
+        } elsewhen code == 8 {
+            escaped = "\\b"
+        } elsewhen code == 9 {
+            escaped = "\\t"
+        } elsewhen code == 10 {
+            escaped = "\\n"
+        } elsewhen code == 12 {
+            escaped = "\\f"
+        } elsewhen code == 13 {
+            escaped = "\\r"
+        } elsewhen code < 32 {
+            escaped = "\\u00" + writer_hex_byte(code)
+        }
+        when text.length(escaped) > 0 {
+            when index > start {
+                collections.push(sink.parts, text.slice(value, start, index))
+            }
+            collections.push(sink.parts, escaped)
+            start = index + 1
+        }
+        index += 1
+    }
+    when text.length(value) > start {
+        collections.push(sink.parts, text.slice(value, start, text.length(value)))
+    }
+    collections.push(sink.parts, "\"")
+}
+
+#: ``json.dumps(node, sort_keys=True, ensure_ascii=False)`` for one node.
+task emit_object(sink: TextSink, document: Json, node: Number) {
+    entity children = document.nodes[node].children
+    entity pairs = math.floor(collections.length(children) / 2)
+    entity keys: Text[] = []
+    entity index = 0
+    loop pairs {
+        entity key_node = children[index * 2]
+        when document.nodes[key_node].kind != "key" {
+            sink_fail(sink, "MTX3013")
+            return
+        }
+        entity key = document.nodes[key_node].text
+        entity seen = false
+        loop each keys as known {
+            when known == key {
+                seen = true
+            }
+        }
+        when not seen {
+            collections.push(keys, key)
+        }
+        index += 1
+    }
+    # sort_keys sorts str by code point, which is exactly sort_text.
+    collections.sort_text(keys)
+
+    collections.push(sink.parts, "{")
+    entity written = 0
+    loop each keys as key {
+        # json.loads keeps the last value for a duplicate key.
+        entity pair = 0
+        entity chosen = -1
+        loop pairs {
+            when document.nodes[children[pair * 2]].text == key {
+                chosen = pair
+            }
+            pair += 1
+        }
+        when written > 0 {
+            collections.push(sink.parts, ",")
+        }
+        emit_string(sink, key)
+        collections.push(sink.parts, ":")
+        emit_json(sink, document, children[chosen * 2 + 1])
+        when not sink.ok {
+            return
+        }
+        written += 1
+    }
+    collections.push(sink.parts, "}")
+}
+
+task emit_json(sink: TextSink, document: Json, node: Number) {
+    when not sink.ok {
+        return
+    }
+    when node < 0 or node >= collections.length(document.nodes) {
+        sink_fail(sink, "MTX3013")
+        return
+    }
+    entity entry = document.nodes[node]
+    when entry.kind == "object" {
+        emit_object(sink, document, node)
+        return
+    }
+    when entry.kind == "array" {
+        collections.push(sink.parts, "[")
+        entity index = 0
+        loop collections.length(entry.children) {
+            when index > 0 {
+                collections.push(sink.parts, ",")
+            }
+            emit_json(sink, document, entry.children[index])
+            when not sink.ok {
+                return
+            }
+            index += 1
+        }
+        collections.push(sink.parts, "]")
+        return
+    }
+    when entry.kind == "string" {
+        emit_string(sink, entry.text)
+        return
+    }
+    when entry.kind == "number" {
+        # A float is re-rendered with repr by Python; MutyX cannot reproduce
+        # it, so this is reported instead of emitting different bytes.
+        when text.length(entry.raw) > 0 {
+            sink_fail(sink, "MTX3013")
+            return
+        }
+        collections.push(sink.parts, entry.text)
+        return
+    }
+    when entry.kind == "bool" {
+        collections.push(sink.parts, entry.text)
+        return
+    }
+    when entry.kind == "null" {
+        collections.push(sink.parts, "null")
+        return
+    }
+    sink_fail(sink, "MTX3013")
+}
+
+task metadata_text(meta: Json) -> TextSink {
+    entity sink = TextSink([], true, "")
+    # No parsed tree means no metadata: Python's model is an empty dict, and
+    # to_bytes always writes it back.  A compiler-built image supplies its
+    # own tree instead.
+    when meta.root < 0 {
+        collections.push(sink.parts, "{}")
+        return sink
+    }
+    emit_json(sink, meta, meta.root)
+    return sink
+}
+
+task debug_text(image: Image) -> Text {
+    entity parts: Text[] = []
+    collections.push(parts, "{\"lines\":[")
+    entity pairs = math.floor(collections.length(image.debug_lines) / 2)
+    entity index = 0
+    loop pairs {
+        when index > 0 {
+            collections.push(parts, ",")
+        }
+        collections.push(
+            parts,
+            "[" + core.to_text(image.debug_lines[index * 2])
+                + "," + core.to_text(image.debug_lines[index * 2 + 1]) + "]"
+        )
+        index += 1
+    }
+    collections.push(parts, "]}")
+    return collections.join(parts, "")
+}
+
+# -- constants and functions --------------------------------------------
+
+task encode_constant(writer: ByteWriter, constant: Constant) {
+    when constant.tag == "bool" {
+        push_u8(writer, 4)
+        when constant.flag {
+            push_u8(writer, 1)
+        } else {
+            push_u8(writer, 0)
+        }
+        return
+    }
+    when constant.tag == "number" {
+        push_u8(writer, 1)
+        push_i64(writer, constant.number)
+        return
+    }
+    when constant.tag == "decimal" {
+        push_u8(writer, 2)
+        push_i64(writer, constant.number)
+        return
+    }
+    when constant.tag == "text" {
+        entity data = utf8_bytes(constant.codes)
+        push_u8(writer, 3)
+        push_u32(writer, collections.length(data))
+        push_all(writer, data)
+        return
+    }
+    writer_fail(writer, "MTX3004")
+}
+
+#: ``_encode_type``: primitives, List for ``T[]``, Struct for anything else.
+#: Prefixed because ``codegen.mtyx`` has a ``type_code(Type)`` of its own.
+task writer_type_code(name: Text) -> Number {
+    when name == "Number" {
+        return 1
+    }
+    when name == "Decimal" {
+        return 2
+    }
+    when name == "Text" {
+        return 3
+    }
+    when name == "Boolean" {
+        return 4
+    }
+    when name == "Void" {
+        return 5
+    }
+    when name == "Any" {
+        return 6
+    }
+    when text.ends_with(name, "[]") {
+        return 7
+    }
+    when text.length(name) > 0 {
+        return 8
+    }
+    return 0
+}
+
+task encode_function(writer: ByteWriter, function: FunctionInfo) {
+    entity name = utf8_bytes(text_codes(function.name))
+    when collections.length(name) > 65535 {
+        writer_fail(writer, "MTX3009")
+        return
+    }
+    push_u16(writer, collections.length(name))
+    push_all(writer, name)
+    push_u8(writer, function.kind)
+    push_u16(writer, collections.length(function.params))
+    loop each function.params as param {
+        entity code = writer_type_code(param)
+        when code == 0 {
+            writer_fail(writer, "MTX3013")
+            return
+        }
+        push_u8(writer, code)
+    }
+    entity return_code = writer_type_code(function.returns)
+    when return_code == 0 {
+        writer_fail(writer, "MTX3013")
+        return
+    }
+    push_u8(writer, return_code)
+    push_u32(writer, function.offset)
+    push_u32(writer, function.length)
+    push_u16(writer, function.locals)
+    push_u16(writer, function.stack)
+}
+
+task text_bytes(value: Text) -> Number[] {
+    entity out: Number[] = []
+    entity index = 0
+    loop text.length(value) {
+        collections.push(out, text.code_at(value, index) & 255)
+        index += 1
+    }
+    return out
+}
+
+#: ``BytecodeProgram.to_bytes``: the image, or the first error that stopped it.
+task to_bytes(image: Image, meta: Json) -> Encoded {
+    entity writer = ByteWriter([], true, "")
+    when not image.ok {
+        writer_fail(writer, image.error)
+        return Encoded(false, writer.error, [])
+    }
+
+    entity metadata_sink = metadata_text(meta)
+    when not metadata_sink.ok {
+        return Encoded(false, metadata_sink.error, [])
+    }
+    entity metadata_blob = text_bytes(collections.join(metadata_sink.parts, ""))
+    entity debug_blob = text_bytes(debug_text(image))
+
+    push_u8(writer, 77)
+    push_u8(writer, 84)
+    push_u8(writer, 88)
+    push_u8(writer, 67)
+    push_u16(writer, image.format_major)
+    push_u16(writer, image.format_minor)
+    push_u16(writer, image.runtime_major)
+    push_u16(writer, image.runtime_minor)
+    push_u32(writer, image.flags)
+    push_u32(writer, collections.length(image.constants))
+    push_u32(writer, collections.length(image.functions))
+    push_u32(writer, image.entry)
+    push_u32(writer, collections.length(image.code))
+    push_u32(writer, collections.length(metadata_blob))
+    push_u32(writer, collections.length(debug_blob))
+
+    loop each image.constants as constant {
+        when writer.ok {
+            encode_constant(writer, constant)
+        }
+    }
+    loop each image.functions as function {
+        when writer.ok {
+            encode_function(writer, function)
+        }
+    }
+    when writer.ok {
+        push_all(writer, image.code)
+    }
+    when writer.ok {
+        push_all(writer, metadata_blob)
+    }
+    when writer.ok {
+        push_all(writer, debug_blob)
+    }
+    when writer.ok {
+        push_u32(writer, crc32(writer.data, 0, collections.length(writer.data)))
+        push_u8(writer, 77)
+        push_u8(writer, 84)
+        push_u8(writer, 88)
+        push_u8(writer, 69)
+    }
+    return Encoded(writer.ok, writer.error, writer.data)
+}

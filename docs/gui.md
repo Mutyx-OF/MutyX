@@ -17,6 +17,8 @@ build\gui.exe                                           # native: a Win32 window
 | `gui/widgets.mtyx` | the form model: layout, focus, hit testing, keys, and the drawing |
 | `gui/demo.mtyx` | a settings window: field, list, progress, accent button, live summary |
 | `gui/calculator.mtyx` | a dark calculator: display, 4x4 keypad, full-width `=` |
+| `gui/scientific.mtyx` | a scientific calculator: expression display, live result, 34-key pad, DEG/RAD and INV |
+| `gui/scimath.mtyx` | its evaluator: a MutyX recursive-descent parser and the transcendental functions |
 
 Both apps are the same program in both modes. `--gui` links the executable as a
 Windows *desktop* application (subsystem `windows`), so no console window is
@@ -237,6 +239,18 @@ message), 4x4 keys with 12-pixel corners, and a full-width accent `=`. Digits an
 `=`, `space` presses the highlighted key, and arrows walk the keypad. Arithmetic
 is `Decimal`, rounded to six places before display, so managed and native builds
 print identical text (`1/3` is `0.333333` in both).
+
+**`gui/scientific.mtyx`** is a 380x600 expression calculator. It reuses the
+widget layer but keeps a small state structure instead of immediate execution:
+keys build a visible expression, a second line previews the result on every
+keystroke, and `=` commits it (a following operator then continues from the
+result). `DEG` toggles degrees/radians, `INV` turns the `sin`/`cos`/`tan` keys
+into `asin`/`acos`/`atan`, and the pad also has `pi`, `e`, `x²`, `√`, `^`, `!`,
+`%`, parentheses, `C` and `DEL`. The evaluator is `gui/scimath.mtyx`, written
+entirely in MutyX: recursive-descent parsing, operator precedence, postfix `!`
+and `%`, and series implementations of `sin`, `cos`, `atan`, `ln` and `exp` (no
+libm, only builtins the LLVM back end also supports). Run `gui/scimath.mtyx`
+directly for its 22-case conformance table.
 
 **`gui/desktop.mtyx`** is a 960x600 desktop shell built out of the same
 widgets and primitives: a wallpaper of contour haloes, a top bar with a live

@@ -1,0 +1,30 @@
+# Lesson 5 - Threads
+# Run: python mutyx.py run learn/05_threads.mtyx
+
+include threads
+include time
+
+# A worker task. time.sleep stands in for slow I/O: a fetch, a file read,
+# a request that blocks.
+task crunch(id: Number) -> Number {
+    time.sleep(300)
+    return id * id
+}
+
+display "cpu_count = " + core.to_text(threads.cpu_count())
+
+entity started = time.millis()
+
+# Each spawn starts the task on its own OS thread, with its own heap.
+entity a = threads.spawn("crunch", [1])
+entity b = threads.spawn("crunch", [2])
+entity c = threads.spawn("crunch", [3])
+entity d = threads.spawn("crunch", [4])
+
+# join_* waits for that thread and copies the result back by value.
+entity total = threads.join_number(a) + threads.join_number(b)
+total = total + threads.join_number(c) + threads.join_number(d)
+display "total = " + core.to_text(total)          # 1 + 4 + 9 + 16 = 30
+
+display "elapsed ms = " + core.to_text(time.millis() - started)
+# Around 300, not 1200: four 300 ms sleeps overlap.

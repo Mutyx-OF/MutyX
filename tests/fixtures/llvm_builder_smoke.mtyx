@@ -1,0 +1,23 @@
+include "../../bootstrap/llvm_builder.mtyx"
+include core
+include collections
+
+entity module = llvm_module_new("fixture.mtyx", "x86_64-unknown-linux-gnu")
+collections.push(module.comments, "; builder parity fixture")
+entity string_a = llvm_module_string_constant(module, "A\0λ\"\\")
+entity string_b = llvm_module_string_constant(module, "A\0λ\"\\")
+core.write(string_a + "|" + string_b + "\n")
+llvm_module_declare(module, "i64", "external", ["i8* %name", "i64 %count"])
+llvm_module_declare(module, "i64", "external", ["i8* %name", "i64 %count"])
+entity fn = llvm_module_function(module, "fixture", "i64", ["i64 %left", "i64 %right"])
+entity temporary = llvm_function_temp(module.functions[fn])
+llvm_function_emit(module.functions[fn], temporary + " = add i64 %left, %right")
+llvm_function_comment(module.functions[fn], "a comment")
+entity exit_block = llvm_function_new_block(module.functions[fn], "exit")
+entity exit_label = module.functions[fn].block_labels[exit_block]
+llvm_function_terminate(module.functions[fn], "br label %" + exit_label)
+llvm_function_start(module.functions[fn], exit_block)
+llvm_function_emit(module.functions[fn], "ret i64 " + temporary)
+llvm_function_ensure_block(module.functions[fn])
+llvm_function_emit(module.functions[fn], "unreachable")
+core.write(llvm_module_render(module))

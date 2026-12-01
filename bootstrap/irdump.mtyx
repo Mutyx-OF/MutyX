@@ -1,0 +1,87 @@
+# ---------------------------------------------------------------------
+#  bootstrap/irdump.mtyx - analyse IR produced by the Python code generator
+# ---------------------------------------------------------------------
+#  Reads a newline separated list of IR text files from MUTYX_IR_FILES.
+#  Each file holds:
+#
+#    "=== <source path>"
+#    "FUNC|name|kind|max_locals|code_base|labels|instructions"
+#
+#  where labels are "id:index,..." (possibly empty) and instructions are
+#  ";"-separated fields joined by ",":
+#
+#    "op;o1;o2;has1;has2;pops;pushes;line"
+#
+#  A label operand is written as -(id + 1).
+#
+#  For every function it prints exactly what Python computes from the same IR:
+#
+#    "R|name|max_stack|hex|debug"
+#    "E|name|error"
+# ---------------------------------------------------------------------
+
+include collections
+include core
+include filesystem
+include system
+include text
+
+include "ir.mtyx"
+
+task parse_instr(raw: Text) -> IRInstr {
+    entity parts = text.split(raw, ";")
+    entity has1 = false
+    when parts[3] == "true" {
+        has1 = true
+    }
+    entity has2 = false
+    when parts[4] == "true" {
+        has2 = true
+    }
+    return IRInstr(parts[0], core.to_number(parts[1]), core.to_number(parts[2]), has1, has2, core.to_number(parts[5]), core.to_number(parts[6]), core.to_number(parts[7]))
+}
+
+task analyse(line: Text) {
+    entity parts = text.split(line, "|")
+    entity func = ir_new(parts[1], parts[2], core.to_number(parts[3]))
+    entity code_base = core.to_number(parts[4])
+
+    entity label_text = parts[5]
+    when text.length(label_text) > 0 {
+        loop each text.split(label_text, ",") as mark_text {
+            entity fields = text.split(mark_text, ":")
+            collections.push(func.labels, LabelMark(core.to_number(fields[0]), core.to_number(fields[1])))
+        }
+    }
+
+    entity instr_text = parts[6]
+    when text.length(instr_text) > 0 {
+        loop each text.split(instr_text, ",") as one {
+            collections.push(func.instrs, parse_instr(one))
+        }
+    }
+
+    entity stack = compute_max_stack(func)
+    when not stack.ok {
+        display "E|" + func.name + "|" + stack.error
+        return
+    }
+    entity assembled = assemble(func, code_base)
+    when not assembled.ok {
+        display "E|" + func.name + "|" + assembled.error
+        return
+    }
+    display "R|" + func.name + "|" + core.to_text(stack.max_stack) + "|" + assembled.hex + "|" + assembled.debug
+}
+
+entity files = text.split(system.env("MUTYX_IR_FILES"), "\n")
+loop each files as path {
+    when text.length(path) > 0 {
+        entity lines = text.split(filesystem.read_text(path), "\n")
+        loop each lines as line {
+            when text.starts_with(line, "FUNC|") {
+                analyse(line)
+            }
+        }
+    }
+}

@@ -1,0 +1,55 @@
+# Lesson 2 - Branching and loops
+# Run: python mutyx.py run learn/02_branch_loops.mtyx
+
+include collections
+
+entity score = 72
+
+when score >= 90 {
+    display "grade A"
+} elsewhen score >= 70 {
+    display "grade B"
+} elsewhen score >= 50 {
+    display "grade C"
+} else {
+    display "grade F"
+}
+
+# `when` needs a Boolean. Negation is `not`; `!` is not an operator.
+entity cold = false
+when not cold and score > 60 {
+    display "light jacket is fine"
+}
+
+# Counted loop: the count is evaluated once, before the first iteration.
+loop 3 {
+    display "tick"
+}
+
+# break leaves the loop, continue skips to the next iteration.
+entity n = 0
+loop 10 {
+    n = n + 1
+    when n == 2 { continue }
+    when n > 4 { break }
+    display "n = " + core.to_text(n)
+}
+
+# Infinite loop, exited with break (common for input loops).
+entity guess = 0
+loop {
+    guess = guess + 7
+    when guess >= 20 { break }
+}
+display "guess = " + core.to_text(guess)
+
+# Iterating a list in order.
+entity values = [5, 10, 15]
+entity sum = 0
+loop each values as v {
+    sum = sum + v
+}
+display "sum = " + core.to_text(sum)
+
+entity words: Text[] = ["a", "b", "c"]
+display collections.join(words, ", ")

@@ -1,0 +1,78 @@
+# A standalone compiler front end built from the managed pipeline.
+#
+# Build this once with `mutyx llvm build bootstrap/standalone.mtyx`; the
+# resulting executable compiles `.mtyx` source to `.mtyxc` without starting
+# Python. The full managed CLI remains in cli.mtyx; this small entrypoint
+# avoids its run command, which needs native threads that LLVM does not yet
+# provide.
+
+include collections
+include core
+include filesystem
+include system
+include text
+include time
+
+include "pipeline.mtyx"
+include "paths.mtyx"
+
+task standalone_build(arguments: Text[]) -> Number {
+    when collections.length(arguments) == 0 {
+        core.write_error("MUTYX CLI ERROR\n\n'build' expects one .mtyx source file.\n")
+        return 2
+    }
+    entity source_path = arguments[0]
+    when not text.ends_with(text.lower(source_path), ".mtyx") {
+        core.write_error("MUTYX CLI ERROR\n\n'build' expects a .mtyx source file.\n")
+        return 2
+    }
+
+    entity target = path_with_extension(source_path, ".mtyxc")
+    entity index = 1
+    loop {
+        when index >= collections.length(arguments) { break }
+        when arguments[index] == "-o" or arguments[index] == "--output" {
+            when index + 1 >= collections.length(arguments) {
+                core.write_error("MUTYX CLI ERROR\n\n'-o/--output' requires a path.\n")
+                return 2
+            }
+            target = arguments[index + 1]
+            index += 2
+        } else {
+            core.write_error("MUTYX CLI ERROR\n\nUnexpected build argument: " + arguments[index] + ".\n")
+            return 2
+        }
+    }
+
+    entity compiled_at = system.env("MUTYX_COMPILED_AT")
+    when text.length(compiled_at) == 0 {
+        compiled_at = time.iso8601(time.now())
+    }
+    entity built = compile_text_color(
+        read_source_file(source_path),
+        path_base(source_path),
+        path_dir(source_path),
+        compiled_at,
+        false
+    )
+    when not built.ok {
+        when text.length(built.report) > 0 { core.write_error(built.report + "\n") }
+        return 1
+    }
+    entity directory = path_dir(target)
+    when text.length(directory) > 0 and not filesystem.is_directory(directory) {
+        core.write_error("MUTYX CLI ERROR\n\nOutput directory does not exist: " + directory + ".\n")
+        return 1
+    }
+    filesystem.write_bytes(target, built.bytes)
+    entity constants = u32_at(built.bytes, 16)
+    entity functions = u32_at(built.bytes, 20)
+    display "MUTYX BUILD OK"
+    display "  source    : " + source_path
+    display "  bytecode  : " + target + " (" + core.to_text(collections.length(built.bytes)) + " bytes)"
+    display "  functions : " + core.to_text(functions)
+    display "  constants : " + core.to_text(constants)
+    return 0
+}
+
+system.exit(standalone_build(system.args()))

@@ -1,0 +1,14 @@
+include text
+
+# 200 000 small slices of a 100 000-character Text.
+entity s = ""
+loop 10000 {
+    s = s + "abcdefghij"
+}
+entity total = 0
+loop 200000 {
+    entity part = text.slice(s, 50000, 50010)
+    total += text.length(part)
+}
+display total
+display text.length(s)

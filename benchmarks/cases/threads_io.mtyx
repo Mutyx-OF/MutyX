@@ -1,0 +1,24 @@
+include threads
+include time
+
+# Four tasks that each block for 100 ms.  Serially this takes ~400 ms;
+# spawned on OS threads it takes ~100 ms, which is what concurrency buys.
+task nap(id: Number) -> Number {
+    time.sleep(100)
+    return id * 10
+}
+
+entity first = threads.spawn("nap", [1])
+entity second = threads.spawn("nap", [2])
+entity third = threads.spawn("nap", [3])
+entity fourth = threads.spawn("nap", [4])
+display threads.join_number(first)
+display threads.join_number(second)
+display threads.join_number(third)
+display threads.join_number(fourth)
+entity total = 0
+total += threads.join_number(first)
+total += threads.join_number(second)
+total += threads.join_number(third)
+total += threads.join_number(fourth)
+display total

@@ -1,0 +1,62 @@
+# ---------------------------------------------------------------------
+#  bootstrap/compiledump.mtyx - compile each source to an image and print it
+# ---------------------------------------------------------------------
+#  Reads the file list from MUTYX_COMPILE_FILES and the timestamp from
+#  MUTYX_COMPILED_AT.  For every source:
+#
+#    "=== <path>"
+#    "ERR|<code>"                    the first diagnostic's code, followed by
+#    "D|<line>"                     the rendered report, one row per line, or
+#    "B|<offset>|<hex>"              64 bytes per row, the whole image
+#
+#  tests/test_pipeline_port.py compiles the same sources with Python's
+#  compile_source and requires the bytes to be identical.
+# ---------------------------------------------------------------------
+
+include collections
+include core
+include system
+include text
+
+include "pipeline.mtyx"
+
+task display_bytes(data: Number[]) {
+    entity total = collections.length(data)
+    entity offset = 0
+    loop {
+        when offset >= total {
+            break
+        }
+        entity end = offset + 64
+        when end > total {
+            end = total
+        }
+        entity line = ""
+        entity at = offset
+        loop {
+            when at >= end {
+                break
+            }
+            line = line + writer_hex_byte(data[at])
+            at += 1
+        }
+        display "B|" + core.to_text(offset) + "|" + line
+        offset = end
+    }
+}
+
+entity files = text.split(system.env("MUTYX_COMPILE_FILES"), "\n")
+loop each files as path {
+    when text.length(path) > 0 {
+        display "=== " + path
+        entity built = compile_file(path)
+        when built.ok {
+            display_bytes(built.bytes)
+        } else {
+            display "ERR|" + built.code
+            loop each text.split(built.report, "\n") as line {
+                display "D|" + line
+            }
+        }
+    }
+}

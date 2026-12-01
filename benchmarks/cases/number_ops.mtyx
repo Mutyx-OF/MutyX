@@ -1,0 +1,12 @@
+# 500 000 mixed integer operations, including floored modulo.
+entity total = 0
+entity i = 0
+loop 500000 {
+    total += (i * 3) % 1000
+    i += 1
+}
+display total
+display 7 % 3
+display -7 % 3
+display 7 % -3
+display -7 % -3

@@ -1,0 +1,354 @@
+# Native x86 code generation for SystemsNativeAnalysis.
+include collections
+include core
+include "systems_checker.mtyx"
+include "systems_linker.mtyx"
+
+structure SystemsCodegen {
+    checker: SystemsCheck,
+    analysis: SystemsNativeAnalysis,
+    state: SystemsAsmState,
+    slot_size: Number,
+    wide: Boolean,
+    strings: Text[],
+    string_labels: Text[],
+    break_targets: Text[],
+    continue_targets: Text[],
+    next_label: Number,
+    epilogue: Text
+}
+
+task systems_codegen_new(checker: SystemsCheck, analysis: SystemsNativeAnalysis, slot_size: Number) -> SystemsCodegen {
+    core.assert(slot_size == 4 or slot_size == 8, "slot size must be 4 or 8 bytes")
+    entity strings: Text[] = []
+    entity string_labels: Text[] = []
+    entity break_targets: Text[] = []
+    entity continue_targets: Text[] = []
+    return SystemsCodegen(checker, analysis, systems_asm_new(), slot_size, slot_size == 8, strings, string_labels, break_targets, continue_targets, 0, "")
+}
+
+task systems_codegen_label(codegen: SystemsCodegen, prefix: Text) -> Text {
+    codegen.next_label += 1
+    return "__" + prefix + "_" + core.to_text(codegen.next_label)
+}
+
+task systems_codegen_string(codegen: SystemsCodegen, value: Text) -> Text {
+    entity index = 0
+    loop each codegen.strings as item {
+        when item == value { return codegen.string_labels[index] }
+        index += 1
+    }
+    entity label = "__str_" + core.to_text(collections.length(codegen.strings))
+    collections.push(codegen.strings, value)
+    collections.push(codegen.string_labels, label)
+    systems_asm_data_label(codegen.state, label)
+    entity char_index = 0
+    loop text.length(value) {
+        entity code = text.code_at(value, char_index)
+        core.assert(code < 128, "text literals must be ASCII in native Systems code")
+        collections.push(codegen.state.data, code)
+        char_index += 1
+    }
+    collections.push(codegen.state.data, 0)
+    return label
+}
+
+task systems_codegen_slot_disp(codegen: SystemsCodegen, slot: Number) -> Number {
+    return 0 - codegen.slot_size * (slot + 1)
+}
+
+task systems_codegen_load_slot(codegen: SystemsCodegen, slot: Number) -> Void {
+    systems_asm_mov_reg_local(codegen.state.code, 0, systems_codegen_slot_disp(codegen, slot), codegen.wide)
+}
+
+task systems_codegen_store_slot(codegen: SystemsCodegen, slot: Number) -> Void {
+    systems_asm_mov_local_reg(codegen.state.code, systems_codegen_slot_disp(codegen, slot), 0, codegen.wide)
+}
+
+task systems_codegen_emit_function(codegen: SystemsCodegen, label: Text, statements: Number[], max_slots: Number, param_count: Number, return_type: Text) -> Void {
+    systems_asm_label(codegen.state, label)
+    systems_asm_push_reg(codegen.state.code, 5, codegen.wide)
+    systems_asm_mov_reg_reg(codegen.state.code, 5, 4, codegen.wide)
+    when max_slots > 0 { systems_asm_sub_reg_imm(codegen.state.code, 4, max_slots * codegen.slot_size, codegen.wide) }
+    entity index = 0
+    loop param_count {
+        entity offset = codegen.slot_size * 2 + codegen.slot_size * (param_count - 1 - index)
+        systems_asm_mov_reg_local(codegen.state.code, 0, offset, codegen.wide)
+        systems_asm_mov_local_reg(codegen.state.code, systems_codegen_slot_disp(codegen, index), 0, codegen.wide)
+        index += 1
+    }
+    codegen.epilogue = systems_codegen_label(codegen, "epilogue")
+    loop each statements as statement { systems_codegen_statement(codegen, statement) }
+    when return_type != "" and return_type != "Void" { systems_asm_mov_reg_imm(codegen.state.code, 0, 0, false) }
+    systems_asm_label(codegen.state, codegen.epilogue)
+    systems_asm_mov_reg_reg(codegen.state.code, 4, 5, codegen.wide)
+    systems_asm_pop_reg(codegen.state.code, 5, codegen.wide)
+    systems_asm_ret(codegen.state.code)
+}
+
+task systems_codegen_statement(codegen: SystemsCodegen, node_index: Number) -> Void {
+    entity statement = codegen.checker.arena.nodes[node_index]
+    when statement.kind == "Block" {
+        loop each statement.many as item { systems_codegen_statement(codegen, item) }
+    }
+    elsewhen statement.kind == "EntityDecl" {
+        systems_codegen_expr(codegen, statement.a)
+        systems_codegen_store_slot(codegen, statement.slot)
+    }
+    elsewhen statement.kind == "Assignment" {
+        when statement.s2 == "=" { systems_codegen_expr(codegen, statement.a) }
+        else {
+            systems_codegen_load_slot(codegen, statement.slot)
+            systems_asm_push_reg(codegen.state.code, 0, codegen.wide)
+            systems_codegen_expr(codegen, statement.a)
+            systems_asm_mov_reg_reg(codegen.state.code, 1, 0, codegen.wide)
+            systems_asm_pop_reg(codegen.state.code, 0, codegen.wide)
+            systems_codegen_binary_op(codegen, statement.s2)
+        }
+        systems_codegen_store_slot(codegen, statement.slot)
+    }
+    elsewhen statement.kind == "DisplayStmt" { systems_codegen_display(codegen, node_index) }
+    elsewhen statement.kind == "WhenStmt" { systems_codegen_when(codegen, node_index) }
+    elsewhen statement.kind == "LoopStmt" { systems_codegen_loop(codegen, node_index) }
+    elsewhen statement.kind == "BreakStmt" { systems_asm_jmp_label(codegen.state, codegen.break_targets[collections.length(codegen.break_targets) - 1], 0) }
+    elsewhen statement.kind == "ContinueStmt" { systems_asm_jmp_label(codegen.state, codegen.continue_targets[collections.length(codegen.continue_targets) - 1], 0) }
+    elsewhen statement.kind == "ReturnStmt" {
+        when statement.a >= 0 { systems_codegen_expr(codegen, statement.a) }
+        systems_asm_jmp_label(codegen.state, codegen.epilogue, 0)
+    }
+    elsewhen statement.kind == "UnsafeStmt" {
+        when statement.a >= 0 {
+            loop each codegen.checker.arena.nodes[statement.a].many as item { systems_codegen_statement(codegen, item) }
+        }
+    }
+    elsewhen statement.kind == "ExpressionStmt" { systems_codegen_expr(codegen, statement.a) }
+    else { core.assert(false, "cannot encode statement " + statement.kind) }
+}
+
+task systems_codegen_display(codegen: SystemsCodegen, node_index: Number) -> Void {
+    entity statement = codegen.checker.arena.nodes[node_index]
+    entity value = codegen.checker.arena.nodes[statement.a]
+    when value.kind == "TextLiteral" {
+        entity label = systems_codegen_string(codegen, value.s1)
+        systems_asm_mov_reg_abs(codegen.state, 0, label, 0)
+        systems_asm_call_label(codegen.state, "__rt_print_text", 0)
+        return
+    }
+    systems_codegen_expr(codegen, statement.a)
+    when statement.ty_name == "Boolean" { systems_asm_call_label(codegen.state, "__rt_print_bool", 0) }
+    else { systems_asm_call_label(codegen.state, "__rt_print_number", 0) }
+}
+
+task systems_codegen_when(codegen: SystemsCodegen, node_index: Number) -> Void {
+    entity end_label = systems_codegen_label(codegen, "when_end")
+    loop each codegen.checker.arena.nodes[node_index].many as branch_index {
+        entity branch = codegen.checker.arena.nodes[branch_index]
+        entity next_label = systems_codegen_label(codegen, "when_next")
+        when branch.a >= 0 {
+            systems_codegen_expr(codegen, branch.a)
+            systems_asm_test_reg_reg(codegen.state.code, 0, 0, false)
+            systems_asm_jcc_label(codegen.state, "z", next_label, 0)
+        }
+        when branch.b >= 0 {
+            loop each codegen.checker.arena.nodes[branch.b].many as item { systems_codegen_statement(codegen, item) }
+        }
+        systems_asm_jmp_label(codegen.state, end_label, 0)
+        systems_asm_label(codegen.state, next_label)
+    }
+    systems_asm_label(codegen.state, end_label)
+}
+
+task systems_codegen_loop(codegen: SystemsCodegen, node_index: Number) -> Void {
+    entity start_label = systems_codegen_label(codegen, "loop_start")
+    entity end_label = systems_codegen_label(codegen, "loop_end")
+    entity continue_label = systems_codegen_label(codegen, "loop_continue")
+    collections.push(codegen.break_targets, end_label)
+    collections.push(codegen.continue_targets, continue_label)
+    entity statement = codegen.checker.arena.nodes[node_index]
+    when statement.a < 0 {
+        systems_asm_label(codegen.state, start_label)
+        when statement.b >= 0 {
+            loop each codegen.checker.arena.nodes[statement.b].many as item { systems_codegen_statement(codegen, item) }
+        }
+        systems_asm_label(codegen.state, continue_label)
+        systems_asm_jmp_label(codegen.state, start_label, 0)
+    } else {
+        systems_codegen_expr(codegen, statement.a)
+        systems_codegen_store_slot(codegen, statement.counter_slot)
+        systems_asm_label(codegen.state, start_label)
+        systems_codegen_load_slot(codegen, statement.counter_slot)
+        systems_asm_cmp_reg_imm(codegen.state.code, 0, 0, codegen.wide)
+        systems_asm_jcc_label(codegen.state, "le", end_label, 0)
+        when statement.b >= 0 {
+            loop each codegen.checker.arena.nodes[statement.b].many as item { systems_codegen_statement(codegen, item) }
+        }
+        systems_asm_label(codegen.state, continue_label)
+        systems_codegen_load_slot(codegen, statement.counter_slot)
+        systems_asm_sub_reg_imm(codegen.state.code, 0, 1, codegen.wide)
+        systems_codegen_store_slot(codegen, statement.counter_slot)
+        systems_asm_jmp_label(codegen.state, start_label, 0)
+    }
+    systems_asm_label(codegen.state, end_label)
+    collections.remove_at(codegen.break_targets, collections.length(codegen.break_targets) - 1)
+    collections.remove_at(codegen.continue_targets, collections.length(codegen.continue_targets) - 1)
+}
+
+task systems_codegen_expr(codegen: SystemsCodegen, node_index: Number) -> Void {
+    core.assert(node_index >= 0, "missing expression")
+    entity expression = codegen.checker.arena.nodes[node_index]
+    when expression.kind == "NumberLiteral" { systems_asm_mov_reg_imm(codegen.state.code, 0, expression.n1, codegen.wide) }
+    elsewhen expression.kind == "BooleanLiteral" {
+        entity value = 0
+        when expression.f1 { value = 1 }
+        systems_asm_mov_reg_imm(codegen.state.code, 0, value, codegen.wide)
+    }
+    elsewhen expression.kind == "Identifier" { systems_codegen_load_slot(codegen, expression.slot) }
+    elsewhen expression.kind == "Unary" {
+        systems_codegen_expr(codegen, expression.a)
+        when expression.s1 == "-" { systems_asm_neg_reg(codegen.state.code, 0, codegen.wide) }
+        elsewhen expression.s1 == "not" {
+            systems_asm_test_reg_reg(codegen.state.code, 0, 0, codegen.wide)
+            systems_asm_setcc_al(codegen.state.code, "e")
+            systems_asm_movzx_eax_al(codegen.state.code)
+        }
+        else { core.assert(false, "unsupported unary '" + expression.s1 + "'") }
+    }
+    elsewhen expression.kind == "Binary" { systems_codegen_binary(codegen, node_index) }
+    elsewhen expression.kind == "Call" { systems_codegen_call(codegen, node_index) }
+    else { core.assert(false, "cannot encode expression " + expression.kind) }
+}
+
+task systems_codegen_binary(codegen: SystemsCodegen, node_index: Number) -> Void {
+    entity expression = codegen.checker.arena.nodes[node_index]
+    entity op = expression.s1
+    when op == "and" or op == "or" {
+        entity short_label = systems_codegen_label(codegen, "short")
+        entity end_label = systems_codegen_label(codegen, "bool_end")
+        systems_codegen_expr(codegen, expression.a)
+        systems_asm_test_reg_reg(codegen.state.code, 0, 0, codegen.wide)
+        entity skip_condition = "z"
+        when op == "or" { skip_condition = "nz" }
+        systems_asm_jcc_label(codegen.state, skip_condition, short_label, 0)
+        systems_codegen_expr(codegen, expression.b)
+        systems_asm_test_reg_reg(codegen.state.code, 0, 0, codegen.wide)
+        systems_asm_setcc_al(codegen.state.code, "ne")
+        systems_asm_movzx_eax_al(codegen.state.code)
+        systems_asm_jmp_label(codegen.state, end_label, 0)
+        systems_asm_label(codegen.state, short_label)
+        entity short_value = 0
+        when op == "or" { short_value = 1 }
+        systems_asm_mov_reg_imm(codegen.state.code, 0, short_value, codegen.wide)
+        systems_asm_label(codegen.state, end_label)
+        return
+    }
+    systems_codegen_expr(codegen, expression.a)
+    systems_asm_push_reg(codegen.state.code, 0, codegen.wide)
+    systems_codegen_expr(codegen, expression.b)
+    systems_asm_mov_reg_reg(codegen.state.code, 1, 0, codegen.wide)
+    systems_asm_pop_reg(codegen.state.code, 0, codegen.wide)
+    systems_codegen_binary_op(codegen, op)
+}
+
+task systems_codegen_binary_op(codegen: SystemsCodegen, op: Text) -> Void {
+    when op == "+" { systems_asm_add_reg_reg(codegen.state.code, 0, 1, codegen.wide) }
+    elsewhen op == "-" { systems_asm_sub_reg_reg(codegen.state.code, 0, 1, codegen.wide) }
+    elsewhen op == "*" { systems_asm_imul_reg_reg(codegen.state.code, 0, 1, codegen.wide) }
+    elsewhen op == "/" or op == "%" {
+        when codegen.wide { systems_asm_cqo(codegen.state.code) }
+        else { systems_asm_cdq(codegen.state.code) }
+        systems_asm_idiv_reg(codegen.state.code, 1, codegen.wide)
+        when op == "%" { systems_asm_mov_reg_reg(codegen.state.code, 0, 2, codegen.wide) }
+    }
+    elsewhen op == "<" or op == "<=" or op == ">" or op == ">=" or op == "==" or op == "!=" {
+        systems_asm_cmp_reg_reg(codegen.state.code, 0, 1, codegen.wide)
+        entity condition = "e"
+        when op == "<" { condition = "l" }
+        elsewhen op == "<=" { condition = "le" }
+        elsewhen op == ">" { condition = "g" }
+        elsewhen op == ">=" { condition = "ge" }
+        elsewhen op == "!=" { condition = "ne" }
+        systems_asm_setcc_al(codegen.state.code, condition)
+        systems_asm_movzx_eax_al(codegen.state.code)
+    }
+    else { core.assert(false, "unsupported operator '" + op + "'") }
+}
+
+task systems_codegen_call(codegen: SystemsCodegen, node_index: Number) -> Void {
+    entity call = codegen.checker.arena.nodes[node_index]
+    when call.callee_kind == "native_task" {
+        loop each call.many as argument {
+            systems_codegen_expr(codegen, argument)
+            systems_asm_push_reg(codegen.state.code, 0, codegen.wide)
+        }
+        systems_asm_call_label(codegen.state, "__task_" + core.to_text(call.function_index), 0)
+        when collections.length(call.many) > 0 {
+            systems_asm_add_reg_imm(codegen.state.code, 4, codegen.slot_size * collections.length(call.many), codegen.wide)
+        }
+        return
+    }
+    core.assert(call.callee_kind == "native_builtin", "unresolved call '" + call.s2 + "'")
+    entity builtin = call.builtin_index
+    when builtin == 0 {
+        systems_codegen_expr(codegen, call.many[0])
+        systems_asm_call_label(codegen.state, "__rt_alloc", 0)
+    }
+    elsewhen builtin == 1 {
+        systems_codegen_expr(codegen, call.many[0])
+        systems_asm_call_label(codegen.state, "__rt_free", 0)
+    }
+    elsewhen builtin == 2 or builtin == 6 {
+        systems_codegen_expr(codegen, call.many[0])
+        systems_asm_mov_reg_ptr(codegen.state.code, 0, 0, 0, codegen.wide)
+    }
+    elsewhen builtin == 3 or builtin == 7 {
+        systems_codegen_expr(codegen, call.many[0])
+        systems_asm_push_reg(codegen.state.code, 0, codegen.wide)
+        systems_codegen_expr(codegen, call.many[1])
+        systems_asm_pop_reg(codegen.state.code, 1, codegen.wide)
+        systems_asm_mov_ptr_reg(codegen.state.code, 1, 0, 0, codegen.wide)
+    }
+    elsewhen builtin == 4 {
+        systems_codegen_expr(codegen, call.many[0])
+        systems_asm_mov_reg_byte_ptr(codegen.state.code, 0, 0, 0)
+    }
+    elsewhen builtin == 5 {
+        systems_codegen_expr(codegen, call.many[0])
+        systems_asm_push_reg(codegen.state.code, 0, codegen.wide)
+        systems_codegen_expr(codegen, call.many[1])
+        systems_asm_pop_reg(codegen.state.code, 1, codegen.wide)
+        systems_asm_mov_byte_ptr_reg(codegen.state.code, 1, 0, 0)
+    }
+    elsewhen builtin == 8 {
+        systems_codegen_expr(codegen, call.many[0])
+        systems_asm_push_reg(codegen.state.code, 0, codegen.wide)
+        systems_codegen_expr(codegen, call.many[1])
+        systems_asm_pop_reg(codegen.state.code, 2, codegen.wide)
+        systems_asm_out_dx_al(codegen.state.code)
+    }
+    elsewhen builtin == 9 {
+        systems_codegen_expr(codegen, call.many[0])
+        systems_asm_mov_reg_reg(codegen.state.code, 2, 0, codegen.wide)
+        systems_asm_xor_reg_reg(codegen.state.code, 0, 0, codegen.wide)
+        systems_asm_in_al_dx(codegen.state.code)
+    }
+    else { core.assert(false, "unsupported builtin index " + core.to_text(builtin)) }
+}
+
+task systems_codegen_generate(checker: SystemsCheck, analysis: SystemsNativeAnalysis, slot_size: Number) -> SystemsLinkObject {
+    entity codegen = systems_codegen_new(checker, analysis, slot_size)
+    entity index = 0
+    loop each analysis.tasks as native_task {
+        systems_codegen_emit_function(codegen, "__task_" + core.to_text(index), checker.arena.nodes[native_task.body].many, native_task.max_slots, collections.length(native_task.params), native_task.return_type)
+        index += 1
+    }
+    systems_codegen_emit_function(codegen, "__script__", analysis.script.statements, analysis.script.max_slots, 0, "")
+    entity assembled = systems_asm_assemble_object(codegen.state)
+    core.assert(assembled.ok, assembled.message)
+    entity code_symbols: SystemsAsmSymbol[] = []
+    entity data_symbols: SystemsAsmSymbol[] = []
+    loop each codegen.state.symbols as symbol {
+        when symbol.section == "code" { collections.push(code_symbols, symbol) }
+        else { collections.push(data_symbols, symbol) }
+    }
+    return SystemsLinkObject("program", assembled.code, assembled.data, code_symbols, data_symbols, assembled.relocations)
+}

@@ -13,7 +13,12 @@ from dataclasses import dataclass, field
 
 from .bytecode import BytecodeFormatError, BytecodeProgram
 from .codegen import BytecodeGenerator, CodegenError
-from .diagnostics import MTX_IO_ERROR, DiagnosticBag, Phase
+from .diagnostics import (
+    MTX_IO_ERROR,
+    MTX_SOURCE_TOO_COMPLEX,
+    DiagnosticBag,
+    Phase,
+)
 from .includes import expand_file_includes
 from .lexer import Lexer
 from .parser import Parser
@@ -45,15 +50,18 @@ def compile_source(
     base_dir: str | None = None,
 ) -> CompilationResult:
     diagnostics = DiagnosticBag(file=file, source=source)
-    tokens = Lexer(source, file=file, diagnostics=diagnostics).tokenize()
-    program_ast = Parser(tokens, file=file, diagnostics=diagnostics).parse()
-    program_ast = expand_file_includes(
-        program_ast,
-        file=file,
-        base_dir=base_dir or os.getcwd(),
-        diagnostics=diagnostics,
-    )
-    analysis = analyze(program_ast, file=file, diagnostics=diagnostics)
+    try:
+        tokens = Lexer(source, file=file, diagnostics=diagnostics).tokenize()
+        program_ast = Parser(tokens, file=file, diagnostics=diagnostics).parse()
+        program_ast = expand_file_includes(
+            program_ast,
+            file=file,
+            base_dir=base_dir or os.getcwd(),
+            diagnostics=diagnostics,
+        )
+        analysis = analyze(program_ast, file=file, diagnostics=diagnostics)
+    except RecursionError:
+        return _source_too_complex(diagnostics, source, file)
 
     result = CompilationResult(
         diagnostics=diagnostics, analysis=analysis, source=source, file=file
@@ -80,9 +88,40 @@ def compile_source(
             exc.code, exc.message, suggestion=exc.suggestion, phase=Phase.COMPILER
         )
         return result
+    except RecursionError:
+        return _source_too_complex(diagnostics, source, file, analysis)
 
     result.program = bytecode
     return result
+
+
+def _source_too_complex(
+    diagnostics: DiagnosticBag,
+    source: str,
+    file: str,
+    analysis: AnalysisResult | None = None,
+) -> CompilationResult:
+    """Report a pathological source as MTX1015 instead of crashing.
+
+    The parser and the analyser are recursive, so a source with thousands of
+    nested parentheses — or one expression with thousands of operators — can
+    exhaust the interpreter's stack.  That is a property of the input, not an
+    internal invariant violation, so it is reported with the normal diagnostic
+    block rather than escaping as a Python traceback.
+    """
+
+    diagnostics.error(
+        MTX_SOURCE_TOO_COMPLEX,
+        "This source is nested too deeply for the compiler to analyse.",
+        suggestion=(
+            "Split the expression into smaller steps: store part of it in an "
+            "entity, or move half of it into its own task."
+        ),
+        phase=Phase.COMPILER,
+    )
+    return CompilationResult(
+        diagnostics=diagnostics, analysis=analysis, source=source, file=file
+    )
 
 
 def read_source(path: str) -> str:

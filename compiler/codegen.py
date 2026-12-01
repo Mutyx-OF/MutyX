@@ -326,7 +326,14 @@ class BytecodeGenerator:
             self._emit(Op.STORE, counter_slot, line=line)
             self._emit(Op.JUMP, condition, line=line)
             self.ir.mark(start)
-            self._block(stmt.body)
+            # A counted loop is still a loop: `break` leaves it and
+            # `continue` jumps to the counter step.  Without this entry the
+            # code generator rejected both inside `loop N { ... }`.
+            self.loops.append((end, step))
+            try:
+                self._block(stmt.body)
+            finally:
+                self.loops.pop()
             self.ir.mark(step)
             self._emit(Op.LOAD, counter_slot, line=line)
             self._constant(1, line)
@@ -469,6 +476,17 @@ class BytecodeGenerator:
             return expr.ty
 
         if isinstance(expr, ast.Unary):
+            # The positive magnitude of the signed minimum is not itself an
+            # encodable Number constant. Fold this one spelling into the
+            # minimum so bytecode images preserve the full signed 64-bit range.
+            if (
+                expr.op == "-"
+                and isinstance(expr.operand, ast.NumberLiteral)
+                and not expr.operand.is_decimal
+                and expr.operand.raw == "9223372036854775808"
+            ):
+                self._constant(-(2**63), line)
+                return expr.ty
             self._expr(expr.operand)
             unary_ops = {"-": Op.NEG, "not": Op.NOT, "~": Op.BNOT}
             self._emit(unary_ops[expr.op], line=line)

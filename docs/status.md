@@ -1,130 +1,152 @@
-# MutyX Implementation Status
+﻿# MutyX Implementation Status
 
-**Version: MutyX 0.3.0** — managed mode, bytecode format 1.1, runtime 1.1;
-LLVM native back end (Windows, Linux, FreeBSD executables); Systems native
-compiler (i386 and a true 64-bit x86_64 ABI) and native disassembly. **Systems
-is paused** since Phase 16. Last updated: 2026-11-23 (LLVM back end). Test
-suite: **410 automated tests, all passing**, 1 skipped (the optional `objdump`
-cross-check runs only where objdump is installed); real native Windows builds
-and QEMU boots of compiled i386 and 64-bit programs are included.
+**Version: MutyX 0.3.0** â€” managed compiler and CLI, LLVM native backend, and
+Systems x86 backend. Last updated: 2026-12-01. Test counts and verified scope
+for this checkout are listed below and in [testing.md](testing.md).
 
 This file is deliberately blunt: it lists what is real, what is partial and
 what does not exist.
 
-## Delivered and tested (MutyX 0.3)
+## Current status
 
-| Area | Status | Evidence |
+| Area | Current state | Evidence |
 | --- | --- | --- |
-| Lexer | complete | `tests/test_lexer.py` (14 tests) |
-| Parser + AST | complete, multi-error recovery | `tests/test_parser.py` (28 tests) |
-| Static type system | primitives, lists, structures | `tests/test_semantic.py` (52 tests) |
-| Diagnostics | codes `MTX1xxx`–`MTX4xxx`, block format, typo suggestions | semantic/loader/runtime tests |
-| IR | labels, stack analysis, debug lines | `compiler/ir.py`, codegen tests |
-| Bytecode `.mtyxc` | writer, reader, CRC, verifier, format 1.1 | `tests/test_bytecode.py` (24 tests) |
-| Bytecode generator | functions, constants, widening, lists, structures | `tests/test_codegen.py` (16 tests) |
-| Virtual machine | 35 opcodes, frames, calls, builtins, list/field ops | `tests/test_vm.py` (36 tests) |
-| Managed memory | Text, lists and structures on the heap | `tests/test_structures.py` |
-| Garbage collector | mark & sweep over object graphs, cycles, automatic + `core.gc()` | `tests/test_vm.py`, `tests/test_structures.py` |
-| Arrays | typed lists, literals, indexing, assignment, `loop each` | `tests/test_arrays.py` (23 tests) |
-| Structures | constructors, fields, nested values, structures in lists | `tests/test_structures.py` (16 tests) |
-| Standard library | `core`, `math`, `text`, `time`, `random`, `filesystem`, `system`, `collections` | VM + `tests/test_collections.py` (11 tests) |
-| CLI | `build`, `run`, `check`, `inspect`, `version`, `help` | `tests/test_cli.py` (25 tests) |
-| Interactive input | `core.read_line`, `core.write` (flushing), `text.slice` | calculator tests |
-| MutyX Calculator | interactive CLI calculator + Windows launchers | `tests/test_calculator.py` (26 tests) |
-| Examples | 6 programs compiled and executed | `tests/test_examples.py` |
-| Systems bootstrap | ELF32 multiboot image, x86 encoder, QEMU boot | `tests/test_native.py` (23 tests) |
-| Systems compiler | `.mtyx` subset -> x86 instructions -> relocatable object -> ELF | `tests/test_native_compiler.py` (32 tests) |
-| Systems language surface | `unsafe`, pointers, alloc/free, volatile, port I/O | same file, QEMU boot tests |
-| Systems linker + kernel entry | kernel/runtime object linked with program, symbol/relocation resolution | `systems/backend/linker.py`, linker tests |
-| Systems 64-bit ABI | REX.W values/pointers, 64-bit Numbers, 16-byte allocator headers, heap and stack in a 16 MiB high virtual window above 4 GiB | `tests/test_longmode.py` (21 tests) |
-| Systems native tooling | `native disasm`: decoder for the emitted 32-bit and REX.W instruction subset, labels and `<symbol>` targets, complete coverage of compiled images | `tests/test_disasm.py` (19 tests) |
-| LLVM native back end | shared front end -> LLVM IR -> clang/lld -> Windows PE32+, static Linux ELF, static FreeBSD ELF; checked 64-bit arithmetic, Text, tasks, recursion, control flow, 11 builtins | `tests/test_llvm.py` (41 tests, 7 native builds) |
-| Local includes | `include "lib/file.mtyx"` resolved relative to the including file, expanded before semantic analysis so both backends agree; declarations only, include-once, cycle and redeclaration errors | `tests/test_includes.py` (17 tests) |
-| Documentation | language, architecture, bytecode, VM, CLI, native, status, testing | this `docs/` tree |
+| Managed compiler | Lexer through bytecode writer/verifier and source pipeline have MutyX implementations under `bootstrap/`; differential suites compare compiler products with Python. The native AST-to-LLVM lowerer also implements the advertised non-thread surface and a tested subset of native thread-task operations. | `tests/test_*_port.py` |
+| Managed CLI and VM | The managed CLI and LLVM actions are ported. All eight Systems native commands (`build`, `build64`, `demo`, `demo64`, `disasm`, `info`, `run`, `run64`) now dispatch through MutyX. QEMU discovery, bounded boot capture and output checks are wired, but live boot could not be exercised because QEMU is not installed here. | `tests/test_cli_*_port.py`, `tests/test_cli_native_port.py`, `tests/test_cli_llvm_build_port.py`, `tests/test_system_run.py`, `tests/test_threads.py`, `tests/test_text_runtime.py` |
+| GUI and 3D | The MutyX pagoda app renders 2,408 depth-tested cubes through Windows OpenGL 1.1. It includes mouse-drag orbit, wheel zoom, keyboard controls, clickable day/sunset/night modes, and amber lantern emission at night. The runtime pumps Win32 mouse and paint events while drawing. | `gui/pagoda.mtyx`, `stdlib/graphics3d.py`, `compiler/llvm/runtime_c.py`, `docs/graphics3d.md` |
+| Standard library | 129 APIs have managed signatures and dispatch. Their bodies still execute through Python host implementations in `stdlib/`; `system.run`, marker-bounded `system.run_until`, `filesystem.file_size`, and `filesystem.remove_file` provide process and temporary-file primitives used by the toolchain. A pure-MutyX implementation is outstanding. | `stdlib/`, `bootstrap/builtins.mtyx`, `bootstrap/run.mtyx` |
+| LLVM native backend | Windows executables run locally; Linux and FreeBSD targets cross-build. The LLVM lowerer recognizes all 129 registered builtins, including native thread-task paths for scalar, primitive-list and structure arguments, dynamic task names across differing arities with a common parameter-type prefix, and same-arity signatures with differing parameter types when arguments are literals or homogeneous list variables. Mismatches are checked synchronously and reported with `MTX4011`. It also supports copied arguments, typed joins, worker-error propagation, wait/done and invalid-handle diagnostics. Structure and list-of-structure display and `core.to_text` now recursively format fields. `system.run` launches argv and captures stdout, stderr and exit status; `system.run_until` merges child output, detects a marker and stops the child on marker or timeout. Native memory uses a 2 GiB OS-reserved, demand-committed arena without collection. MutyX ports include the textual IR builder, typed frame slots, checked arithmetic, AST lowering for tasks/expressions/control flow/lists/structures and all 129 registered builtins, the runtime declarations, the exact C runtime payload, target construction/discovery and all four `llvm` CLI actions. Complete modules compare byte for byte with Python; generated IR compiles, a MutyX-lowered fixture runs natively, and process capture matches managed behavior on the host. Verified self-hosting progress: a native CLI checked its complete source and built a second-generation native CLI. | `tests/test_cli_llvm_build_port.py`, `tests/test_llvm_args_port.py`, `tests/test_llvm_builder_port.py`, `tests/test_llvm_codegen_port.py`, `tests/test_llvm_ast_codegen_port.py`, `tests/test_llvm_filesystem_toolchain_port.py`, `tests/test_llvm_system_run_port.py`, `tests/test_llvm_runtime_c_port.py`, `tests/test_llvm_toolchain_port.py`, `tests/test_llvm_discovery_port.py`, `tests/test_llvm_standalone_port.py`, `docs/llvm.md` |
+| Standalone compilation | A native executable built from `bootstrap/standalone.mtyx` compiles that source itself to an image byte-identical to Python's output. This proves standalone source-to-bytecode compilation, not Python-free execution of arbitrary bytecode. | `tests/test_llvm_standalone_port.py` |
+| Systems backend | The documented native subset, disassembler, and QEMU run orchestration now have MutyX ports. The QEMU runner uses the host marker-capture process primitive; its discovery/missing-tool path is tested, but actual boot output remains unverified on this machine because QEMU is absent. | `systems/`, `bootstrap/systems_encoder.mtyx`, `bootstrap/systems_elf.mtyx`, `bootstrap/systems_assembler.mtyx`, `bootstrap/systems_linker.mtyx`, `bootstrap/systems_kernel.mtyx`, `bootstrap/systems_longmode.mtyx`, `bootstrap/systems_kernel64.mtyx`, `bootstrap/systems_checker.mtyx`, `bootstrap/systems_codegen.mtyx`, `bootstrap/systems_driver.mtyx`, `bootstrap/systems_disasm.mtyx`, `tests/test_systems_*.py`, `tests/test_cli_native_port.py` |
 
-Language features that genuinely work: variables with inference and explicit
-types; `Number`, `Decimal`, `Text`, `Boolean`, `Void`; typed lists (`Number[]`,
-`Text[]`, structure lists) with literals, indexing, element assignment and
-`loop each`; structure declarations, construction (`Point(1, 2.5)`), field read
-and write (including `point.x += 1` and `points[0].x = 9`); arithmetic,
-comparison, Boolean logic with short-circuiting; `display` (including nested
-list/structure formatting); `when`/`elsewhen`/`else`; counted and infinite
-`loop` with `break`/`continue`; tasks with parameters, returns, forward
-references and recursion; `include` for the standard library **and for local
-`.mtyx` files** (an included file contributes its structures, tasks and stdlib
-includes; include-once; cycles are `MTX1013` and redeclarations `MTX2007`);
-line-based interactive input; comments and escapes.
+The current test tree has 54 `test_*.py` files and 274 test methods by source
+inspection. The latest full run, before the new LLVM port suites, completed
+194 methods with seven failures;
+the identified causes have been fixed and relevant targeted rechecks are
+passing, including the include-expansion, image metadata/debug, and bytecode
+writer corpora. All seven failure-causing cases have passed targeted reruns;
+the complete suite has not yet been repeated as one run.
+See [testing.md](testing.md) for the verification record and limits.
 
-A complete non-trivial program written in the language lives at
-`examples/calculator.mtyx`: an interactive calculator with number validation,
-left-to-right chaining, graceful error messages and no host-language help
-(it still uses Text scanning rather than lists; lists become worthwhile when
-operator precedence and history are added). It runs in managed mode and also
-compiles to a native executable
-(`mutyx llvm build examples/calculator.mtyx`).
+## Remaining gaps
 
-## Partial / honest caveats
+* Replace the native LLVM runtime's fixed 2 GiB bump arena with a collector;
+  `core.gc` is currently a no-op in native output.
+* Add nested-list and map types; both remain language gaps.
+* Expand LLVM lowering/runtime parity for unsupported language and builtin edge
+  cases. Native structure display and `core.to_text` are now supported,
+  including nested structures and lists of structures.
+* Expand the Systems backend beyond its documented x86 subset; it cannot yet
+  compile the managed compiler.
+* Move managed builtin behavior out of the Python host where MutyX implementations
+  are still missing. Keep only explicit OS primitives at the host boundary.
+* Run the complete test suite in one pass and verify a live QEMU boot when QEMU
+  is available; current native checks are targeted and cross-target builds.
 
-| Item | Caveat |
-| --- | --- |
-| Nested lists | `Number[][]` is rejected (`MTX2001`); one element level only. |
-| List element compound assignment | `xs[i] += 1` is rejected with `MTX2010`; write `xs[i] = xs[i] + 1`. |
-| Structure forward references | A structure can only use structures declared earlier in the file. |
-| Maps / dictionaries | Not implemented; no stub API. `collections` covers lists only. |
-| Systems mode | Native compilation works for a Number/Boolean/Pointer subset on **i386 and x86_64 long mode**. The 64-bit target uses 64-bit values/pointers and a 16 MiB high window for heap/stack; the image itself and the i386 path stay below 4 MiB. No Text values, structures, lists, imports, interrupts, paging API or kernel services. |
-| LLVM native subset | Typed lists (literals, indexing, element assignment, `loop each`, `collections.length`/`push`, display) and structures (construction, fields, `+=`, lists of structures) work natively, as do the bitwise operators, `filesystem.read_bytes`/`exists`, `text.code_at`/`text.from_code`/`text.from_codes` (ASCII 1..127 in both modes), `system.blit`/`system.blit_cells` (raw pixels and character cells, both written without allocating a Text), all eighteen `window` calls (including borderless windows via `frameless`/`drag` and whole-window translucency via `opacity`) (a real Win32 window with a GDI back buffer, Segoe UI text, antialiased rounded shapes and per-monitor DPI scaling, Windows targets only - a Linux/FreeBSD native compiles and panics with `MTX4006` at `window.open` - with `--gui` linking the desktop subsystem), and the nine `networking` calls (blocking TCP over raw syscalls or `ws2_32`, a fixed 64-handle table, IPv4 literals only, `send` looping until every byte is written). Rejected with `MTX5002` (never lowered to something that behaves differently): `display` of a structure, lists of lists, `math.pow`, `collections.sort_*`, file writing, `random`, `time.now`. `core.read_line`, the `text` helpers (`trim`, `slice`, `char_at`, `starts_with`, `ends_with`, `contains`, `index_of`), `text.split`, `collections.join` and `math.floor`/`ceil`/`round`/`sqrt` (the `llvm.sqrt.f64` instruction, no libm) are native, so `examples/calculator.mtyx` builds for all three targets. Memory is a 64 MiB static arena with no `free` and no collector, so Text/list/structure temporaries accumulate; the `filesystem.read_bytes` limit is 5 MiB and both numbers come from `runtime/limits.py`, so managed mode fails at the same size with the same `MTX4006`. Panic messages are fixed strings (same `MTX4xxx` codes, shorter wording) and `display` writes LF where the VM emits CRLF on Windows. `Decimal` printing uses six fractional digits (managed mode prints host `repr(float64)`). Linux and FreeBSD binaries are built but were not executed in this environment. See `docs/llvm.md`. |
-| Systems pointers | Unchecked inside `unsafe`; both allocators are first-fit without coalescing or double-free detection. The i386 allocator stops at `__heap_end` (its stack bottom); the 64-bit allocator stops at `0x100FF0000`. Both return a null `Pointer` when full, but the language has no null literal/test yet. |
-| Native disassembly | `native disasm` compiles source and lists the code with symbols; a saved `.elf` cannot be disassembled with names because the image has no symbol table and no code/data boundary. The decoder covers the emitted 32-bit and REX.W forms only (no other REX prefixes, no RIP-relative addressing). |
-| Standard library | `core`, `math`, `text`, `time`, `random`, `filesystem`, `system`, `collections`, `networking` (TCP, in both modes: the native runtime uses raw syscalls on Linux/FreeBSD and `ws2_32` on Windows) and `window` (a real desktop window: Tk managed, Win32 + GDI native; both record their drawing headlessly so the two can be compared). No stub functions and nothing registered as planned-but-missing. Native networking has a 64-socket table and, having no resolver, accepts IPv4 literals only; native windows are Windows-only and one per process. |
-| Parser error recovery | Recovers at statement/block granularity, capped at 25 syntax errors; a missing `}` can be attributed to the wrong block. |
-| Optimiser | None. The IR is designed to host one (0.5). |
-| Debugger / formatter / `package` | Not implemented; the CLI rejects those commands. |
-| `Number` | Signed 64-bit with overflow checks (`MTX4003`), not arbitrary precision. |
-| `Decimal` | Host float64 (IEEE-754). |
-| GC | Stop-the-world, threshold based; cycles through lists and structures are collected. Heap accounting charges list size at allocation, not on later growth. |
-| Filesystem sandbox | Optional `MUTYX_FS_ROOT`; no capability system yet. |
-| Concurrency | None. No threads, async or processes. |
-| Program input | Line-based only (`core.read_line`). No command-line arguments, no raw stdin. |
+## Next steps toward the full port
 
-## Milestone table (from the master plan)
+1. Remove the native fixed-arena limit by adding a safe collector or an
+   equivalent bounded-memory strategy, with stress and live-value tests.
+2. Implement nested-list and map types through parsing, analysis, bytecode,
+   managed execution and native lowering.
+3. Close the remaining native LLVM and Systems gaps and move remaining
+   host-implemented library behavior behind MutyX code or explicit OS calls.
+4. Keep differential tests green, repeat the full test suite, and verify QEMU
+   boot behavior on a machine with QEMU installed.
 
-| Milestone | Planned content | State |
-| --- | --- | --- |
-| **MutyX 0.1** | lexer, parser, AST, type checker, variables, types, display, arithmetic, conditions, loops, initial bytecode, VM, `.mtyxc` run | **Delivered** |
-| **MutyX 0.2** | functions, returns, scopes, imports, better diagnostics, bytecode validation | **Delivered**: tasks, recursion, scopes, includes, verified bytecode, multi-error parsing, typo suggestions, `mutyx inspect` |
-| **MutyX 0.3** | arrays, structures, automatic memory management, GC | **Delivered**: typed lists, structure values, `loop each`, `collections`, cyclic GC, bytecode format 1.1 |
-| **MutyX 0.4** | stdlib, filesystem, networking, time, math | `math`, `text`, `time`, `random`, `filesystem`, `system`, `core`, `collections` and `networking` (TCP) delivered; `window` (desktop windows) and the `gui/` toolkit are delivered |
-| **MutyX 0.5** | optimisation, debugging, formatter, tooling | Not started; IR and debug line tables are the foundation |
-| **MutyX 1.0** | stable spec, reliable compiler/VM, package manager, cross-platform runtime, docs | Not started; documentation describes 0.3 only |
-| **MutyX LLVM back end** | native output through LLVM, multi-platform, documented dependency | **Delivered (Phase 16-20, subset):** IR lowering for scalars, Text, lists, structures, bitwise operators, tasks, control flow, standard input, binary files and a terminal framebuffer; Windows/Linux/FreeBSD targets; managed front end reused; the calculator and `lists` examples build natively; structures and most stdlib rejected with `MTX5002`. Phase 20 made `text.from_code`/`code_at` ASCII-only in both modes and gave `filesystem.read_bytes` a real 5 MiB limit shared with the arena budget; the DOOM port started with the WAD palette and picture decoder (Phase 20), continued with the map lumps - `VERTEXES`/`THINGS`/`LINEDEFS`/`SECTORS` read into structures (Phase 21) - and now translates the real C source under `doom/`: `tables.c`'s 16 385 fine-table entries with `SlopeDiv`/`R_PointToAngle`/`R_PointToDist`, and `m_fixed.c`'s 16.16 arithmetic (Phase 22). `math.floor`/`ceil`/`round` lower natively (the `Decimal -> Number` conversion fixed point needs), a launchable game runs on real map data with two-sided walls and per-band texture names from `SIDEDEFS` (Phases 23-25) |
-| **MutyX Systems 0.x** | native x86_64 backend, freestanding mode, explicit memory, hardware, linker, bootable output | **Paused (Phase 16):** i386 and true 64-bit ABI delivered, with `unsafe`, allocators, relocatable linker, kernel-entry objects and QEMU boots; all of it still tested. **Interrupts/exceptions, paging API, drivers and kernel services not implemented** |
-| **Vareon 0.x** | x86_64 OS, kernel, drivers, userspace, desktop | **Not started**, by design — the master prompt forbids pretending it exists before Systems mode works |
+## Self-hosting progress (MutyX port)
 
-## Next three concrete steps
+The compiler is being rewritten in MutyX, one stage at a time, and every stage
+is held to the Python implementation by a differential harness
+(`tests/test_*_port.py`) rather than being declared done. The port lives in
+`bootstrap/`.
 
-1. **Grow the native surface:** `math.pow` and `collections.sort_*`, then a
-   real native allocator/GC to replace the 64 MiB
-   arena (`docs/llvm.md`). The DOOM port decides the order: the fine tables and
-   fixed point are translated (`Phases/phase22.md`), a launchable game runs on
-   real map data (`Phases/phase23.md`) with two-sided walls and texture bands
-   from `SIDEDEFS` (`Phases/phase24.md`), so real texture columns are
-   wired in (`TEXTURE1`/`PNAMES` composed once per texture, sampled through
-   `PLAYPAL` and masked, `Phases/phase26.md` and `phase27.md`), followed by
-   flats, texture offsets/pegging and a terminal-aware 96x30 viewport
-   (`Phases/phase28.md`); a BSP walk order and a radius-based collision pass
-   are next.
-2. **Execute the cross builds:** run the Linux and FreeBSD binaries on those
-   systems (or under a user-mode emulator) before claiming execution there.
-3. **Resume Systems when asked:** the next milestone is still the IDT, CPU
-   exceptions and a panic path, then guard pages; after that maps/nested lists
-   and the 0.4 networking module on the managed side.
+| Stage | Python | Lines | MutyX port | Evidence |
+| --- | --- | --- | --- | --- |
+| Tokens | `compiler/tokens.py` | 173 | `bootstrap/tokens.mtyx` | all 59 token kinds |
+| Lexer | `compiler/lexer.py` | 375 | `bootstrap/lexer.mtyx` | every repository source token for token, plus 36 adversarial sources |
+| AST arena | `compiler/ast_nodes.py` | 257 | `bootstrap/ast.mtyx` | parser dump identity |
+| Parser | `compiler/parser.py` | 946 | `bootstrap/parser.mtyx` | every repository source node for node, in breadth-first arena order |
+| Includes | `compiler/includes.py` | 190 | `bootstrap/includes.mtyx` | every repository source's expanded tree, node for node |
+| Type model | `compiler/typesystem.py` | 147 | `bootstrap/types.mtyx` | used by the two below |
+| Semantic pass 1 | `compiler/semantic.py` | ~430 | `bootstrap/semantic.mtyx` | every repository source's signatures and module resolutions |
+| Operator type rules | `compiler/semantic.py` | ~150 | `bootstrap/typecheck.mtyx` | 2,211 operator/type combinations |
+| Semantic pass 2 | `compiler/semantic.py` | ~816 | `bootstrap/analyze.mtyx` | every repository source plus 74 cases; every node's type, slot, callee, field index and the full diagnostic stream |
+| Diagnostics formatting | `compiler/diagnostics.py` | 330 | `bootstrap/diagnostics.mtyx` | ten diagnostics compared block for block: header phases and severities, code/file/line/column, note and suggestion blocks, clamped line/column, the quoted source line and its caret (empty lines quoted, over-long and out-of-range lines not, a foreign file not), the error filter, first-error lookup, and the ANSI colors the CLI enables; the pipeline's failure reports (first code plus every rendered block) match on lexical, syntax, include and semantic failures, including an included file's own error labelled with that file's name; the semantic port carries the suggestion text too - `mismatch_suggestion`, the did-you-mean fallbacks, the module lists and the fix-it hints - with difflib's nearest-match ranking left unported (a close miss gets Python's own fallback text). Operator errors now carry Python's per-operator wording as well: boolean, bitwise, arithmetic, equality, ordering and both unary forms each report their own problem line and suggestion (six dedicated fixtures) |
+| IR | `compiler/ir.py` | 178 | `bootstrap/ir.mtyx` | every source's functions: max stack, assembled bytes, debug lines, and five malformed-IR errors |
+| Code generator | `compiler/codegen.py` | 578 | `bootstrap/codegen.mtyx` | every source: function table, code bytes, debug lines, constant pool, metadata |
+| JSON reader | Ã¢â‚¬â€ (new, unblocks `bytecode.py`) | Ã¢â‚¬â€ | `bootstrap/json.mtyx` | the metadata/debug sections of every image plus hand-written documents, identical to Python's `json` |
+| Bytecode format (reader, CRC, verifier, writer) | `compiler/bytecode.py` | 892 | `bootstrap/bytecode.mtyx` | reader: every source's image identical row for row (header, constant pool, function table, debug lines, every decoded instruction), 21 truncations, broken magic/trailer/checksum and 25 CRC-fixed structural corruptions compared by diagnostic code; writer: the same images written back **byte for byte** (`to_bytes`), plus crafted constants (i64 edges, `-0.0`, subnormal, infinities, NUL and 2/3/4-byte UTF-8), every type code, a non-default header (entry 1, flags `0x10`, format 1.3, runtime 1.7) and canonical metadata (sorting, duplicate keys, escapes, empty sections) |
+| Bytecode listing (`inspect`) | `compiler/bytecode.py` (`disassemble`) | Ã¢â‚¬â€ | `bootstrap/listing.mtyx` | every function and instruction row byte for byte against Python on four sources, a Python-built image and the `-f` filter: the function header, the zero-padded offset, the 14/28-column padding and its trailing spaces, `; line N` from the debug table, and `repr` for Number, Decimal, Text and Boolean constants including quote selection and the `\t`/`\n`/`\xNN` escapes |
+| Pipeline (source Ã¢â€ â€™ image) | `compiler/pipeline.py` | 168 | `bootstrap/pipeline.mtyx` | every source in the tree (the pipeline compiles itself too) is compiled end to end - lexer, parser, includes, both semantic passes, IR, code generation, `to_bytes` - and the image is byte-identical to `compile_source`'s with the same `compiled_at`; compiler file reads strip the optional UTF-8 BOM like `read_source`; failing sources return Python's first code and every rendered diagnostic block |
+| Path helpers (managed, `/`-separated) | `posixpath` (reference, not ported Python) | Ã¢â‚¬â€ | `bootstrap/paths.mtyx` | 33 spellings against six helpers - `dirname`, `basename`, splitext stem and extension, the output path and `join` - covering root, separator-only, trailing and doubled separators, dotfiles, multi-dot names, `..`/`.`, a drive letter, backslashes, spaces, unicode and a 200-character name |
+| CLI and file output | `cli.py` | 1,172 | `bootstrap/cli.mtyx` | The managed CLI and LLVM actions are ported; all eight Systems native actions are wired through MutyX. The 129-entry builtin table includes shell-free `system.run` and marker-bounded `system.run_until`, plus file-size and file-removal operations. LLVM build/run use temporary runtime and IR files, invoke clang with ported target arguments, and propagate native output/status. |
+| VM, heap, GC | `runtime/` | 1,609 | `bootstrap/run.mtyx` | Complete: indirect handles model runtime values and container references; scalar/control-flow opcodes, functions, containers, formatting and builtins run through the managed CLI. Text concatenation uses lazy rope nodes, constant-time length and flattening on read, including GC link release. Swept slots are reused through a free-slot stack. Guest tasks have isolated VM heaps, typed joins, wait/done, error propagation and overlap. Allocation accounting triggers mark/sweep before the next allocating guest instruction; differential tests cover churn, live values, rope flattening and freed counts. Exact signed arithmetic overflow and signed-minimum literal behavior are covered. The runtime suites cover VM, Text/GC, threads, list/Text and builtin behavior; benchmark and argument-forwarding suites are present. Phase 6 is complete for the managed `run` surface. |
+| Standard library | `stdlib/` | 3,350 | `bootstrap/builtins.mtyx`, `bootstrap/run.mtyx` | All 129 registered APIs have managed signatures and VM dispatch; builtin bodies still run through the Python host. LLVM lowering recognizes all 129 APIs, with edge-case limitations documented in `docs/llvm.md`. `system.run_until` has native marker/timeout process support. A full pure-MutyX rewrite of `stdlib/` remains future work. |
+| LLVM back end | `compiler/llvm/` | Python implementation exists | `bootstrap/llvm_builder.mtyx`, `bootstrap/llvm_codegen.mtyx`, `bootstrap/llvm_signatures.mtyx`, `bootstrap/llvm_ast_codegen.mtyx`, `bootstrap/llvm_runtime_c.mtyx`, `bootstrap/llvm_toolchain.mtyx`, `bootstrap/llvm_discovery.mtyx` | IR builder, codegen primitives, AST lowering, runtime payload, target arguments, clang/lld discovery, and all LLVM CLI actions are ported. Complete-module tests match Python byte for byte, generated modules compile, and process capture matches managed behavior on the host. All 129 registered builtin names have LLVM lowering paths; dynamic native threads support differing arities and same-arity differing parameter types for literal or homogeneous-list arguments. |
+| Systems back end | `systems/` | 3,736 | `bootstrap/systems_encoder.mtyx`, `bootstrap/systems_elf.mtyx`, `bootstrap/systems_assembler.mtyx`, `bootstrap/systems_checker.mtyx`, `bootstrap/systems_codegen.mtyx`, `bootstrap/systems_driver.mtyx`, `bootstrap/systems_disasm.mtyx`, and linked runtime modules | bootstrap and source-generated ELF images match Python byte for byte for i386 and x86_64; the Multiboot parser matches image fields and malformed-image errors; assembler, linker, checker, code generator, runtimes, source-to-image driver, disassembler, and all native CLI actions have MutyX implementations for the documented subset |
 
-## Rules this project keeps
+Latest tracked self-hosting coverage is **58.2% of the managed reference
+scope (6,469 of 11,120 Python lines)** and **31.9% across the repository**.
+These are line-weighted progress estimates, not a claim that MutyX no longer
+uses Python: standard-library bodies and native host integrations remain. The
+3D renderer is a host integration and does not count as pure-MutyX coverage. The managed compiler path has a MutyX counterpart from source
+through execution. **The front end is complete** (lexer, parser, includes, type
+system, both semantic passes), the **IR layer and code generator are complete**,
+**the bytecode format is complete in both directions** (reader, CRC32, verifier,
+writer), the **pipeline compiles source to byte-identical images**, and managed
+CLI commands are ported. Phase 6 added the managed VM, heap and collector;
+differential runtime and codegen suites pass. The standalone compiler
+self-compiles, and the native CLI builds a second-generation CLI. All 129
+registered builtin names have native LLVM lowering paths, with documented
+behavioral limits. Native thread dispatch supports differing arities and
+same-arity parameter types for literal or homogeneous-list arguments. The
+Systems CLI actions have MutyX implementations, though actual QEMU boot output
+has not been checked on this machine. Full self-hosting is still incomplete:
+the native arena has no collector, some language/backend surfaces are missing,
+and managed builtin behavior still uses Python implementations.
 
-1. MutyX is original: own grammar, AST, type system, IR, bytecode and VM.
-2. `.mtyx` source, `.mtyxc` managed output — never `.exe`/`.dll`/`.so`.
-3. No Python runtime for compiled programs; Python hosts the compiler and VM.
-4. Managed and Systems modes are separate; kernel code will never need this VM
-   or its collector.
-5. No fake modules or claimed-but-unimplemented features; unfinished work is
-   marked planned here and rejected with a diagnostic.
+Three separate things have to be true before "fully self-hosted". The compiler
+stages now exist in MutyX, and the native CLI has verified self-build plus
+source and bytecode execution paths. The Python implementation remains the
+reference host for development and differential tests:
+
+1. **Every stage exists in MutyX.** Front end, IR, code generator, the bytecode
+   reader/CRC/verifier/writer, the sourceÃ¢â€ â€™image pipeline and diagnostics
+   rendering, managed CLI commands, bytecode file output, and LLVM IR module generation for the native backend supported subset are done.
+2. **A MutyX program can be executed without Python.** A native LLVM executable
+   runs the compiler CLI, checks its complete source, builds a second-generation
+   native CLI, and executes both source and compiled `.mtyxc` programs. The
+   native VM path is the MutyX `bootstrap/run.mtyx` implementation compiled to
+   machine code; `mutyx.py run` remains the managed reference. Separately,
+   `bootstrap/standalone.mtyx` has a verified standalone self-compilation path
+   and produces bytecode matching Python byte for byte. The LLVM lowerer
+   recognizes all 129 registered builtin names, with edge limitations recorded
+   in `docs/llvm.md`.
+   The Systems backend lacks Text, structures and lists, so it
+   cannot compile the compiler.
+3. **The standard library the compiler itself uses exists in MutyX**: text
+   handling, file reading/writing, and enough collections. Gaps that the port
+   has already had to work around: no maps, no `pop`, no `dirname`/`abspath`/
+   `cwd`, `structure.field[i] = value` rejected (`MTX1012`), nested list types
+   rejected (`MTX2001`). The bytecode format needed two primitives, both now
+   provided: `bootstrap/json.mtyx` reads the metadata and debug JSON (verified
+   against Python on every source's real sections), and
+   `math.float_bits`/`math.bits_float` expose a Decimal's IEEE-754 bits, which
+   the code generator also uses to deduplicate Decimal constants by the same
+   value Python's pool hashes. The reader, verifier, CRC32 and writer are
+   therefore not blocked on the language. `filesystem.write_bytes` is now
+   available and the managed CLI writes bytecode images to disk.
+
+   Text constants are no longer limited to ASCII: the model carries a constant
+   as code points (`Constant.codes`) decoded from UTF-8 exactly as Python
+   decodes it, including U+0000 and characters above ASCII, and the writer
+   encodes those code points again, so `gui/scientific.mtyx` (`Ãâ‚¬`, `xÃ‚Â²`, `Ã¢Ë†Å¡`)
+   is compared like every other image. Function names and the metadata/debug
+   sections are still ASCII because they are built as MutyX Text; every image
+   the compiler produces has ASCII names and sections. One case is refused
+   rather than approximated: a fractional number inside the metadata, which
+   Python re-renders with `repr(float)`; the compiler only emits strings,
+   arrays, objects and integers there.
+
+

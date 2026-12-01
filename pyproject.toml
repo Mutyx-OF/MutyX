@@ -18,6 +18,7 @@ mutyx = "cli:main"
 py-modules = ["cli", "mutyx"]
 packages = [
     "compiler",
+    "compiler.llvm",
     "runtime",
     "stdlib",
     "systems",

@@ -8,9 +8,9 @@ source.
 
 Design notes
 ------------
-* Memory comes from a static 64 MiB arena in ``.bss``; there is no ``free``.
-  The native back end therefore leaks Text temporaries by design (documented in
-  ``docs/llvm.md``).  A real allocator/GC for native code is future work.
+* Memory comes from a 2 GiB OS-reserved virtual arena; Windows commits pages as
+  needed and POSIX maps demand-paged memory. There is no ``free`` or collector,
+  so native Text temporaries accumulate (documented in ``docs/llvm.md``).
 * ``Decimal`` printing uses six fractional digits with trailing zeros trimmed
   (``2.5``, ``4.0``) and switches to exponential form outside ``1e-4..1e18``.
   The VM prints ``repr(float64)``; both are documented, and the native form is
@@ -57,6 +57,34 @@ __declspec(dllimport) void *__stdcall CreateFileA(const char *name, u32 access,
                                                  void *template_file);
 __declspec(dllimport) i32 __stdcall CloseHandle(void *handle);
 __declspec(dllimport) u32 __stdcall GetFileAttributesA(const char *name);
+__declspec(dllimport) i32 __stdcall GetFileSizeEx(void *handle, i64 *size);
+__declspec(dllimport) i32 __stdcall DeleteFileA(const char *name);
+__declspec(dllimport) i32 __stdcall CreatePipe(void **read_pipe,
+                                               void **write_pipe,
+                                               void *security,
+                                               ulong size);
+__declspec(dllimport) i32 __stdcall SetHandleInformation(void *handle,
+                                                         u32 mask, u32 flags);
+__declspec(dllimport) i32 __stdcall CreateProcessA(
+    const char *application, char *command_line, void *process_attributes,
+    void *thread_attributes, i32 inherit_handles, u32 flags, void *environment,
+    const char *directory, void *startup_info, void *process_info);
+__declspec(dllimport) i32 __stdcall PeekNamedPipe(
+    void *pipe, void *buffer, ulong buffer_size, ulong *bytes_read,
+    ulong *available, ulong *bytes_left);
+__declspec(dllimport) i32 __stdcall GetExitCodeProcess(void *process,
+                                                      u32 *exit_code);
+__declspec(dllimport) i32 __stdcall TerminateProcess(void *process,
+                                                     u32 exit_code);
+__declspec(dllimport) u32 __stdcall WaitForSingleObject(void *handle,
+                                                        u32 milliseconds);
+__declspec(dllimport) u32 __stdcall GetCurrentThreadId(void);
+__declspec(dllimport) void __stdcall ExitThread(u32 code);
+__declspec(dllimport) void *__stdcall VirtualAlloc(void *address, u64 size,
+                                                    u32 allocation_type,
+                                                    u32 protection);
+__declspec(dllimport) i32 __stdcall VirtualFree(void *address, u64 size,
+                                                u32 free_type);
 __declspec(dllimport) void __stdcall ExitProcess(u32 code);
 __declspec(dllimport) i32 __stdcall GetConsoleMode(void *handle, ulong *mode);
 __declspec(dllimport) i32 __stdcall GetConsoleScreenBufferInfo(void *handle,
@@ -68,7 +96,21 @@ __declspec(dllimport) i32 __stdcall ReadConsoleInputA(void *handle,
 __declspec(dllimport) u32 __stdcall GetEnvironmentVariableA(const char *name,
                                                           char *buffer,
                                                           u32 size);
+__declspec(dllimport) i32 __stdcall SetEnvironmentVariableA(
+    const char *name, const char *value);
+__declspec(dllimport) unsigned short *__stdcall GetCommandLineW(void);
+__declspec(dllimport) unsigned short **__stdcall CommandLineToArgvW(
+    const unsigned short *command_line, i32 *argument_count);
+__declspec(dllimport) void *__stdcall LocalFree(void *memory);
+__declspec(dllimport) i32 __stdcall WideCharToMultiByte(
+    u32 code_page, u32 flags, const unsigned short *wide, i32 wide_length,
+    char *output, i32 output_length, const char *default_character,
+    i32 *used_default_character);
 __declspec(dllimport) u32 __stdcall GetTickCount(void);
+__declspec(dllimport) u32 __stdcall GetActiveProcessorCount(unsigned short group);
+__declspec(dllimport) void *__stdcall CreateThread(
+    void *attributes, ulong stack_size, u32 (__stdcall *start)(void *),
+    void *argument, u32 flags, u32 *thread_id);
 __declspec(dllimport) void __stdcall Sleep(u32 milliseconds);
 
 static void os_write(i32 fd, const char *data, u64 length) {
@@ -116,19 +158,53 @@ static i64 os_create(const char *path) {
     return (i64)handle;
 }
 
-static void os_write_handle(i64 handle, const char *data, u64 length) {
-    ulong written = 0;
-    WriteFile((void *)handle, data, (ulong)length, &written, MUTYX_NULL);
+static i64 os_write_handle(i64 handle, const char *data, u64 length) {
+    u64 total = 0;
+    while (total < length) {
+        ulong written = 0;
+        if (!WriteFile((void *)handle, data + total, (ulong)(length - total),
+                       &written, MUTYX_NULL) || written == 0) {
+            return -1;
+        }
+        total += (u64)written;
+    }
+    return (i64)total;
 }
 
 static i32 os_file_exists(const char *path) {
     return GetFileAttributesA(path) != 0xFFFFFFFFu;
 }
 
+static i32 os_is_directory(const char *path) {
+    u32 attributes = GetFileAttributesA(path);
+    return attributes != 0xFFFFFFFFu && (attributes & 0x10u) != 0;
+}
+
+static i64 os_file_size(const char *path) {
+    void *handle = CreateFileA(path, 0x80000000u, 1u, MUTYX_NULL, 3u, 0x80u,
+                               MUTYX_NULL);
+    i64 size = -1;
+    if (handle == (void *)(i64)-1) return -1;
+    if (!GetFileSizeEx(handle, &size)) size = -1;
+    CloseHandle(handle);
+    return size;
+}
+
+static i32 os_remove_file(const char *path) {
+    return DeleteFileA(path) ? 1 : 0;
+}
+
 /* Console input: 1 when stdin is a real console, so a key can be polled. */
 static i32 os_is_console(void) {
     ulong mode = 0;
     void *handle = GetStdHandle((ulong)-10);
+    if (handle == MUTYX_NULL || handle == (void *)(i64)-1) return 0;
+    return GetConsoleMode(handle, &mode) ? 1 : 0;
+}
+
+static i32 os_is_stdout_console(void) {
+    ulong mode = 0;
+    void *handle = GetStdHandle((ulong)-11);
     if (handle == MUTYX_NULL || handle == (void *)(i64)-1) return 0;
     return GetConsoleMode(handle, &mode) ? 1 : 0;
 }
@@ -176,6 +252,33 @@ typedef struct {
     u32 high;
 } os_filetime;
 
+typedef struct {
+    i32 length;
+    void *security_descriptor;
+    i32 inherit;
+} os_security_attributes;
+
+typedef struct {
+    u32 cb;
+    char *reserved;
+    char *desktop;
+    char *title;
+    u32 x, y, x_size, y_size, x_chars, y_chars, fill_attribute, flags;
+    short show_window;
+    short reserved_size;
+    char *reserved_data;
+    void *stdin_handle;
+    void *stdout_handle;
+    void *stderr_handle;
+} os_startup_info_a;
+
+typedef struct {
+    void *process;
+    void *thread;
+    u32 process_id;
+    u32 thread_id;
+} os_process_information;
+
 __declspec(dllimport) void __stdcall GetSystemTimeAsFileTime(os_filetime *stamp);
 __declspec(dllimport) i32 __stdcall QueryPerformanceCounter(i64 *counter);
 __declspec(dllimport) i32 __stdcall QueryPerformanceFrequency(i64 *frequency);
@@ -215,17 +318,42 @@ static __attribute__((noreturn)) void os_exit(i32 code) {
 #define MUTYX_SYS_WRITE 4
 #define MUTYX_SYS_OPEN 5
 #define MUTYX_SYS_CLOSE 6
+#define MUTYX_SYS_UNLINK 10
+#define MUTYX_SYS_LSEEK 478
+#define MUTYX_SYS_FORK 2
+#define MUTYX_SYS_PIPE 42
+#define MUTYX_SYS_DUP2 90
+#define MUTYX_SYS_EXECVE 59
+#define MUTYX_SYS_WAIT4 7
+#define MUTYX_SYS_POLL 209
+#define MUTYX_SYS_FCNTL 92
+#define MUTYX_SYS_KILL 37
 #define MUTYX_SYS_EXIT 1
 #define MUTYX_SYS_CLOCK 232
 #define MUTYX_SYS_NANOSLEEP 240
+#define MUTYX_SYS_SYSCTL 202
+#define MUTYX_SYS_THR_EXIT 431
+#define MUTYX_SYS_THR_NEW 455
+#define MUTYX_SYS_GETTHRID 432
 #else
 #define MUTYX_SYS_READ 0
 #define MUTYX_SYS_WRITE 1
 #define MUTYX_SYS_OPEN 2
 #define MUTYX_SYS_CLOSE 3
+#define MUTYX_SYS_UNLINK 87
+#define MUTYX_SYS_LSEEK 8
+#define MUTYX_SYS_FORK 57
+#define MUTYX_SYS_PIPE 22
+#define MUTYX_SYS_DUP2 33
+#define MUTYX_SYS_EXECVE 59
+#define MUTYX_SYS_WAIT4 61
+#define MUTYX_SYS_POLL 7
+#define MUTYX_SYS_FCNTL 72
+#define MUTYX_SYS_KILL 62
 #define MUTYX_SYS_EXIT 60
 #define MUTYX_SYS_CLOCK 228
 #define MUTYX_SYS_NANOSLEEP 35
+#define MUTYX_SYS_GETTID 186
 #endif
 
 static i64 os_syscall3(i64 number, i64 a, i64 b, i64 c) {
@@ -237,12 +365,113 @@ static i64 os_syscall3(i64 number, i64 a, i64 b, i64 c) {
     return result;
 }
 
+static i64 os_syscall4(i64 number, i64 a, i64 b, i64 c, i64 d) {
+    i64 result;
+    register i64 fourth __asm__("r10") = d;
+    __asm__ volatile("syscall"
+                     : "=a"(result)
+                     : "a"(number), "D"(a), "S"(b), "d"(c), "r"(fourth)
+                     : "rcx", "r11", "memory");
+    return result;
+}
+
+static i64 os_syscall6(i64 number, i64 a, i64 b, i64 c, i64 d, i64 e, i64 f);
+
+#if !defined(__FreeBSD__)
+/* Linux clone starts on the supplied stack, so this trampoline must not use a
+   compiler-generated frame that still points into the parent's stack. */
+__attribute__((naked)) static i64 os_clone_thread(void *stack_top, i64 flags,
+                                                 void *argument,
+                                                 void (*start)(void *)) {
+    __asm__ volatile(
+        "mov %rdi, %r9\n"
+        "mov %rsi, %r8\n"
+        "sub $16, %r9\n"
+        "mov %rdx, 0(%r9)\n"
+        "mov %rcx, 8(%r9)\n"
+        "mov $56, %rax\n"
+        "mov %r8, %rdi\n"
+        "mov %r9, %rsi\n"
+        "xor %rdx, %rdx\n"
+        "xor %r10, %r10\n"
+        "xor %r8, %r8\n"
+        "syscall\n"
+        "test %rax, %rax\n"
+        "jnz 1f\n"
+        "mov 0(%rsp), %rdi\n"
+        "mov 8(%rsp), %rax\n"
+        "call *%rax\n"
+        "mov $60, %rax\n"
+        "xor %rdi, %rdi\n"
+        "syscall\n"
+        "ud2\n"
+        "1: ret\n");
+}
+#endif
+
+static i32 os_process_pipe(i32 descriptors[2]) {
+#if defined(__FreeBSD__)
+    i64 first, second;
+    __asm__ volatile("syscall"
+                     : "=a"(first), "=d"(second)
+                     : "a"((i64)MUTYX_SYS_PIPE)
+                     : "rcx", "r11", "memory");
+    if (first < 0) return -1;
+    descriptors[0] = (i32)first;
+    descriptors[1] = (i32)second;
+    return 0;
+#else
+    return os_syscall3(MUTYX_SYS_PIPE, (i64)descriptors, 0, 0) < 0 ? -1 : 0;
+#endif
+}
+
+static i64 os_process_fork(void) {
+    return os_syscall3(MUTYX_SYS_FORK, 0, 0, 0);
+}
+
+static void os_process_dup2(i32 source, i32 destination) {
+    os_syscall3(MUTYX_SYS_DUP2, source, destination, 0);
+}
+
+static i64 os_process_execve(const char *path, char **arguments,
+                             char **environment) {
+    return os_syscall3(MUTYX_SYS_EXECVE, (i64)path, (i64)arguments,
+                       (i64)environment);
+}
+
+static i64 os_process_wait(i64 process, i32 *status, i32 options) {
+    return os_syscall4(MUTYX_SYS_WAIT4, process, (i64)status, options, 0);
+}
+
+static i64 os_process_cloexec(i32 descriptor) {
+    return os_syscall3(MUTYX_SYS_FCNTL, descriptor, 2, 1);
+}
+
 static void os_write(i32 fd, const char *data, u64 length) {
     os_syscall3(MUTYX_SYS_WRITE, (i64)fd, (i64)data, (i64)length);
 }
 
 static i64 os_open(const char *path) {
     return os_syscall3(MUTYX_SYS_OPEN, (i64)path, 0, 0);
+}
+
+static i64 os_create(const char *path) {
+#if defined(__FreeBSD__)
+    return os_syscall3(MUTYX_SYS_OPEN, (i64)path, 1537, 438);
+#else
+    return os_syscall3(MUTYX_SYS_OPEN, (i64)path, 577, 438);
+#endif
+}
+
+static i64 os_write_handle(i64 handle, const char *data, u64 length) {
+    u64 written = 0;
+    while (written < length) {
+        i64 count = os_syscall3(MUTYX_SYS_WRITE, handle,
+                                (i64)(data + written), (i64)(length - written));
+        if (count <= 0) return -1;
+        written += (u64)count;
+    }
+    return (i64)written;
 }
 
 static i64 os_read_handle(i64 handle, char *buffer, i64 length) {
@@ -267,8 +496,42 @@ static i32 os_file_exists(const char *path) {
     return 1;
 }
 
-/* The ELF targets have no keyboard layer yet: no console, no keys. */
+static i32 os_is_directory(const char *path) {
+#if defined(__FreeBSD__)
+    const i64 directory_flag = 0x20000;
+#else
+    const i64 directory_flag = 0x10000;
+#endif
+    i64 handle = os_syscall3(MUTYX_SYS_OPEN, (i64)path, directory_flag, 0);
+    if (handle < 0) return 0;
+    os_close(handle);
+    return 1;
+}
+
+static i64 os_file_size(const char *path) {
+    i64 handle = os_open(path);
+    if (handle < 0) return -1;
+    i64 size = os_syscall3(MUTYX_SYS_LSEEK, handle, 0, 2);
+    os_close(handle);
+    return size < 0 ? -1 : size;
+}
+
+static i32 os_remove_file(const char *path) {
+    return os_syscall3(MUTYX_SYS_UNLINK, (i64)path, 0, 0) == 0;
+}
+
+/* The ELF targets have no keyboard layer yet, but can detect a terminal by
+   querying the platform's terminal attributes on standard output. */
 static i32 os_is_console(void) { return 0; }
+
+static i32 os_is_stdout_console(void) {
+    u8 state[256] = {0};
+#if defined(__FreeBSD__)
+    return os_syscall3(54, 1, 0x402c7413, (i64)state) == 0;
+#else
+    return os_syscall3(16, 1, 0x5401, (i64)state) == 0;
+#endif
+}
 
 struct os_winsize {
     unsigned short rows;
@@ -317,11 +580,57 @@ static __attribute__((noreturn)) void os_exit(i32 code) {
 }
 #endif
 
+i64 mutyx_cpu_count(void) {
+#if defined(_WIN32)
+    u32 count = GetActiveProcessorCount((unsigned short)0xFFFFu);
+    return count > 0 ? (i64)count : 1;
+#elif defined(__FreeBSD__)
+    i32 mib[2] = {6, 3}; /* CTL_HW, HW_NCPU */
+    i32 count = 0;
+    u64 size = sizeof(count);
+    i64 result = os_syscall6(MUTYX_SYS_SYSCTL, (i64)mib, 2, (i64)&count,
+                             (i64)&size, 0, 0);
+    return result == 0 && size >= sizeof(count) && count > 0 ? count : 1;
+#else
+    i64 descriptor = os_open("/sys/devices/system/cpu/possible");
+    if (descriptor < 0) return 1;
+    char input[512];
+    i64 length = os_read_handle(descriptor, input, sizeof(input) - 1);
+    os_close(descriptor);
+    if (length <= 0 || length >= sizeof(input) - 1) return 1;
+    input[length] = 0;
+    i64 total = 0, value = 0, range_start = 0;
+    i32 have_value = 0, is_range = 0;
+    for (i64 at = 0; at <= length; at++) {
+        char ch = input[at];
+        if (ch >= '0' && ch <= '9') {
+            value = value * 10 + (ch - '0');
+            have_value = 1;
+        } else if (ch == '-' && have_value) {
+            range_start = value;
+            value = 0;
+            have_value = 0;
+            is_range = 1;
+        } else {
+            if (have_value) total += is_range ? value - range_start + 1 : 1;
+            value = 0;
+            range_start = 0;
+            have_value = 0;
+            is_range = 0;
+        }
+    }
+    return total > 0 ? total : 1;
+#endif
+}
+
 /* ------------------------------------------------------------------ */
-/* Memory: bump allocator over a static arena.                         */
+/* Memory: bump allocator over an OS-reserved virtual arena.           */
 /* ------------------------------------------------------------------ */
-static u8 g_arena[@ARENA_BYTES@u];
+#define MUTYX_ARENA_BYTES ((u64)@ARENA_BYTES@ull)
+static u8 *g_arena = MUTYX_NULL;
+static volatile i64 g_arena_init = 0;
 static u64 g_arena_used = 0;
+static void rt_error(const char *data, u64 length);
 
 static u64 s_len(const char *text) {
     u64 length = 0;
@@ -329,20 +638,517 @@ static u64 s_len(const char *text) {
     return length;
 }
 
+static void *mutyx_arena_reserve(void) {
+#if defined(_WIN32)
+    return VirtualAlloc(MUTYX_NULL, MUTYX_ARENA_BYTES, 0x2000u, 0x04u);
+#elif defined(__FreeBSD__)
+    i64 address = os_syscall6(477, 0, MUTYX_ARENA_BYTES, 3, 0x1002, -1, 0);
+    return address < 0 ? MUTYX_NULL : (void *)address;
+#else
+    i64 address = os_syscall6(9, 0, MUTYX_ARENA_BYTES, 3, 0x22, -1, 0);
+    return address < 0 ? MUTYX_NULL : (void *)address;
+#endif
+}
+
+static u8 *mutyx_arena_base(void) {
+    i64 state = __atomic_load_n(&g_arena_init, __ATOMIC_ACQUIRE);
+    if (state == 2) return g_arena;
+    i64 expected = 0;
+    if (__atomic_compare_exchange_n(&g_arena_init, &expected, 1, 0,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        g_arena = (u8 *)mutyx_arena_reserve();
+        if (g_arena == MUTYX_NULL) {
+            const char *message = "MutyX runtime error: cannot reserve native arena\n";
+            rt_error(message, s_len(message));
+            os_exit(70);
+        }
+        __atomic_store_n(&g_arena_init, 2, __ATOMIC_RELEASE);
+        return g_arena;
+    }
+    while (__atomic_load_n(&g_arena_init, __ATOMIC_ACQUIRE) != 2) {}
+    return g_arena;
+}
+
+static i32 mutyx_arena_commit(u64 offset, u64 size) {
+#if defined(_WIN32)
+    u64 page_start = offset & ~4095ull;
+    u64 page_end = (offset + size + 4095ull) & ~4095ull;
+    return VirtualAlloc(g_arena + page_start, page_end - page_start,
+                        0x1000u, 0x04u) != MUTYX_NULL;
+#else
+    (void)offset;
+    (void)size;
+    return 1;
+#endif
+}
+
+/* MutyX Text uses UTF-8 internally. U+0000 is encoded as the two-byte
+   modified-UTF-8 sequence C0 80 so every value remains NUL-terminated. */
+static u64 utf8_width(const char *text, u64 at) {
+    u8 first = (u8)text[at];
+    if (first < 0x80u) return 1;
+    if (first == 0xC0u && (u8)text[at + 1] == 0x80u) return 2;
+    if ((first & 0xE0u) == 0xC0u) return 2;
+    if ((first & 0xF0u) == 0xE0u) return 3;
+    if ((first & 0xF8u) == 0xF0u) return 4;
+    return 1;
+}
+
+static u32 utf8_code(const char *text, u64 at) {
+    u8 first = (u8)text[at];
+    if (first < 0x80u) return first;
+    if (first == 0xC0u && (u8)text[at + 1] == 0x80u) return 0;
+    if ((first & 0xE0u) == 0xC0u) {
+        return ((u32)(first & 0x1Fu) << 6) | ((u8)text[at + 1] & 0x3Fu);
+    }
+    if ((first & 0xF0u) == 0xE0u) {
+        return ((u32)(first & 0x0Fu) << 12) |
+               ((u32)((u8)text[at + 1] & 0x3Fu) << 6) |
+               ((u8)text[at + 2] & 0x3Fu);
+    }
+    if ((first & 0xF8u) == 0xF0u) {
+        return ((u32)(first & 7u) << 18) |
+               ((u32)((u8)text[at + 1] & 0x3Fu) << 12) |
+               ((u32)((u8)text[at + 2] & 0x3Fu) << 6) |
+               ((u8)text[at + 3] & 0x3Fu);
+    }
+    return first;
+}
+
+static u64 utf8_count(const char *text) {
+    u64 bytes = s_len(text), count = 0;
+    for (u64 at = 0; at < bytes; count++) at += utf8_width(text, at);
+    return count;
+}
+
+static u64 utf8_offset(const char *text, u64 character) {
+    u64 bytes = s_len(text), at = 0;
+    while (character > 0 && at < bytes) {
+        at += utf8_width(text, at);
+        character--;
+    }
+    return at;
+}
+
+static u32 utf8_code_at(const char *text, u64 character) {
+    return utf8_code(text, utf8_offset(text, character));
+}
+
+static u64 utf8_encode(u32 code, char *out) {
+    if (code == 0) {
+        out[0] = (char)0xC0;
+        out[1] = (char)0x80;
+        return 2;
+    }
+    if (code < 0x80u) { out[0] = (char)code; return 1; }
+    if (code < 0x800u) {
+        out[0] = (char)(0xC0u | (code >> 6));
+        out[1] = (char)(0x80u | (code & 0x3Fu));
+        return 2;
+    }
+    if (code < 0x10000u) {
+        out[0] = (char)(0xE0u | (code >> 12));
+        out[1] = (char)(0x80u | ((code >> 6) & 0x3Fu));
+        out[2] = (char)(0x80u | (code & 0x3Fu));
+        return 3;
+    }
+    out[0] = (char)(0xF0u | (code >> 18));
+    out[1] = (char)(0x80u | ((code >> 12) & 0x3Fu));
+    out[2] = (char)(0x80u | ((code >> 6) & 0x3Fu));
+    out[3] = (char)(0x80u | (code & 0x3Fu));
+    return 4;
+}
+
+static void rt_text(const char *text) {
+    u64 bytes = s_len(text), start = 0;
+    for (u64 at = 0; at < bytes;) {
+        if ((u8)text[at] == 0xC0u && at + 1 < bytes &&
+            (u8)text[at + 1] == 0x80u) {
+            if (at > start) os_write(1, text + start, at - start);
+            u8 zero = 0;
+            os_write(1, (const char *)&zero, 1);
+            at += 2;
+            start = at;
+        } else {
+            at += utf8_width(text, at);
+        }
+    }
+    if (bytes > start) os_write(1, text + start, bytes - start);
+}
+
+static void rt_error_text(const char *text) {
+    u64 bytes = s_len(text), start = 0;
+    for (u64 at = 0; at < bytes;) {
+        if ((u8)text[at] == 0xC0u && at + 1 < bytes &&
+            (u8)text[at + 1] == 0x80u) {
+            if (at > start) os_write(2, text + start, at - start);
+            u8 zero = 0;
+            os_write(2, (const char *)&zero, 1);
+            at += 2;
+            start = at;
+        } else {
+            at += utf8_width(text, at);
+        }
+    }
+    if (bytes > start) os_write(2, text + start, bytes - start);
+}
+
 static void rt_write(const char *data, u64 length) { os_write(1, data, length); }
 static void rt_error(const char *data, u64 length) { os_write(2, data, length); }
-static void rt_text(const char *text) { rt_write(text, s_len(text)); }
+static __attribute__((noreturn)) void rt_fail(const char *message);
+char *mutyx_i64_to_text(i64 value);
+i64 mutyx_list_len(const void *handle);
+i64 mutyx_list_get(const void *handle, i64 index);
+void mutyx_list_set(const void *handle, i64 index, i64 value);
+void *mutyx_list_clone(const void *handle);
 
 void *mutyx_alloc(u64 size) {
-    u64 aligned = (size + 15u) & ~15ull;
-    if (g_arena_used + aligned > (u64)sizeof(g_arena)) {
+    u64 capacity = MUTYX_ARENA_BYTES;
+    if (size > capacity || size > (u64)-1 - 15u) {
         const char *message = "MutyX runtime error: native arena exhausted\n";
         rt_error(message, s_len(message));
         os_exit(70);
     }
-    void *block = &g_arena[g_arena_used];
-    g_arena_used += aligned;
-    return block;
+    u64 aligned = (size + 15u) & ~15ull;
+    u64 offset;
+    for (;;) {
+        offset = __atomic_load_n(&g_arena_used, __ATOMIC_RELAXED);
+        if (offset > capacity - aligned) {
+            const char *message = "MutyX runtime error: native arena exhausted\n";
+            rt_error(message, s_len(message));
+            os_exit(70);
+        }
+        u64 next = offset + aligned;
+        if (__atomic_compare_exchange_n(&g_arena_used, &offset, next, 0,
+                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+            break;
+        }
+    }
+    u8 *base = mutyx_arena_base();
+    if (!mutyx_arena_commit(offset, aligned)) {
+        const char *message = "MutyX runtime error: cannot commit native arena\n";
+        rt_error(message, s_len(message));
+        os_exit(70);
+    }
+    return &base[offset];
+}
+
+typedef struct {
+    volatile i64 valid;
+    volatile i64 done;
+    volatile i64 result;
+    volatile i64 result_kind;
+    const char *result_type_name;
+    volatile i64 native_id;
+    const char *error_message;
+    char error_code[16];
+    void (*callback)(void *);
+    void *callback_data;
+#if defined(_WIN32)
+    void *native_handle;
+#endif
+} mutyx_thread_record;
+
+#define MUTYX_THREAD_LIMIT 1024
+#define MUTYX_THREAD_STACK (1024u * 1024u)
+static mutyx_thread_record g_threads[MUTYX_THREAD_LIMIT];
+static volatile i64 g_thread_count = 0;
+
+static i64 mutyx_os_thread_id(void) {
+#if defined(_WIN32)
+    return (i64)GetCurrentThreadId();
+#elif defined(__FreeBSD__)
+    return os_syscall3(MUTYX_SYS_GETTHRID, 0, 0, 0);
+#else
+    return os_syscall3(MUTYX_SYS_GETTID, 0, 0, 0);
+#endif
+}
+
+static __attribute__((noreturn)) void mutyx_os_thread_exit(void) {
+#if defined(_WIN32)
+    ExitThread(1);
+    for (;;) {}
+#elif defined(__FreeBSD__)
+    os_syscall3(MUTYX_SYS_THR_EXIT, 0, 0, 0);
+    for (;;) {}
+#else
+    os_syscall3(MUTYX_SYS_EXIT, 1, 0, 0);
+    for (;;) {}
+#endif
+}
+
+static mutyx_thread_record *mutyx_thread_current(void) {
+    i64 id = mutyx_os_thread_id();
+    i64 count = __atomic_load_n(&g_thread_count, __ATOMIC_ACQUIRE);
+    if (count > MUTYX_THREAD_LIMIT) count = MUTYX_THREAD_LIMIT;
+    for (i64 index = 0; index < count; index++) {
+        mutyx_thread_record *record = &g_threads[index];
+        if (__atomic_load_n(&record->valid, __ATOMIC_ACQUIRE) &&
+            __atomic_load_n(&record->native_id, __ATOMIC_ACQUIRE) == id)
+            return record;
+    }
+    return MUTYX_NULL;
+}
+
+static __attribute__((noreturn)) void mutyx_thread_abort(
+    mutyx_thread_record *record, const char *message) {
+    const char *marker = "MutyX runtime error ";
+    u64 prefix_length = s_len(marker), marker_at = 0;
+    while (marker_at < prefix_length && message[marker_at] == marker[marker_at])
+        marker_at++;
+    const char *code_start = message + prefix_length;
+    const char *message_start = message;
+    if (marker_at == prefix_length) {
+        u64 code_length = 0;
+        while (code_start[code_length] != 0 && code_start[code_length] != ':' &&
+               code_length < sizeof(record->error_code) - 1) code_length++;
+        for (u64 index = 0; index < code_length; index++)
+            record->error_code[index] = code_start[index];
+        record->error_code[code_length] = 0;
+        message_start = code_start + code_length;
+        if (message_start[0] == ':' && message_start[1] == ' ') message_start += 2;
+    } else {
+        const char *fallback = "MTX4001";
+        for (u64 index = 0; index < 8; index++) record->error_code[index] = fallback[index];
+    }
+    record->error_message = message_start;
+    __atomic_store_n(&record->done, 1, __ATOMIC_RELEASE);
+    mutyx_os_thread_exit();
+}
+
+void mutyx_thread_set_result(void *record_handle, i64 result, i64 kind,
+                             const char *type_name) {
+    mutyx_thread_record *record = (mutyx_thread_record *)record_handle;
+    record->result = result;
+    record->result_kind = kind;
+    record->result_type_name = type_name;
+}
+
+void *mutyx_thread_data(void *record_handle) {
+    return ((mutyx_thread_record *)record_handle)->callback_data;
+}
+
+#if defined(_WIN32)
+static u32 __stdcall mutyx_thread_start(void *argument) {
+    mutyx_thread_record *record = (mutyx_thread_record *)argument;
+    __atomic_store_n(&record->native_id, mutyx_os_thread_id(), __ATOMIC_RELEASE);
+    record->callback(record);
+    __atomic_store_n(&record->done, 1, __ATOMIC_RELEASE);
+    return 0;
+}
+#else
+typedef struct {
+    void (*start_func)(void *);
+    void *argument;
+    char *stack_base;
+    u64 stack_size;
+    char *tls_base;
+    u64 tls_size;
+    long *child_tid;
+    long *parent_tid;
+    i32 flags;
+    void *rtp;
+    void *spare[3];
+} os_thr_param;
+
+static void mutyx_thread_start(void *argument) {
+    mutyx_thread_record *record = (mutyx_thread_record *)argument;
+    __atomic_store_n(&record->native_id, mutyx_os_thread_id(), __ATOMIC_RELEASE);
+    record->callback(record);
+    __atomic_store_n(&record->done, 1, __ATOMIC_RELEASE);
+#if defined(__FreeBSD__)
+    os_syscall3(MUTYX_SYS_THR_EXIT, 0, 0, 0);
+    for (;;) {}
+#endif
+}
+#endif
+
+i64 mutyx_thread_spawn(void (*callback)(void *), void *callback_data,
+                       const char *task_name) {
+    if (callback == MUTYX_NULL) {
+        const char *prefix = "MutyX runtime error MTX4011: threads.spawn: there is no task named '";
+        rt_error(prefix, s_len(prefix));
+        rt_error_text(task_name == MUTYX_NULL ? "" : task_name);
+        rt_error("'.\n", 3);
+        os_exit(1);
+    }
+    i64 index = __atomic_fetch_add(&g_thread_count, 1, __ATOMIC_RELAXED);
+    if (index < 0 || index >= MUTYX_THREAD_LIMIT)
+        rt_fail("MutyX runtime error MTX4011: native thread limit exceeded");
+    mutyx_thread_record *record = &g_threads[index];
+    record->done = 0;
+    record->result = 0;
+    record->result_kind = -1;
+    record->result_type_name = MUTYX_NULL;
+    record->native_id = 0;
+    record->error_message = MUTYX_NULL;
+    record->error_code[0] = 0;
+    record->callback = callback;
+    record->callback_data = callback_data;
+    __atomic_store_n(&record->valid, 1, __ATOMIC_RELEASE);
+#if defined(_WIN32)
+    record->native_handle = CreateThread(MUTYX_NULL, 0, mutyx_thread_start,
+                                         record, 0, MUTYX_NULL);
+    if (record->native_handle == MUTYX_NULL) {
+        record->valid = 0;
+        return -1;
+    }
+#elif defined(__FreeBSD__)
+    char *stack = (char *)mutyx_alloc(MUTYX_THREAD_STACK);
+    os_thr_param parameters = {0};
+    parameters.start_func = mutyx_thread_start;
+    parameters.argument = record;
+    parameters.stack_base = stack;
+    parameters.stack_size = MUTYX_THREAD_STACK;
+    parameters.child_tid = (long *)&record->native_id;
+    if (os_syscall3(MUTYX_SYS_THR_NEW, (i64)&parameters,
+                    sizeof(parameters), 0) < 0) {
+        record->valid = 0;
+        return -1;
+    }
+#else
+    char *stack = (char *)mutyx_alloc(MUTYX_THREAD_STACK);
+    /* CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD |
+       CLONE_SYSVSEM.  No signal is delivered when the worker returns. */
+    i64 thread_id = os_clone_thread(stack + MUTYX_THREAD_STACK, 0x50F00,
+                                    record, mutyx_thread_start);
+    if (thread_id < 0) {
+        record->valid = 0;
+        return -1;
+    }
+#endif
+    __atomic_store_n(&record->valid, 1, __ATOMIC_RELEASE);
+    return index + 1;
+}
+
+void mutyx_thread_validate_arguments(const void *arguments, i64 expected,
+                                    const char *task_name) {
+    if (arguments == MUTYX_NULL)
+        rt_fail("MutyX runtime error MTX4002: threads.spawn expects a list of arguments.");
+    i64 actual = mutyx_list_len(arguments);
+    if (expected < 0 || actual == expected) return;
+    const char *prefix = "MutyX runtime error MTX4011: threads.spawn: task '";
+    const char *middle = "' takes ";
+    const char *between = " argument(s), but ";
+    const char *suffix = " were given.\n";
+    rt_error(prefix, s_len(prefix));
+    rt_error_text(task_name);
+    rt_error(middle, s_len(middle));
+    rt_error_text(mutyx_i64_to_text(expected));
+    rt_error(between, s_len(between));
+    rt_error_text(mutyx_i64_to_text(actual));
+    rt_error(suffix, s_len(suffix));
+    os_exit(1);
+}
+
+void mutyx_thread_argument_type_fail(const char *task_name, i64 argument_index,
+                                     const char *expected, const char *actual) {
+    const char *prefix = "MutyX runtime error MTX4011: threads.spawn: argument ";
+    const char *middle = " of '";
+    const char *must_be = "' must be ";
+    const char *got = ", but got ";
+    rt_error(prefix, s_len(prefix));
+    rt_error_text(mutyx_i64_to_text(argument_index + 1));
+    rt_error(middle, s_len(middle));
+    rt_error_text(task_name);
+    rt_error(must_be, s_len(must_be));
+    rt_error_text(expected);
+    rt_error(got, s_len(got));
+    rt_error_text(actual);
+    rt_error(".\n", 2);
+    os_exit(1);
+}
+
+static mutyx_thread_record *mutyx_thread_require(i64 handle) {
+    i64 count = __atomic_load_n(&g_thread_count, __ATOMIC_ACQUIRE);
+    if (handle <= 0 || handle > count || handle > MUTYX_THREAD_LIMIT) {
+        const char *prefix = "MutyX runtime error MTX4011: threads: ";
+        char *number = mutyx_i64_to_text(handle);
+        rt_error(prefix, s_len(prefix));
+        rt_error_text(number);
+        const char *suffix = " is not a live thread handle.\n";
+        rt_error(suffix, s_len(suffix));
+        os_exit(1);
+    }
+    mutyx_thread_record *record = &g_threads[handle - 1];
+    if (!__atomic_load_n(&record->valid, __ATOMIC_ACQUIRE)) {
+        const char *prefix = "MutyX runtime error MTX4011: threads: ";
+        char *number = mutyx_i64_to_text(handle);
+        rt_error(prefix, s_len(prefix));
+        rt_error_text(number);
+        const char *suffix = " is not a live thread handle.\n";
+        rt_error(suffix, s_len(suffix));
+        os_exit(1);
+    }
+    return record;
+}
+
+static __attribute__((noreturn)) void mutyx_thread_join_type_fail(
+    mutyx_thread_record *record, const char *function, const char *expected) {
+    const char *prefix = "MutyX runtime error MTX4002: ";
+    const char *middle = ": the task returned ";
+    const char *suffix = ", not ";
+    rt_error(prefix, s_len(prefix));
+    rt_error_text(function);
+    rt_error(middle, s_len(middle));
+    rt_error_text(record->result_type_name ? record->result_type_name : "Void");
+    rt_error(suffix, s_len(suffix));
+    rt_error_text(expected);
+    rt_error(".\n", 2);
+    os_exit(1);
+}
+
+i64 mutyx_thread_done(i64 handle) {
+    mutyx_thread_record *record = mutyx_thread_require(handle);
+    return __atomic_load_n(&record->done, __ATOMIC_ACQUIRE) != 0;
+}
+
+void mutyx_thread_wait(i64 handle) {
+    mutyx_thread_record *record = mutyx_thread_require(handle);
+#if defined(_WIN32)
+    WaitForSingleObject(record->native_handle, 0xFFFFFFFFu);
+#else
+    while (!__atomic_load_n(&record->done, __ATOMIC_ACQUIRE)) os_sleep(1);
+#endif
+    if (record->error_message != MUTYX_NULL) {
+        const char *prefix = "MutyX runtime error ";
+        const char *middle = ": thread ";
+        const char *suffix = " failed: ";
+        rt_error(prefix, s_len(prefix));
+        rt_error_text(record->error_code);
+        rt_error(middle, s_len(middle));
+        rt_error_text(mutyx_i64_to_text(handle));
+        rt_error(suffix, s_len(suffix));
+        rt_error_text(record->error_message);
+        rt_error("\n", 1);
+        os_exit(1);
+    }
+}
+
+i64 mutyx_thread_join_result(i64 handle, i64 expected_kind) {
+    mutyx_thread_wait(handle);
+    mutyx_thread_record *record = mutyx_thread_require(handle);
+    if (record->result_kind != expected_kind) {
+        const char *function = expected_kind == 0 ? "threads.join_number" :
+                               expected_kind == 2 ? "threads.join_text" :
+                               "threads.join_boolean";
+        const char *expected = expected_kind == 0 ? "Number" :
+                               expected_kind == 2 ? "Text" : "Boolean";
+        mutyx_thread_join_type_fail(record, function, expected);
+    }
+    return record->result;
+}
+
+i64 mutyx_thread_join_decimal(i64 handle) {
+    mutyx_thread_wait(handle);
+    mutyx_thread_record *record = mutyx_thread_require(handle);
+    if (record->result_kind == 1) return record->result;
+    if (record->result_kind == 0) {
+        union { double decimal; i64 bits; } converted;
+        converted.decimal = (double)record->result;
+        return converted.bits;
+    }
+    mutyx_thread_join_type_fail(record, "threads.join_decimal", "Decimal");
 }
 
 void *memcpy(void *destination, const void *source, u64 count) {
@@ -359,6 +1165,8 @@ void *memset(void *destination, i32 value, u64 count) {
 }
 
 static __attribute__((noreturn)) void rt_fail(const char *message) {
+    mutyx_thread_record *record = mutyx_thread_current();
+    if (record != MUTYX_NULL) mutyx_thread_abort(record, message);
     rt_error(message, s_len(message));
     rt_error("\n", 1);
     os_exit(1);
@@ -369,7 +1177,7 @@ static __attribute__((noreturn)) void rt_fail(const char *message) {
    always named the file, so this keeps the two modes readable the same way. */
 static __attribute__((noreturn)) void rt_fail_path(const char *message, const char *path) {
     rt_error(message, s_len(message));
-    rt_error(path, s_len(path));
+    rt_error_text(path);
     rt_error("\n", 1);
     os_exit(1);
 }
@@ -399,7 +1207,7 @@ __attribute__((noreturn)) void mutyx_panic_sqrt(void) {
 __attribute__((noreturn)) void mutyx_assert_failed(const char *message) {
     const char *prefix = "MutyX runtime error MTX4005: assertion failed: ";
     rt_error(prefix, s_len(prefix));
-    rt_error(message, s_len(message));
+    rt_error_text(message);
     rt_error("\n", 1);
     os_exit(1);
     for (;;) {}
@@ -444,6 +1252,111 @@ i64 mutyx_round(double value) {
     if (fraction == 0.5) return truncated % 2 != 0 ? truncated + 1 : truncated;
     if (fraction == -0.5) return truncated % 2 != 0 ? truncated - 1 : truncated;
     return truncated;
+}
+
+static double mutyx_abs_f64(double value) { return value < 0.0 ? -value : value; }
+
+static double mutyx_ln_positive(double value) {
+    union { double decimal; u64 bits; } representation;
+    representation.decimal = value;
+    i64 exponent = (i64)((representation.bits >> 52) & 0x7FFu) - 1023;
+    if (((representation.bits >> 52) & 0x7FFu) == 0) {
+        value *= 4503599627370496.0;  /* 2^52: normalize a subnormal */
+        representation.decimal = value;
+        exponent = (i64)((representation.bits >> 52) & 0x7FFu) - 1023 - 52;
+    }
+    representation.bits = (representation.bits & 0x000FFFFFFFFFFFFFULL) |
+                          0x3FF0000000000000ULL;
+    double mantissa = representation.decimal;
+    const double sqrt_two = 1.4142135623730950488;
+    if (mantissa > sqrt_two) { mantissa *= 0.5; exponent++; }
+    double z = (mantissa - 1.0) / (mantissa + 1.0);
+    double z2 = z * z;
+    double term = z;
+    double sum = z;
+    for (i32 denominator = 3; denominator <= 99; denominator += 2) {
+        term *= z2;
+        sum += term / (double)denominator;
+    }
+    return 2.0 * sum + (double)exponent * 0.69314718055994530942;
+}
+
+static double mutyx_exp_f64(double value) {
+    const double ln_two = 0.69314718055994530942;
+    if (value > 709.78271289338397) {
+        rt_fail("MutyX runtime error MTX4010: math.pow result is not a finite Decimal");
+    }
+    if (value < -745.1332191019411) return 0.0;
+    i64 exponent = (i64)(value / ln_two);
+    double remainder = value - (double)exponent * ln_two;
+    if (remainder > ln_two * 0.5) { exponent++; remainder -= ln_two; }
+    else if (remainder < -ln_two * 0.5) { exponent--; remainder += ln_two; }
+    double term = 1.0;
+    double sum = 1.0;
+    for (i32 index = 1; index <= 36; index++) {
+        term *= remainder / (double)index;
+        sum += term;
+    }
+    if (exponent > 0) {
+        for (i64 index = 0; index < exponent; index++) {
+            if (sum > 8.9884656743115795386e307) {
+                rt_fail("MutyX runtime error MTX4010: math.pow result is not a finite Decimal");
+            }
+            sum *= 2.0;
+        }
+    } else {
+        for (i64 index = 0; index > exponent; index--) sum *= 0.5;
+    }
+    return sum;
+}
+
+double mutyx_pow(double base, double exponent) {
+    if (base != base || exponent != exponent ||
+        base > 1.7976931348623157e308 || base < -1.7976931348623157e308 ||
+        exponent > 1.7976931348623157e308 || exponent < -1.7976931348623157e308) {
+        rt_fail("MutyX runtime error MTX4010: math.pow result is not a finite Decimal");
+    }
+    if (exponent == 0.0 || base == 1.0) return 1.0;
+    if (base == 0.0) {
+        if (exponent < 0.0) {
+            rt_fail("MutyX runtime error MTX4010: math.pow result is not a finite Decimal");
+        }
+        return 0.0;
+    }
+    i32 negative = base < 0.0;
+    double magnitude = mutyx_abs_f64(base);
+    i32 odd = 0;
+    if (negative) {
+        if (mutyx_abs_f64(exponent) > 9007199254740991.0) {
+            odd = 0;
+        } else {
+            i64 integer = (i64)exponent;
+            if ((double)integer != exponent) {
+                rt_fail("MutyX runtime error MTX4010: math.pow result is not a finite Decimal");
+            }
+            odd = (integer & 1) != 0;
+        }
+    }
+    double value = mutyx_exp_f64(exponent * mutyx_ln_positive(magnitude));
+    return negative && odd ? -value : value;
+}
+
+i64 mutyx_float_bits(double value) {
+    union {
+        double decimal;
+        i64 bits;
+    } representation;
+    representation.decimal = value;
+    return representation.bits;
+}
+
+double mutyx_bits_float(i64 bits) {
+    union {
+        double decimal;
+        i64 bits;
+    } representation;
+    representation.bits = bits;
+    return representation.decimal;
 }
 
 /* ------------------------------------------------------------------ */
@@ -579,9 +1492,204 @@ static char g_no_key[1] = {0};
 
 i64 mutyx_millis(void) { return os_millis(); }
 
+i64 mutyx_now(void) {
+    i64 milliseconds = os_millis();
+    i64 seconds = milliseconds / 1000;
+    if (milliseconds < 0 && milliseconds % 1000 != 0) seconds--;
+    return seconds;
+}
+
+static i64 mutyx_floor_div(i64 value, i64 divisor) {
+    i64 quotient = value / divisor;
+    if (value % divisor < 0) quotient--;
+    return quotient;
+}
+
+/* Howard Hinnant's civil-from-days conversion, with days relative to 1970. */
+static void mutyx_civil_from_days(i64 days, i64 *year, i64 *month, i64 *day) {
+    days += 719468;
+    i64 era = mutyx_floor_div(days, 146097);
+    i64 day_of_era = days - era * 146097;
+    i64 year_of_era = (day_of_era - day_of_era / 1460 +
+                       day_of_era / 36524 - day_of_era / 146096) / 365;
+    i64 y = year_of_era + era * 400;
+    i64 day_of_year = day_of_era - (365 * year_of_era +
+                        year_of_era / 4 - year_of_era / 100);
+    i64 month_prime = (5 * day_of_year + 2) / 153;
+    i64 d = day_of_year - (153 * month_prime + 2) / 5 + 1;
+    i64 m = month_prime + (month_prime < 10 ? 3 : -9);
+    y += m <= 2;
+    *year = y;
+    *month = m;
+    *day = d;
+}
+
+static i32 mutyx_append_two_digits(char *output, i32 position, i64 value) {
+    output[position++] = (char)('0' + value / 10);
+    output[position++] = (char)('0' + value % 10);
+    return position;
+}
+
+static i32 mutyx_append_four_digits(char *output, i32 position, i64 value) {
+    output[position++] = (char)('0' + value / 1000 % 10);
+    output[position++] = (char)('0' + value / 100 % 10);
+    output[position++] = (char)('0' + value / 10 % 10);
+    output[position++] = (char)('0' + value % 10);
+    return position;
+}
+
+static char *mutyx_iso8601_unchecked(i64 timestamp) {
+    i64 days = mutyx_floor_div(timestamp, 86400);
+    i64 seconds_in_day = timestamp - days * 86400;
+    i64 year, month, day;
+    mutyx_civil_from_days(days, &year, &month, &day);
+    char *output = (char *)mutyx_alloc(26);
+    i32 position = 0;
+    position = mutyx_append_four_digits(output, position, year);
+    output[position++] = '-';
+    position = mutyx_append_two_digits(output, position, month);
+    output[position++] = '-';
+    position = mutyx_append_two_digits(output, position, day);
+    output[position++] = 'T';
+    position = mutyx_append_two_digits(output, position, seconds_in_day / 3600);
+    output[position++] = ':';
+    position = mutyx_append_two_digits(output, position, seconds_in_day / 60 % 60);
+    output[position++] = ':';
+    position = mutyx_append_two_digits(output, position, seconds_in_day % 60);
+    output[position++] = '+';
+    output[position++] = '0';
+    output[position++] = '0';
+    output[position++] = ':';
+    output[position++] = '0';
+    output[position++] = '0';
+    output[position] = 0;
+    return output;
+}
+
+char *mutyx_iso8601(i64 timestamp) {
+    if (timestamp < -62135596800LL || timestamp > 253402300799LL) {
+        rt_fail("MutyX runtime error MTX4011: time.iso8601 needs a timestamp the calendar can represent.");
+    }
+    return mutyx_iso8601_unchecked(timestamp);
+}
+
 void mutyx_sleep(i64 milliseconds) { os_sleep(milliseconds); }
 
+__attribute__((noreturn)) void mutyx_exit(i64 code) {
+    os_exit((i32)code);
+}
+
+static u32 mutyx_mt_state[624];
+static i32 mutyx_mt_index = 624;
+static i32 mutyx_mt_ready = 0;
+
+static void mutyx_mt_seed_words(const u32 *key, u32 key_length) {
+    mutyx_mt_state[0] = 19650218u;
+    for (u32 index = 1; index < 624; index++) {
+        u32 previous = mutyx_mt_state[index - 1];
+        mutyx_mt_state[index] = 1812433253u * (previous ^ (previous >> 30)) + index;
+    }
+    u32 i = 1;
+    u32 j = 0;
+    u32 rounds = 624 > key_length ? 624 : key_length;
+    for (u32 round = 0; round < rounds; round++) {
+        u32 previous = mutyx_mt_state[i - 1];
+        mutyx_mt_state[i] = (mutyx_mt_state[i] ^
+            ((previous ^ (previous >> 30)) * 1664525u)) + key[j] + j;
+        i++;
+        j++;
+        if (i >= 624) { mutyx_mt_state[0] = mutyx_mt_state[623]; i = 1; }
+        if (j >= key_length) j = 0;
+    }
+    for (u32 round = 0; round < 623; round++) {
+        u32 previous = mutyx_mt_state[i - 1];
+        mutyx_mt_state[i] = (mutyx_mt_state[i] ^
+            ((previous ^ (previous >> 30)) * 1566083941u)) - i;
+        i++;
+        if (i >= 624) { mutyx_mt_state[0] = mutyx_mt_state[623]; i = 1; }
+    }
+    mutyx_mt_state[0] = 0x80000000u;
+    mutyx_mt_index = 624;
+    mutyx_mt_ready = 1;
+}
+
+void mutyx_random_seed(i64 seed) {
+    u64 magnitude = seed < 0 ? (u64)(-(seed + 1)) + 1u : (u64)seed;
+    u32 key[2];
+    key[0] = (u32)magnitude;
+    key[1] = (u32)(magnitude >> 32);
+    mutyx_mt_seed_words(key, key[1] == 0 ? 1 : 2);
+}
+
+static u32 mutyx_mt_next(void) {
+    if (!mutyx_mt_ready) {
+        u64 seed = (u64)os_millis() ^ (u64)(u64)mutyx_mt_state;
+        mutyx_random_seed((i64)seed);
+    }
+    if (mutyx_mt_index >= 624) {
+        for (u32 index = 0; index < 624; index++) {
+            u32 next = (index + 1) % 624;
+            u32 mix = (mutyx_mt_state[index] & 0x80000000u) |
+                      (mutyx_mt_state[next] & 0x7FFFFFFFu);
+            mutyx_mt_state[index] = mutyx_mt_state[(index + 397) % 624] ^
+                (mix >> 1) ^ ((mix & 1u) ? 0x9908B0DFu : 0u);
+        }
+        mutyx_mt_index = 0;
+    }
+    u32 value = mutyx_mt_state[mutyx_mt_index++];
+    value ^= value >> 11;
+    value ^= (value << 7) & 0x9D2C5680u;
+    value ^= (value << 15) & 0xEFC60000u;
+    value ^= value >> 18;
+    return value;
+}
+
+static u64 mutyx_mt_bits(u32 count) {
+    if (count == 0) return 0;
+    if (count <= 32) return (u64)(mutyx_mt_next() >> (32 - count));
+    u32 high_count = count - 32;
+    u64 low = mutyx_mt_next();
+    u64 high = high_count == 32 ? (u64)mutyx_mt_next()
+                                : (u64)(mutyx_mt_next() >> (32 - high_count));
+    return low | (high << 32);
+}
+
+static u32 mutyx_u64_bit_length(u64 value) {
+    u32 bits = 0;
+    while (value != 0) { bits++; value >>= 1; }
+    return bits;
+}
+
+i64 mutyx_random_int(i64 low, i64 high) {
+    if (low > high) {
+        rt_fail("MutyX runtime error MTX4011: random.int requires low <= high.");
+    }
+    u64 span = (u64)high - (u64)low + 1u;
+    if (span == 0) {
+        for (;;) {
+            u64 low_bits = (u64)mutyx_mt_next();
+            low_bits |= (u64)mutyx_mt_next() << 32;
+            u32 high_bit = mutyx_mt_next() >> 31;
+            if (high_bit == 0) return (i64)((u64)low + low_bits);
+        }
+    }
+    u32 bits = mutyx_u64_bit_length(span);
+    for (;;) {
+        u64 value = mutyx_mt_bits(bits);
+        if (value < span) return (i64)((u64)low + value);
+    }
+}
+
+double mutyx_random_decimal(void) {
+    u64 high = (u64)(mutyx_mt_next() >> 5);
+    u64 low = (u64)(mutyx_mt_next() >> 6);
+    return (high * 67108864.0 + low) / 9007199254740992.0;
+}
+
+i32 mutyx_random_bool(void) { return mutyx_random_decimal() < 0.5 ? 1 : 0; }
+
 i32 mutyx_is_console(void) { return os_is_console(); }
+i32 mutyx_is_stdout_console(void) { return os_is_stdout_console(); }
 
 i32 mutyx_console_width(void) {
     i32 width;
@@ -628,8 +1736,13 @@ static char *os_key_text(u32 virtual_key) {
 }
 #endif
 
-/* Environment variable value, or "" when unset.  ELF targets have no
-   environment plumbed through _start yet. */
+/* Environment variables are obtained from the process block on Windows and
+   from envp captured by the ELF entry point. */
+#if !defined(_WIN32)
+static char **process_envp = MUTYX_NULL;
+#endif
+static char *text_copy(const char *source, u64 length);
+
 char *mutyx_env(const char *name) {
 #if defined(_WIN32)
     u64 capacity = 256;
@@ -641,10 +1754,40 @@ char *mutyx_env(const char *name) {
         capacity = (u64)length + 1;
     }
 #else
-    (void)name;
+    if (process_envp == MUTYX_NULL) return g_no_key;
+    u64 name_length = s_len(name);
+    for (i64 index = 0; process_envp[index] != MUTYX_NULL; index++) {
+        const char *entry = process_envp[index];
+        u64 at = 0;
+        while (at < name_length && entry[at] == name[at]) at++;
+        if (at == name_length && entry[at] == '=') {
+            const char *value = entry + at + 1;
+            return text_copy(value, s_len(value));
+        }
+    }
     return g_no_key;
 #endif
 }
+
+char *mutyx_os(void) {
+#if defined(_WIN32)
+    return (char *)"Windows";
+#elif defined(__FreeBSD__)
+    return (char *)"FreeBSD";
+#else
+    return (char *)"Linux";
+#endif
+}
+
+char *mutyx_arch(void) {
+#if defined(_WIN64)
+    return (char *)"AMD64";
+#else
+    return (char *)"x86_64";
+#endif
+}
+
+char *mutyx_runtime_version(void) { return (char *)"MutyX VM 1.1"; }
 
 /* One waiting key as a lower-case name, or "" when nothing is pressed.
    Polling: this never blocks.  ELF targets have no console layer yet. */
@@ -677,7 +1820,8 @@ char *mutyx_read_line(void) {
     for (;;) {
         i32 character = input_char();
         if (character < 0 || character == '\n') break;
-        if (length + 1 >= capacity) {
+        u64 needed = character == 0 ? 2 : 1;
+        if (length + needed >= capacity) {
             char *grown = (char *)mutyx_alloc(capacity * 2);
             for (u64 index = 0; index < length; index++) {
                 grown[index] = buffer[index];
@@ -685,7 +1829,12 @@ char *mutyx_read_line(void) {
             buffer = grown;
             capacity *= 2;
         }
-        buffer[length++] = (char)character;
+        if (character == 0) {
+            buffer[length++] = (char)0xC0;
+            buffer[length++] = (char)0x80;
+        } else {
+            buffer[length++] = (char)character;
+        }
     }
     while (length > 0 && buffer[length - 1] == '\r') length--;
     buffer[length] = 0;
@@ -696,6 +1845,8 @@ char *mutyx_read_line(void) {
 /* Output                                                              */
 /* ------------------------------------------------------------------ */
 void mutyx_write_text(const char *text) { rt_text(text); }
+
+void mutyx_write_error(const char *text) { rt_error_text(text); }
 
 void mutyx_print_text(const char *text) {
     rt_text(text);
@@ -735,15 +1886,110 @@ char *mutyx_text_concat(const char *left, const char *right) {
     return result;
 }
 
-i64 mutyx_text_cmp(const char *left, const char *right) {
-    while (*left != 0 && *left == *right) {
-        left++;
-        right++;
+char *mutyx_text_repeat(const char *text, i64 count) {
+    u64 length = s_len(text);
+    u64 characters = utf8_count(text);
+    if (count < 0) {
+        rt_fail("MutyX runtime error MTX4011: text.repeat requires a non-negative count.");
     }
-    return (i64)(u8)*left - (i64)(u8)*right;
+    if (characters != 0 && (u64)count > 10000000u / characters) {
+        rt_fail("MutyX runtime error MTX4011: text.repeat would allocate more than 10,000,000 characters.");
+    }
+    u64 total = length * (u64)count;
+    char *result = (char *)mutyx_alloc(total + 1);
+    for (u64 index = 0; index < total; index++) result[index] = text[index % length];
+    result[total] = 0;
+    return result;
 }
 
-i64 mutyx_text_len(const char *text) { return (i64)s_len(text); }
+/* ASCII case conversion. UTF-8 bytes outside ASCII are preserved; the native
+   backend's language-level case mapping remains limited to ASCII. */
+char *mutyx_text_lower(const char *text) {
+    u64 length = s_len(text);
+    char *result = (char *)mutyx_alloc(length + 1);
+    for (u64 index = 0; index < length; index++) {
+        char value = text[index];
+        if (value >= 'A' && value <= 'Z') value = (char)(value + ('a' - 'A'));
+        result[index] = value;
+    }
+    result[length] = 0;
+    return result;
+}
+
+char *mutyx_text_upper(const char *text) {
+    u64 length = s_len(text);
+    char *result = (char *)mutyx_alloc(length + 1);
+    for (u64 index = 0; index < length; index++) {
+        char value = text[index];
+        if (value >= 'a' && value <= 'z') value = (char)(value - ('a' - 'A'));
+        result[index] = value;
+    }
+    result[length] = 0;
+    return result;
+}
+
+char *mutyx_text_replace(const char *text, const char *old, const char *replacement) {
+    u64 text_length = s_len(text);
+    u64 old_length = s_len(old);
+    u64 replacement_length = s_len(replacement);
+    if (old_length == 0) {
+        rt_fail("MutyX runtime error MTX4011: text.replace does not accept an empty search text.");
+    }
+    u64 matches = 0;
+    for (u64 index = 0; index + old_length <= text_length;) {
+        u64 offset = 0;
+        while (offset < old_length && text[index + offset] == old[offset]) offset++;
+        if (offset == old_length) {
+            matches++;
+            index += old_length;
+        } else {
+            index++;
+        }
+    }
+    u64 result_length;
+    if (replacement_length >= old_length) {
+        u64 growth = replacement_length - old_length;
+        if (growth != 0 && matches > ((u64)-1 - text_length) / growth) {
+            rt_fail("MutyX runtime error MTX4011: text.replace result is too large.");
+        }
+        result_length = text_length + matches * growth;
+    } else {
+        result_length = text_length - matches * (old_length - replacement_length);
+    }
+    char *result = (char *)mutyx_alloc(result_length + 1);
+    u64 source = 0;
+    u64 target = 0;
+    while (source < text_length) {
+        u64 offset = 0;
+        while (offset < old_length && source + offset < text_length &&
+               text[source + offset] == old[offset]) offset++;
+        if (offset == old_length) {
+            for (u64 index = 0; index < replacement_length; index++) {
+                result[target++] = replacement[index];
+            }
+            source += old_length;
+        } else {
+            result[target++] = text[source++];
+        }
+    }
+    result[target] = 0;
+    return result;
+}
+
+i64 mutyx_text_cmp(const char *left, const char *right) {
+    u64 left_bytes = s_len(left), right_bytes = s_len(right);
+    u64 left_at = 0, right_at = 0;
+    while (left_at < left_bytes && right_at < right_bytes) {
+        u32 left_code = utf8_code(left, left_at);
+        u32 right_code = utf8_code(right, right_at);
+        if (left_code != right_code) return (i64)left_code - (i64)right_code;
+        left_at += utf8_width(left, left_at);
+        right_at += utf8_width(right, right_at);
+    }
+    return (left_at < left_bytes) - (right_at < right_bytes);
+}
+
+i64 mutyx_text_len(const char *text) { return (i64)utf8_count(text); }
 
 static char *text_copy(const char *source, u64 length) {
     char *result = (char *)mutyx_alloc(length + 1);
@@ -752,17 +1998,26 @@ static char *text_copy(const char *source, u64 length) {
     return result;
 }
 
+static i32 is_unicode_space(u32 code) {
+    return (code >= 0x09u && code <= 0x0Du) ||
+           (code >= 0x1Cu && code <= 0x20u) || code == 0x85u ||
+           code == 0xA0u || code == 0x1680u ||
+           (code >= 0x2000u && code <= 0x200Au) ||
+           code == 0x2028u || code == 0x2029u || code == 0x202Fu ||
+           code == 0x205Fu || code == 0x3000u;
+}
+
 static i32 is_space(char character) {
     return character == ' ' || character == '\t' ||
            character == '\n' || character == '\r';
 }
 
 i64 mutyx_text_code_at(const char *text, i64 index) {
-    u64 length = s_len(text);
+    u64 length = utf8_count(text);
     if (index < 0 || (u64)index >= length) {
         rt_fail("MutyX runtime error MTX4009: Text index out of range");
     }
-    return (i64)(u8)text[index];
+    return (i64)utf8_code_at(text, (u64)index);
 }
 
 /* ASCII only, matching managed mode: 128..255 would be two UTF-8 bytes and 0
@@ -778,39 +2033,47 @@ char *mutyx_text_from_code(i64 code) {
 }
 
 char *mutyx_text_trim(const char *text) {
-    u64 start = 0;
-    u64 end = s_len(text);
-    while (start < end && is_space(text[start])) start++;
-    while (end > start && is_space(text[end - 1])) end--;
-    return text_copy(text + start, end - start);
+    u64 length = utf8_count(text);
+    u64 start = 0, end = length;
+    while (start < end && is_unicode_space(utf8_code_at(text, start))) start++;
+    while (end > start && is_unicode_space(utf8_code_at(text, end - 1))) end--;
+    u64 byte_start = utf8_offset(text, start);
+    u64 byte_end = utf8_offset(text, end);
+    return text_copy(text + byte_start, byte_end - byte_start);
 }
 
 char *mutyx_text_char_at(const char *text, i64 index) {
-    u64 length = s_len(text);
+    u64 length = utf8_count(text);
     if (index < 0 || (u64)index >= length) {
         rt_fail("MutyX runtime error MTX4009: Text index out of range");
     }
-    return text_copy(text + index, 1);
+    u64 start = utf8_offset(text, (u64)index);
+    u64 end = start + utf8_width(text, start);
+    return text_copy(text + start, end - start);
 }
 
 char *mutyx_text_slice(const char *text, i64 start, i64 end) {
-    u64 length = s_len(text);
+    u64 length = utf8_count(text);
     if (start < 0 || end < start || (u64)end > length) {
         rt_fail("MutyX runtime error MTX4009: Text slice range is invalid");
     }
-    return text_copy(text + start, (u64)(end - start));
+    u64 byte_start = utf8_offset(text, (u64)start);
+    u64 byte_end = utf8_offset(text, (u64)end);
+    return text_copy(text + byte_start, byte_end - byte_start);
 }
 
 i64 mutyx_text_index_of(const char *text, const char *needle) {
     u64 needle_length = s_len(needle);
     if (needle_length == 0) return 0;
-    for (u64 index = 0; text[index] != 0; index++) {
+    u64 text_length = s_len(text);
+    for (u64 byte_index = 0, index = 0; byte_index < text_length; index++) {
         u64 offset = 0;
-        while (offset < needle_length &&
-               text[index + offset] == needle[offset]) {
+        while (offset < needle_length && byte_index + offset < text_length &&
+               text[byte_index + offset] == needle[offset]) {
             offset++;
         }
         if (offset == needle_length) return (i64)index;
+        byte_index += utf8_width(text, byte_index);
     }
     return -1;
 }
@@ -897,10 +2160,32 @@ double mutyx_parse_f64(const char *text) {
             text++;
         }
     }
+    i64 exponent = 0;
+    i32 exponent_negative = 0;
+    if (*text == 'e' || *text == 'E') {
+        text++;
+        if (*text == '-') { exponent_negative = 1; text++; }
+        else if (*text == '+') { text++; }
+        i32 exponent_digits = 0;
+        while (*text >= '0' && *text <= '9') {
+            if (exponent < 100000) exponent = exponent * 10 + (*text - '0');
+            exponent_digits = 1;
+            text++;
+        }
+        if (!exponent_digits)
+            rt_fail("MutyX runtime error MTX4007: cannot convert Text to Decimal");
+    }
     while (is_space(*text)) text++;
     if (!digits || *text != 0) {
         rt_fail("MutyX runtime error MTX4007: cannot convert Text to Decimal");
     }
+    if (exponent_negative) {
+        while (exponent > 0 && value != 0.0) { value *= 0.1; exponent--; }
+    } else {
+        while (exponent > 0) { value *= 10.0; exponent--; }
+    }
+    if (value != value || value > 1.7976931348623157e308)
+        rt_fail("MutyX runtime error MTX4010: core.to_decimal result is not finite");
     return negative ? -value : value;
 }
 
@@ -936,6 +2221,13 @@ typedef struct {
     i64 *items;
 } mutyx_list;
 
+/* POSIX process arguments are captured from the initial stack in `_start`.
+   Windows reads the wide process command line through CommandLineToArgvW. */
+#if !defined(_WIN32)
+static i64 process_argc = 0;
+static char **process_argv = MUTYX_NULL;
+#endif
+
 static mutyx_list *list_reserve(i64 capacity, i64 kind) {
     mutyx_list *list = (mutyx_list *)mutyx_alloc(sizeof(mutyx_list));
     i64 reserved = capacity > 4 ? capacity : 4;
@@ -955,8 +2247,94 @@ void *mutyx_list_new(i64 count, i64 kind) {
     return list;
 }
 
+void *mutyx_list_clone(const void *handle) {
+    const mutyx_list *source = (const mutyx_list *)handle;
+    mutyx_list *copy = list_reserve(source->length, source->kind);
+    copy->length = source->length;
+    for (i64 index = 0; index < source->length; index++)
+        copy->items[index] = source->items[index];
+    return copy;
+}
+
+void *mutyx_list_data(void *handle) {
+    return ((mutyx_list *)handle)->items;
+}
+
+void *mutyx_list_clone_with(const void *handle, void *(*clone)(void *)) {
+    mutyx_list *copy = (mutyx_list *)mutyx_list_clone(handle);
+    if (copy->kind != 4 || clone == MUTYX_NULL)
+        rt_fail("MutyX runtime error MTX4011: invalid structure-list clone request");
+    for (i64 index = 0; index < copy->length; index++)
+        copy->items[index] = (i64)clone((void *)copy->items[index]);
+    return copy;
+}
+
 i64 mutyx_list_len(const void *handle) {
     return ((const mutyx_list *)handle)->length;
+}
+
+void mutyx_list_clear(void *handle) {
+    ((mutyx_list *)handle)->length = 0;
+}
+
+i32 mutyx_list_is_empty(const void *handle) {
+    return ((const mutyx_list *)handle)->length == 0;
+}
+
+static i32 number_decimal_equal(i64 number, double decimal) {
+    /* Do not round the integer through double: adjacent Numbers above 2^53
+       otherwise collapse to the same floating-point value. */
+    if (!(decimal >= -9223372036854775808.0 &&
+          decimal < 9223372036854775808.0)) return 0;
+    i64 whole = (i64)decimal;
+    return whole == number && (double)whole == decimal;
+}
+
+static i32 list_element_equal(i64 left_kind, i64 left,
+                              i64 right_kind, i64 right) {
+    if (left_kind == 0 && right_kind == 0) return left == right;
+    if (left_kind == 1 && right_kind == 1) {
+        union { i64 bits; double value; } a, b;
+        a.bits = left;
+        b.bits = right;
+        return a.value == b.value;
+    }
+    if (left_kind == 0 && right_kind == 1) {
+        union { i64 bits; double value; } b;
+        b.bits = right;
+        return number_decimal_equal(left, b.value);
+    }
+    if (left_kind == 1 && right_kind == 0) {
+        union { i64 bits; double value; } a;
+        a.bits = left;
+        return number_decimal_equal(right, a.value);
+    }
+    /* Keep Boolean separate from Number, as the managed builtin does. */
+    if (left_kind != right_kind) return 0;
+    if (left_kind == 2) {
+        return mutyx_text_cmp((const char *)(u64)left,
+                              (const char *)(u64)right) == 0;
+    }
+    if (left_kind == 3 || left_kind == 4) return left == right;
+    return 0;
+}
+
+i32 mutyx_list_contains(const void *handle, i64 value, i64 value_kind) {
+    const mutyx_list *list = (const mutyx_list *)handle;
+    for (i64 index = 0; index < list->length; index++) {
+        if (list_element_equal(list->kind, list->items[index],
+                               value_kind, value)) return 1;
+    }
+    return 0;
+}
+
+i64 mutyx_list_index_of(const void *handle, i64 value, i64 value_kind) {
+    const mutyx_list *list = (const mutyx_list *)handle;
+    for (i64 index = 0; index < list->length; index++) {
+        if (list_element_equal(list->kind, list->items[index],
+                               value_kind, value)) return index;
+    }
+    return -1;
 }
 
 static mutyx_list *list_checked(const void *handle, i64 index) {
@@ -991,6 +2369,698 @@ void mutyx_list_push(void *handle, i64 value) {
     list->items[list->length++] = value;
 }
 
+void mutyx_list_sort_text(void *handle) {
+    mutyx_list *list = (mutyx_list *)handle;
+    i64 count = list->length;
+    if (count < 2) return;
+    i64 *scratch = (i64 *)mutyx_alloc((u64)count * sizeof(i64));
+    i64 *source = list->items;
+    i64 *target = scratch;
+    for (i64 width = 1; width < count; width *= 2) {
+        for (i64 start = 0; start < count; start += width * 2) {
+            i64 middle = start + width;
+            i64 end = start + width * 2;
+            if (middle > count) middle = count;
+            if (end > count) end = count;
+            i64 left = start;
+            i64 right = middle;
+            i64 at = start;
+            while (left < middle && right < end) {
+                const char *left_text = (const char *)(u64)source[left];
+                const char *right_text = (const char *)(u64)source[right];
+                if (mutyx_text_cmp(left_text, right_text) <= 0) {
+                    target[at++] = source[left++];
+                } else {
+                    target[at++] = source[right++];
+                }
+            }
+            while (left < middle) target[at++] = source[left++];
+            while (right < end) target[at++] = source[right++];
+        }
+        i64 *swap = source;
+        source = target;
+        target = swap;
+        if (width > count / 2) break;
+    }
+    if (source != list->items) {
+        for (i64 index = 0; index < count; index++) {
+            list->items[index] = source[index];
+        }
+    }
+}
+
+void mutyx_list_sort_numbers(void *handle) {
+    mutyx_list *list = (mutyx_list *)handle;
+    i64 count = list->length;
+    if (count < 2) return;
+    i64 *scratch = (i64 *)mutyx_alloc((u64)count * sizeof(i64));
+    i64 *source = list->items;
+    i64 *target = scratch;
+    for (i64 width = 1; width < count; width *= 2) {
+        for (i64 start = 0; start < count; start += width * 2) {
+            i64 middle = start + width;
+            i64 end = start + width * 2;
+            if (middle > count) middle = count;
+            if (end > count) end = count;
+            i64 left = start, right = middle, at = start;
+            while (left < middle && right < end) {
+                if (source[left] <= source[right]) target[at++] = source[left++];
+                else target[at++] = source[right++];
+            }
+            while (left < middle) target[at++] = source[left++];
+            while (right < end) target[at++] = source[right++];
+        }
+        i64 *swap = source;
+        source = target;
+        target = swap;
+        if (width > count / 2) break;
+    }
+    if (source != list->items) {
+        for (i64 index = 0; index < count; index++) list->items[index] = source[index];
+    }
+}
+
+i64 mutyx_list_remove_at(void *handle, i64 index) {
+    mutyx_list *list = (mutyx_list *)handle;
+    if (index < 0 || index >= list->length) {
+        rt_fail("MutyX runtime error MTX4013: collections.remove_at index out of range");
+    }
+    i64 removed = list->items[index];
+    for (i64 at = index; at + 1 < list->length; at++) {
+        list->items[at] = list->items[at + 1];
+    }
+    list->length--;
+    return removed;
+}
+
+void mutyx_list_insert(void *handle, i64 index, i64 value) {
+    mutyx_list *list = (mutyx_list *)handle;
+    if (index < 0 || index > list->length) {
+        rt_fail("MutyX runtime error MTX4013: collections.insert index out of range");
+    }
+    if (list->length >= list->capacity) {
+        i64 capacity = list->capacity * 2;
+        i64 *items = (i64 *)mutyx_alloc((u64)capacity * sizeof(i64));
+        for (i64 at = 0; at < list->length; at++) items[at] = list->items[at];
+        list->items = items;
+        list->capacity = capacity;
+    }
+    for (i64 at = list->length; at > index; at--) {
+        list->items[at] = list->items[at - 1];
+    }
+    list->items[index] = value;
+    list->length++;
+}
+
+void mutyx_list_reverse(void *handle) {
+    mutyx_list *list = (mutyx_list *)handle;
+    for (i64 left = 0, right = list->length - 1; left < right; left++, right--) {
+        i64 value = list->items[left];
+        list->items[left] = list->items[right];
+        list->items[right] = value;
+    }
+}
+
+void *mutyx_args(void) {
+    mutyx_list *arguments = (mutyx_list *)mutyx_list_new(0, 2);
+#if defined(_WIN32)
+    i32 count = 0;
+    unsigned short **wide_arguments =
+        CommandLineToArgvW(GetCommandLineW(), &count);
+    if (wide_arguments == MUTYX_NULL) return arguments;
+    for (i32 index = 1; index < count; index++) {
+        i32 bytes = WideCharToMultiByte(65001u, 0u, wide_arguments[index], -1,
+                                        MUTYX_NULL, 0, MUTYX_NULL, MUTYX_NULL);
+        if (bytes <= 0) continue;
+        char *value = (char *)mutyx_alloc((u64)bytes);
+        if (WideCharToMultiByte(65001u, 0u, wide_arguments[index], -1, value,
+                                bytes, MUTYX_NULL, MUTYX_NULL) <= 0) {
+            continue;
+        }
+        mutyx_list_push(arguments, (i64)(u64)value);
+    }
+    LocalFree(wide_arguments);
+#else
+    if (process_argv != MUTYX_NULL) {
+        for (i64 index = 1; index < process_argc; index++) {
+            const char *value = process_argv[index];
+            mutyx_list_push(arguments,
+                            (i64)(u64)text_copy(value, s_len(value)));
+        }
+    }
+#endif
+    return arguments;
+}
+
+static char *g_process_stdout = "";
+static char *g_process_stderr = "";
+static i32 g_process_started = 0;
+char *mutyx_env(const char *name);
+
+static void process_append(char **target, const char *chunk, i64 count) {
+    if (count <= 0) return;
+    u64 previous = s_len(*target);
+    char *grown = (char *)mutyx_alloc(previous + (u64)count + 1);
+    for (u64 at = 0; at < previous; at++) grown[at] = (*target)[at];
+    for (i64 at = 0; at < count; at++) grown[previous + (u64)at] = chunk[at];
+    grown[previous + (u64)count] = 0;
+    *target = grown;
+}
+
+static i32 process_contains(const char *text, const char *needle) {
+    u64 text_length = s_len(text), needle_length = s_len(needle);
+    if (needle_length == 0) return 1;
+    if (needle_length > text_length) return 0;
+    for (u64 start = 0; start + needle_length <= text_length; start++) {
+        u64 at = 0;
+        while (at < needle_length && text[start + at] == needle[at]) at++;
+        if (at == needle_length) return 1;
+    }
+    return 0;
+}
+
+#if defined(_WIN32)
+static char *process_path_prefix(const char *executable) {
+    u64 end = s_len(executable), cut = 0;
+    for (u64 at = 0; at < end; at++) {
+        if (executable[at] == '\\' || executable[at] == '/' ||
+            executable[at] == ':') cut = at + 1;
+    }
+    if (cut == 0) return MUTYX_NULL;
+    i32 drive_root = cut == 3 && executable[1] == ':' &&
+        (executable[2] == '\\' || executable[2] == '/');
+    if (cut > 1 && !drive_root &&
+        (executable[cut - 1] == '\\' || executable[cut - 1] == '/')) {
+        cut--;
+    }
+    char *directory = text_copy(executable, cut);
+    char *old_path = mutyx_env("PATH");
+    u64 directory_length = s_len(directory), old_length = s_len(old_path);
+    char *combined = (char *)mutyx_alloc(directory_length + (old_length ? 1 : 0) + old_length + 1);
+    for (u64 at = 0; at < directory_length; at++) combined[at] = directory[at];
+    u64 at = directory_length;
+    if (old_length) combined[at++] = ';';
+    for (u64 index = 0; index < old_length; index++) combined[at++] = old_path[index];
+    combined[at] = 0;
+    return combined;
+}
+
+static void process_append_quoted(char *output, u64 *position,
+                                  const char *value) {
+    u64 slashes = 0;
+    output[(*position)++] = '"';
+    for (u64 at = 0; value[at] != 0; at++) {
+        if (value[at] == '\\') {
+            slashes++;
+            continue;
+        }
+        if (value[at] == '"') {
+            for (u64 count = 0; count < slashes * 2 + 1; count++) {
+                output[(*position)++] = '\\';
+            }
+            output[(*position)++] = '"';
+        } else {
+            for (u64 count = 0; count < slashes; count++) {
+                output[(*position)++] = '\\';
+            }
+            output[(*position)++] = value[at];
+        }
+        slashes = 0;
+    }
+    for (u64 count = 0; count < slashes * 2; count++) {
+        output[(*position)++] = '\\';
+    }
+    output[(*position)++] = '"';
+}
+
+static i64 process_run_windows(const mutyx_list *arguments) {
+    if (arguments->length <= 0 || arguments->kind != 2) return -1;
+    u64 command_size = 2;
+    for (i64 index = 0; index < arguments->length; index++) {
+        const char *value = (const char *)(u64)arguments->items[index];
+        u64 length = s_len(value);
+        command_size += length * 2 + 4;
+    }
+    char *command_line = (char *)mutyx_alloc(command_size + 1);
+    u64 command_at = 0;
+    for (i64 index = 0; index < arguments->length; index++) {
+        if (index > 0) command_line[command_at++] = ' ';
+        process_append_quoted(command_line, &command_at,
+                              (const char *)(u64)arguments->items[index]);
+    }
+    command_line[command_at] = 0;
+
+    os_security_attributes security;
+    security.length = (i32)sizeof(os_security_attributes);
+    security.security_descriptor = MUTYX_NULL;
+    security.inherit = 1;
+    void *stdout_read = MUTYX_NULL, *stdout_write = MUTYX_NULL;
+    void *stderr_read = MUTYX_NULL, *stderr_write = MUTYX_NULL;
+    if (!CreatePipe(&stdout_read, &stdout_write, &security, 0) ||
+        !CreatePipe(&stderr_read, &stderr_write, &security, 0)) {
+        return -1;
+    }
+    SetHandleInformation(stdout_read, 1u, 0u);
+    SetHandleInformation(stderr_read, 1u, 0u);
+    os_startup_info_a startup = {0};
+    os_process_information process = {0};
+    startup.cb = (u32)sizeof(os_startup_info_a);
+    startup.flags = 0x100u;
+    startup.stdin_handle = GetStdHandle((ulong)-10);
+    startup.stdout_handle = stdout_write;
+    startup.stderr_handle = stderr_write;
+    char *inherited_path = mutyx_env("PATH");
+    char *child_path = process_path_prefix((const char *)(u64)arguments->items[0]);
+    if (child_path != MUTYX_NULL) SetEnvironmentVariableA("PATH", child_path);
+    if (!CreateProcessA(MUTYX_NULL, command_line, MUTYX_NULL, MUTYX_NULL,
+                        1, 0, MUTYX_NULL, MUTYX_NULL, &startup, &process)) {
+        if (child_path != MUTYX_NULL) {
+            SetEnvironmentVariableA("PATH", inherited_path[0] ? inherited_path : MUTYX_NULL);
+        }
+        CloseHandle(stdout_read); CloseHandle(stdout_write);
+        CloseHandle(stderr_read); CloseHandle(stderr_write);
+        g_process_stderr = text_copy("CreateProcessA failed.", 22);
+        return -1;
+    }
+    if (child_path != MUTYX_NULL) {
+        SetEnvironmentVariableA("PATH", inherited_path[0] ? inherited_path : MUTYX_NULL);
+    }
+    g_process_started = 1;
+    CloseHandle(stdout_write);
+    CloseHandle(stderr_write);
+    i32 process_done = 0;
+    i32 stdout_done = 0;
+    i32 stderr_done = 0;
+    char *buffer = (char *)mutyx_alloc(4096);
+    while (!process_done || !stdout_done || !stderr_done) {
+        i32 made_progress = 0;
+        ulong available = 0, received = 0;
+        if (!stdout_done) {
+            if (!PeekNamedPipe(stdout_read, MUTYX_NULL, 0, MUTYX_NULL,
+                               &available, MUTYX_NULL)) {
+                stdout_done = 1;
+            } else if (available > 0) {
+                ulong wanted = available > 4096 ? 4096 : available;
+                if (ReadFile(stdout_read, buffer, wanted, &received, MUTYX_NULL) && received > 0) {
+                    process_append(&g_process_stdout, buffer, (i64)received);
+                    made_progress = 1;
+                } else stdout_done = 1;
+            }
+        }
+        available = 0; received = 0;
+        if (!stderr_done) {
+            if (!PeekNamedPipe(stderr_read, MUTYX_NULL, 0, MUTYX_NULL,
+                               &available, MUTYX_NULL)) {
+                stderr_done = 1;
+            } else if (available > 0) {
+                ulong wanted = available > 4096 ? 4096 : available;
+                if (ReadFile(stderr_read, buffer, wanted, &received, MUTYX_NULL) && received > 0) {
+                    process_append(&g_process_stderr, buffer, (i64)received);
+                    made_progress = 1;
+                } else stderr_done = 1;
+            }
+        }
+        if (!process_done && WaitForSingleObject(process.process, 0) == 0) {
+            process_done = 1;
+        }
+        if (process_done && stdout_done && stderr_done) break;
+        if (!made_progress) Sleep(1);
+    }
+    u32 exit_code = 1;
+    GetExitCodeProcess(process.process, &exit_code);
+    CloseHandle(stdout_read); CloseHandle(stderr_read);
+    CloseHandle(process.thread); CloseHandle(process.process);
+    return (i64)exit_code;
+}
+
+static i64 process_run_until_windows(const mutyx_list *arguments,
+                                    const char *marker, i64 timeout_ms) {
+    if (arguments->length <= 0 || arguments->kind != 2 || timeout_ms < 0)
+        return -1;
+    u64 command_size = 2;
+    for (i64 index = 0; index < arguments->length; index++)
+        command_size += s_len((const char *)(u64)arguments->items[index]) * 2 + 4;
+    char *command_line = (char *)mutyx_alloc(command_size + 1);
+    u64 command_at = 0;
+    for (i64 index = 0; index < arguments->length; index++) {
+        if (index > 0) command_line[command_at++] = ' ';
+        process_append_quoted(command_line, &command_at,
+                              (const char *)(u64)arguments->items[index]);
+    }
+    command_line[command_at] = 0;
+    os_security_attributes security = { (i32)sizeof(os_security_attributes), MUTYX_NULL, 1 };
+    void *read_pipe = MUTYX_NULL, *write_pipe = MUTYX_NULL;
+    if (!CreatePipe(&read_pipe, &write_pipe, &security, 0)) return -1;
+    SetHandleInformation(read_pipe, 1u, 0u);
+    os_startup_info_a startup = {0};
+    os_process_information process = {0};
+    startup.cb = (u32)sizeof(os_startup_info_a);
+    startup.flags = 0x100u;
+    startup.stdin_handle = GetStdHandle((ulong)-10);
+    startup.stdout_handle = write_pipe;
+    startup.stderr_handle = write_pipe;
+    char *inherited_path = mutyx_env("PATH");
+    char *child_path = process_path_prefix((const char *)(u64)arguments->items[0]);
+    if (child_path != MUTYX_NULL) SetEnvironmentVariableA("PATH", child_path);
+    if (!CreateProcessA(MUTYX_NULL, command_line, MUTYX_NULL, MUTYX_NULL,
+                        1, 0, MUTYX_NULL, MUTYX_NULL, &startup, &process)) {
+        if (child_path != MUTYX_NULL)
+            SetEnvironmentVariableA("PATH", inherited_path[0] ? inherited_path : MUTYX_NULL);
+        CloseHandle(read_pipe); CloseHandle(write_pipe);
+        g_process_stderr = text_copy("CreateProcessA failed.", 22);
+        return -1;
+    }
+    if (child_path != MUTYX_NULL)
+        SetEnvironmentVariableA("PATH", inherited_path[0] ? inherited_path : MUTYX_NULL);
+    g_process_started = 1;
+    CloseHandle(write_pipe);
+    i64 started_at = os_millis();
+    i32 marker_seen = 0;
+    i32 process_done = 0, pipe_done = 0, stopped = 0;
+    char *buffer = (char *)mutyx_alloc(4096);
+    while (!process_done || !pipe_done) {
+        ulong available = 0, received = 0;
+        if (!pipe_done) {
+            if (!PeekNamedPipe(read_pipe, MUTYX_NULL, 0, MUTYX_NULL,
+                               &available, MUTYX_NULL)) pipe_done = 1;
+            else if (available > 0) {
+                ulong wanted = available > sizeof(buffer) ? sizeof(buffer) : available;
+                if (ReadFile(read_pipe, buffer, wanted, &received, MUTYX_NULL) && received > 0) {
+                    process_append(&g_process_stdout, buffer, (i64)received);
+                    if (marker[0] != 0 && process_contains(g_process_stdout, marker)) marker_seen = 1;
+                } else pipe_done = 1;
+            }
+        }
+        if (!process_done && WaitForSingleObject(process.process, 0) == 0) process_done = 1;
+        if (marker_seen && !process_done) {
+            TerminateProcess(process.process, 1);
+            stopped = 1;
+        } else if (!marker_seen && os_millis() - started_at >= timeout_ms) {
+            if (!process_done) TerminateProcess(process.process, 1);
+            stopped = 1;
+        }
+        if (process_done && pipe_done) {
+            if (marker[0] == 0) marker_seen = 1;
+            break;
+        }
+        if (stopped && process_done) break;
+        if (available == 0) Sleep(1);
+        if (stopped && WaitForSingleObject(process.process, 0) == 0) process_done = 1;
+    }
+    if (stopped) WaitForSingleObject(process.process, 5000);
+    CloseHandle(read_pipe);
+    CloseHandle(process.thread); CloseHandle(process.process);
+    return marker_seen ? 0 : -1;
+}
+#else
+struct process_pollfd { i32 descriptor; short events; short returned; };
+
+static i64 process_exec_search(const char *name, char **arguments,
+                               char **environment) {
+    i32 has_slash = 0;
+    for (u64 at = 0; name[at] != 0; at++) if (name[at] == '/') has_slash = 1;
+    if (has_slash) return os_process_execve(name, arguments, environment);
+    const char *search = MUTYX_NULL;
+    if (environment != MUTYX_NULL) {
+        for (i64 index = 0; environment[index] != MUTYX_NULL; index++) {
+            const char *entry = environment[index];
+            if (entry[0] == 'P' && entry[1] == 'A' && entry[2] == 'T' &&
+                entry[3] == 'H' && entry[4] == '=') {
+                search = entry + 5;
+                break;
+            }
+        }
+    }
+    if (search == MUTYX_NULL) search = "/bin:/usr/bin";
+    u64 name_length = s_len(name), start = 0, search_length = s_len(search);
+    while (start <= search_length) {
+        u64 end = start;
+        while (end < search_length && search[end] != ':') end++;
+        u64 directory_length = end - start;
+        u64 slash = directory_length > 0 ? 1 : 0;
+        char *candidate = (char *)mutyx_alloc(directory_length + slash + name_length + 1);
+        u64 at = 0;
+        for (u64 index = start; index < end; index++) candidate[at++] = search[index];
+        if (slash) candidate[at++] = '/';
+        for (u64 index = 0; index < name_length; index++) candidate[at++] = name[index];
+        candidate[at] = 0;
+        os_process_execve(candidate, arguments, environment);
+        if (end == search_length) break;
+        start = end + 1;
+    }
+    return -1;
+}
+
+static char **process_environment_for(const char *executable) {
+    i32 has_slash = 0;
+    u64 length = s_len(executable);
+    for (u64 at = 0; at < length; at++) if (executable[at] == '/') has_slash = 1;
+    if (!has_slash) return process_envp;
+
+    u64 directory_end = 0;
+    for (u64 at = 0; at < length; at++) if (executable[at] == '/') directory_end = at;
+    char *directory = text_copy(executable, directory_end == 0 ? 1 : directory_end);
+    u64 directory_length = s_len(directory), old_path_length = 0;
+    i64 path_index = -1, count = 0;
+    if (process_envp != MUTYX_NULL) {
+        for (; process_envp[count] != MUTYX_NULL; count++) {
+            const char *entry = process_envp[count];
+            if (entry[0] == 'P' && entry[1] == 'A' && entry[2] == 'T' &&
+                entry[3] == 'H' && entry[4] == '=') {
+                path_index = count;
+                old_path_length = s_len(entry + 5);
+            }
+        }
+    }
+    u64 path_length = directory_length + (old_path_length ? 1 : 0) + old_path_length;
+    char *path_entry = (char *)mutyx_alloc(path_length + 6);
+    const char prefix[] = "PATH=";
+    for (u64 at = 0; at < 5; at++) path_entry[at] = prefix[at];
+    u64 at = 5;
+    for (u64 index = 0; index < directory_length; index++) path_entry[at++] = directory[index];
+    if (old_path_length) path_entry[at++] = ':';
+    if (path_index >= 0) {
+        const char *old_path = process_envp[path_index] + 5;
+        for (u64 index = 0; index < old_path_length; index++) path_entry[at++] = old_path[index];
+    }
+    path_entry[at] = 0;
+    i64 extra = path_index < 0 ? 1 : 0;
+    char **environment = (char **)mutyx_alloc((u64)(count + extra + 1) * sizeof(char *));
+    i64 output = 0;
+    for (i64 index = 0; index < count; index++) {
+        if (index == path_index) continue;
+        environment[output++] = process_envp[index];
+    }
+    environment[output++] = path_entry;
+    environment[output] = MUTYX_NULL;
+    return environment;
+}
+
+static i64 process_run_posix(const mutyx_list *arguments) {
+    if (arguments->length <= 0 || arguments->kind != 2) return -1;
+    char **argv = (char **)mutyx_alloc((u64)(arguments->length + 1) * sizeof(char *));
+    for (i64 index = 0; index < arguments->length; index++) {
+        argv[index] = (char *)(u64)arguments->items[index];
+    }
+    argv[arguments->length] = MUTYX_NULL;
+    i32 stdout_pipe[2], stderr_pipe[2], exec_pipe[2];
+    if (os_process_pipe(stdout_pipe) != 0) return -1;
+    if (os_process_pipe(stderr_pipe) != 0) {
+        os_close(stdout_pipe[0]); os_close(stdout_pipe[1]);
+        return -1;
+    }
+    if (os_process_pipe(exec_pipe) != 0) {
+        os_close(stdout_pipe[0]); os_close(stdout_pipe[1]);
+        os_close(stderr_pipe[0]); os_close(stderr_pipe[1]);
+        return -1;
+    }
+    if (os_process_cloexec(exec_pipe[1]) < 0) {
+        os_close(stdout_pipe[0]); os_close(stdout_pipe[1]);
+        os_close(stderr_pipe[0]); os_close(stderr_pipe[1]);
+        os_close(exec_pipe[0]); os_close(exec_pipe[1]);
+        return -1;
+    }
+    i64 child = os_process_fork();
+    if (child < 0) {
+        os_close(stdout_pipe[0]); os_close(stdout_pipe[1]);
+        os_close(stderr_pipe[0]); os_close(stderr_pipe[1]);
+        os_close(exec_pipe[0]); os_close(exec_pipe[1]);
+        return -1;
+    }
+    if (child == 0) {
+        os_close(exec_pipe[0]);
+        os_close(stdout_pipe[0]); os_close(stderr_pipe[0]);
+        os_process_dup2(stdout_pipe[1], 1);
+        os_process_dup2(stderr_pipe[1], 2);
+        os_close(stdout_pipe[1]); os_close(stderr_pipe[1]);
+        process_exec_search(argv[0], argv, process_environment_for(argv[0]));
+        os_write(exec_pipe[1], "execve failed\n", 14);
+        os_exit(127);
+    }
+    os_close(exec_pipe[1]);
+    char launch_error[16];
+    i64 launch_bytes = os_read_handle(exec_pipe[0], launch_error, sizeof(launch_error));
+    os_close(exec_pipe[0]);
+    if (launch_bytes > 0) {
+        process_append(&g_process_stderr, launch_error, launch_bytes);
+        os_close(stdout_pipe[0]); os_close(stdout_pipe[1]);
+        os_close(stderr_pipe[0]); os_close(stderr_pipe[1]);
+        i32 launch_status = 0;
+        os_process_wait(child, &launch_status, 0);
+        return -1;
+    }
+    os_close(stdout_pipe[1]); os_close(stderr_pipe[1]);
+    g_process_started = 1;
+    struct process_pollfd pipes[2];
+    pipes[0].descriptor = stdout_pipe[0]; pipes[0].events = 1; pipes[0].returned = 0;
+    pipes[1].descriptor = stderr_pipe[0]; pipes[1].events = 1; pipes[1].returned = 0;
+    i32 status = 0, child_done = 0;
+    char buffer[4096];
+    while (!child_done || pipes[0].descriptor >= 0 || pipes[1].descriptor >= 0) {
+        i64 ready = os_syscall3(MUTYX_SYS_POLL, (i64)pipes, 2, 50);
+        for (i32 index = 0; index < 2; index++) {
+            if (pipes[index].descriptor < 0 ||
+                !(pipes[index].returned & (1 | 8 | 16))) continue;
+            i64 count = os_read(pipes[index].descriptor, buffer, sizeof(buffer));
+            if (count > 0) {
+                if (index == 0) process_append(&g_process_stdout, buffer, count);
+                else process_append(&g_process_stderr, buffer, count);
+            } else {
+                os_close(pipes[index].descriptor);
+                pipes[index].descriptor = -1;
+            }
+            pipes[index].returned = 0;
+        }
+        if (!child_done) {
+            i64 waited = os_process_wait(child, &status, 1);
+            if (waited == child) child_done = 1;
+        }
+        if (ready < 0 && pipes[0].descriptor < 0 && pipes[1].descriptor < 0) break;
+    }
+    if ((status & 0x7F) == 0) return (status >> 8) & 0xFF;
+    return -(status & 0x7F);
+}
+
+static i64 process_run_until_posix(const mutyx_list *arguments,
+                                   const char *marker, i64 timeout_ms) {
+    if (arguments->length <= 0 || arguments->kind != 2 || timeout_ms < 0)
+        return -1;
+    char **argv = (char **)mutyx_alloc((u64)(arguments->length + 1) * sizeof(char *));
+    for (i64 index = 0; index < arguments->length; index++)
+        argv[index] = (char *)(u64)arguments->items[index];
+    argv[arguments->length] = MUTYX_NULL;
+    i32 output_pipe[2], exec_pipe[2];
+    if (os_process_pipe(output_pipe) != 0 || os_process_pipe(exec_pipe) != 0)
+        return -1;
+    if (os_process_cloexec(exec_pipe[1]) < 0) return -1;
+    i64 child = os_process_fork();
+    if (child < 0) return -1;
+    if (child == 0) {
+        os_close(exec_pipe[0]); os_close(output_pipe[0]);
+        os_process_dup2(output_pipe[1], 1);
+        os_process_dup2(output_pipe[1], 2);
+        os_close(output_pipe[1]);
+        process_exec_search(argv[0], argv, process_environment_for(argv[0]));
+        os_write(exec_pipe[1], "execve failed\n", 14);
+        os_exit(127);
+    }
+    os_close(exec_pipe[1]);
+    char launch_error[16];
+    i64 launch_bytes = os_read_handle(exec_pipe[0], launch_error, sizeof(launch_error));
+    os_close(exec_pipe[0]);
+    if (launch_bytes > 0) {
+        process_append(&g_process_stderr, launch_error, launch_bytes);
+        os_close(output_pipe[0]); os_close(output_pipe[1]);
+        i32 launch_status = 0;
+        os_process_wait(child, &launch_status, 0);
+        return -1;
+    }
+    os_close(output_pipe[1]);
+    g_process_started = 1;
+    struct process_pollfd pipe;
+    pipe.descriptor = output_pipe[0]; pipe.events = 1; pipe.returned = 0;
+    i64 started_at = os_millis();
+    i32 status = 0, child_done = 0, marker_seen = 0, stopped = 0;
+    char buffer[4096];
+    for (;;) {
+        i64 remaining = timeout_ms - (os_millis() - started_at);
+        i64 poll_ms = remaining < 50 ? (remaining > 0 ? remaining : 0) : 50;
+        i64 ready = os_syscall3(MUTYX_SYS_POLL, (i64)&pipe, 1, poll_ms);
+        if (pipe.descriptor >= 0 && (pipe.returned & (1 | 8 | 16))) {
+            i64 count = os_read(pipe.descriptor, buffer, sizeof(buffer));
+            if (count > 0) {
+                process_append(&g_process_stdout, buffer, count);
+                if (marker[0] != 0 && process_contains(g_process_stdout, marker))
+                    marker_seen = 1;
+            } else {
+                os_close(pipe.descriptor);
+                pipe.descriptor = -1;
+            }
+            pipe.returned = 0;
+        }
+        if (!child_done && os_process_wait(child, &status, 1) == child)
+            child_done = 1;
+        if (marker_seen || (!marker_seen && os_millis() - started_at >= timeout_ms)) {
+            if (!child_done) {
+                os_syscall3(MUTYX_SYS_KILL, child, 9, 0);
+                os_process_wait(child, &status, 0);
+                child_done = 1;
+                stopped = 1;
+            } else if (!marker_seen) {
+                stopped = 1;
+            }
+        }
+        if (child_done && pipe.descriptor < 0) {
+            if (marker[0] == 0) marker_seen = 1;
+            break;
+        }
+        if (stopped) break;
+        if (ready < 0 && pipe.descriptor < 0) break;
+    }
+    if (pipe.descriptor >= 0) os_close(pipe.descriptor);
+    return marker_seen ? 0 : -1;
+}
+#endif
+
+i64 mutyx_system_run(const void *handle) {
+    const mutyx_list *arguments = (const mutyx_list *)handle;
+    g_process_stdout = "";
+    g_process_stderr = "";
+    g_process_started = 0;
+#if defined(_WIN32)
+    return process_run_windows(arguments);
+#else
+    return process_run_posix(arguments);
+#endif
+}
+
+i64 mutyx_system_run_until(const void *handle, const char *marker,
+                            i64 timeout_ms) {
+    const mutyx_list *arguments = (const mutyx_list *)handle;
+    if (arguments == MUTYX_NULL || arguments->length <= 0 || arguments->kind != 2)
+        rt_fail("MutyX runtime error MTX4011: system.run_until expects a non-empty command.");
+    if (timeout_ms < 0)
+        rt_fail("MutyX runtime error MTX4011: system.run_until timeout must be non-negative.");
+    g_process_stdout = "";
+    g_process_stderr = "";
+    g_process_started = 0;
+#if defined(_WIN32)
+    return process_run_until_windows(arguments, marker, timeout_ms);
+#else
+    return process_run_until_posix(arguments, marker, timeout_ms);
+#endif
+}
+
+char *mutyx_process_stdout(void) {
+    return text_copy(g_process_stdout, s_len(g_process_stdout));
+}
+
+char *mutyx_process_stderr(void) {
+    return text_copy(g_process_stderr, s_len(g_process_stderr));
+}
+
+i32 mutyx_process_started(void) { return g_process_started; }
+
 /* ------------------------------------------------------------------ */
 /* Text lists: text.split and collections.join (l_text.c equivalents)   */
 /* ------------------------------------------------------------------ */
@@ -1011,6 +3081,27 @@ char *mutyx_text_from_codes(const void *handle) {
         result[index] = (char)code;
     }
     result[length] = 0;
+    return result;
+}
+
+char *mutyx_text_from_codes_utf8(const void *handle) {
+    const mutyx_list *list = (const mutyx_list *)handle;
+    u64 byte_count = 0;
+    for (i64 index = 0; index < list->length; index++) {
+        i64 code = list->items[index];
+        if (code < 0 || code > 0x10FFFF ||
+            (code >= 0xD800 && code <= 0xDFFF)) {
+            rt_fail("MutyX runtime error MTX4011: invalid Unicode scalar value");
+        }
+        byte_count += code == 0 ? 2 : code < 0x80 ? 1 : code < 0x800 ? 2 : code < 0x10000 ? 3 : 4;
+    }
+    char *result = (char *)mutyx_alloc(byte_count + 1);
+    u64 at = 0;
+    for (i64 index = 0; index < list->length; index++) {
+        u32 code = (u32)list->items[index];
+        at += utf8_encode(code, result + at);
+    }
+    result[at] = 0;
     return result;
 }
 
@@ -1071,11 +3162,14 @@ char *mutyx_list_join(const void *handle, const char *separator) {
 /* Text elements print quoted and escaped, like the VM's display of a list. */
 static u64 text_escaped_length(const char *text) {
     u64 length = 2;
-    for (u64 index = 0; text[index] != 0; index++) {
-        char character = text[index];
-        length += (character == '\\' || character == '"' || character == '\n')
-                      ? 2
-                      : 1;
+    u64 bytes = s_len(text);
+    for (u64 at = 0; at < bytes;) {
+        u32 code = utf8_code(text, at);
+        u64 width = utf8_width(text, at);
+        if (code == 0) length += 4;
+        else if (code == '\\' || code == '"' || code == '\n') length += 2;
+        else length += width;
+        at += width;
     }
     return length;
 }
@@ -1083,20 +3177,23 @@ static u64 text_escaped_length(const char *text) {
 static u64 text_escape(const char *text, char *out) {
     u64 position = 0;
     out[position++] = '"';
-    for (u64 index = 0; text[index] != 0; index++) {
-        char character = text[index];
-        if (character == '\\') {
-            out[position++] = '\\';
-            out[position++] = '\\';
-        } else if (character == '"') {
-            out[position++] = '\\';
-            out[position++] = '"';
-        } else if (character == '\n') {
-            out[position++] = '\\';
-            out[position++] = 'n';
+    u64 bytes = s_len(text);
+    for (u64 at = 0; at < bytes;) {
+        u32 code = utf8_code(text, at);
+        u64 width = utf8_width(text, at);
+        if (code == 0) {
+            out[position++] = '\\'; out[position++] = 'x';
+            out[position++] = '0'; out[position++] = '0';
+        } else if (code == '\\') {
+            out[position++] = '\\'; out[position++] = '\\';
+        } else if (code == '"') {
+            out[position++] = '\\'; out[position++] = '"';
+        } else if (code == '\n') {
+            out[position++] = '\\'; out[position++] = 'n';
         } else {
-            out[position++] = character;
+            for (u64 byte = 0; byte < width; byte++) out[position++] = text[at + byte];
         }
+        at += width;
     }
     out[position++] = '"';
     return position;
@@ -1156,7 +3253,7 @@ char *mutyx_list_to_text(const void *handle) {
         total += element_size(list->kind, list->items[index]);
         if (index > 0) total += 2;
     }
-    char *result = (char *)mutyx_alloc(total + 1);
+    char *result = (char *)mutyx_alloc(total * 2 + 1);
     u64 position = 0;
     result[position++] = '[';
     for (i64 index = 0; index < list->length; index++) {
@@ -1173,6 +3270,31 @@ char *mutyx_list_to_text(const void *handle) {
     return result;
 }
 
+char *mutyx_text_quote(const char *text) {
+    u64 length = text_escaped_length(text);
+    char *result = (char *)mutyx_alloc(length + 1);
+    u64 written = text_escape(text, result);
+    result[written] = 0;
+    return result;
+}
+
+typedef char *(*mutyx_struct_formatter)(const void *);
+
+char *mutyx_list_struct_to_text(const void *handle, const void *formatter) {
+    const mutyx_list *list = (const mutyx_list *)handle;
+    mutyx_struct_formatter render = (mutyx_struct_formatter)formatter;
+    char *result = (char *)mutyx_alloc(2);
+    result[0] = '[';
+    result[1] = 0;
+    for (i64 index = 0; index < list->length; index++) {
+        if (index > 0) result = mutyx_text_concat(result, ", ");
+        result = mutyx_text_concat(
+            result, render((const void *)(u64)list->items[index])
+        );
+    }
+    return mutyx_text_concat(result, "]");
+}
+
 /* ------------------------------------------------------------------ */
 /* Files                                                               */
 /* ------------------------------------------------------------------ */
@@ -1182,6 +3304,71 @@ char *mutyx_list_to_text(const void *handle) {
 #define MUTYX_FILE_LIMIT (@READ_BYTES_LIMIT@u)
 
 i32 mutyx_file_exists(const char *path) { return os_file_exists(path); }
+
+i32 mutyx_is_directory(const char *path) { return os_is_directory(path); }
+
+i64 mutyx_file_size(const char *path) { return os_file_size(path); }
+
+void mutyx_remove_file(const char *path) { (void)os_remove_file(path); }
+
+char *mutyx_basename(const char *path) {
+    u64 length = s_len(path);
+    u64 start = 0;
+    for (u64 index = 0; index < length; index++) {
+        if (path[index] == '/') start = index + 1;
+#if defined(_WIN32)
+        else if (path[index] == '\\') start = index + 1;
+#endif
+    }
+    return text_copy(path + start, length - start);
+}
+
+char *mutyx_path_join(const char *left, const char *right) {
+    u64 left_length = s_len(left);
+    u64 right_length = s_len(right);
+#if defined(_WIN32)
+    i32 right_has_drive = right_length >= 2 &&
+        (((right[0] >= 'A' && right[0] <= 'Z') ||
+          (right[0] >= 'a' && right[0] <= 'z')) && right[1] == ':');
+    i32 right_absolute = right[0] == '/' || right[0] == '\\' || right_has_drive;
+    if (right_absolute) {
+        if ((right[0] == '/' || right[0] == '\\') &&
+            !right_has_drive &&
+            left_length >= 2 && left[1] == ':') {
+            char *result = (char *)mutyx_alloc(left_length + right_length + 2);
+            result[0] = left[0];
+            result[1] = ':';
+            for (u64 index = 0; index < right_length; index++) {
+                result[index + 2] = right[index];
+            }
+            result[right_length + 2] = 0;
+            return result;
+        }
+        return text_copy(right, right_length);
+    }
+    i32 separated = left_length > 0 &&
+        (left[left_length - 1] == '/' || left[left_length - 1] == '\\');
+    u64 extra = left_length > 0 && !separated ? 1 : 0;
+    char *result = (char *)mutyx_alloc(left_length + extra + right_length + 1);
+    for (u64 index = 0; index < left_length; index++) result[index] = left[index];
+    u64 at = left_length;
+    if (extra) result[at++] = '\\';
+    for (u64 index = 0; index < right_length; index++) result[at++] = right[index];
+    result[at] = 0;
+    return result;
+#else
+    if (right_length > 0 && right[0] == '/') return text_copy(right, right_length);
+    i32 separated = left_length > 0 && left[left_length - 1] == '/';
+    u64 extra = left_length > 0 && !separated ? 1 : 0;
+    char *result = (char *)mutyx_alloc(left_length + extra + right_length + 1);
+    for (u64 index = 0; index < left_length; index++) result[index] = left[index];
+    u64 at = left_length;
+    if (extra) result[at++] = '/';
+    for (u64 index = 0; index < right_length; index++) result[at++] = right[index];
+    result[at] = 0;
+    return result;
+#endif
+}
 
 void *mutyx_read_bytes(const char *path) {
     i64 handle = os_open(path);
@@ -1215,6 +3402,105 @@ void *mutyx_read_bytes(const char *path) {
         list->items[index] = (i64)(u8)buffer[index];
     }
     return list;
+}
+
+char *mutyx_read_text(const char *path) {
+    i64 handle = os_open(path);
+    if (handle < 0) {
+        rt_fail_path("MutyX runtime error MTX4006: Cannot open file: ", path);
+    }
+    u64 capacity = 65536;
+    u64 total = 0;
+    char *buffer = (char *)mutyx_alloc(capacity);
+    for (;;) {
+        if (total == capacity) {
+            u64 next_capacity = capacity * 2;
+            char *grown = (char *)mutyx_alloc(next_capacity);
+            for (u64 index = 0; index < total; index++) grown[index] = buffer[index];
+            buffer = grown;
+            capacity = next_capacity;
+        }
+        i64 read_bytes = os_read_handle(handle, buffer + total,
+                                        (i64)(capacity - total));
+        if (read_bytes <= 0) break;
+        total += (u64)read_bytes;
+        if (total > (u64)MUTYX_FILE_LIMIT) {
+            os_close(handle);
+            rt_fail("MutyX runtime error MTX4006: File is larger than the read limit");
+        }
+    }
+    os_close(handle);
+    char *result = (char *)mutyx_alloc(total * 2 + 1);
+    u64 source = 0;
+    u64 target = 0;
+    while (source < total) {
+        char value = buffer[source++];
+        if (value == '\r') {
+            if (source < total && buffer[source] == '\n') source++;
+            result[target++] = '\n';
+        } else if (value == 0) {
+            result[target++] = (char)0xC0;
+            result[target++] = (char)0x80;
+        } else {
+            result[target++] = value;
+        }
+    }
+    result[target] = 0;
+    return result;
+}
+
+void mutyx_write_text_file(const char *path, const char *text) {
+    i64 handle = os_create(path);
+    if (handle < 0) {
+        rt_fail_path("MutyX runtime error MTX4006: Cannot write file: ", path);
+    }
+    u64 bytes = s_len(text), start = 0;
+    for (u64 at = 0; at < bytes;) {
+        if ((u8)text[at] == 0xC0u && at + 1 < bytes &&
+            (u8)text[at + 1] == 0x80u) {
+            if (at > start && os_write_handle(handle, text + start, (i64)(at - start)) < 0) {
+                os_close(handle);
+                rt_fail_path("MutyX runtime error MTX4006: Cannot write file: ", path);
+            }
+            u8 zero = 0;
+            if (os_write_handle(handle, (const char *)&zero, 1) < 0) {
+                os_close(handle);
+                rt_fail_path("MutyX runtime error MTX4006: Cannot write file: ", path);
+            }
+            at += 2;
+            start = at;
+        } else {
+            at += utf8_width(text, at);
+        }
+    }
+    if (bytes > start && os_write_handle(handle, text + start, (i64)(bytes - start)) < 0) {
+        os_close(handle);
+        rt_fail_path("MutyX runtime error MTX4006: Cannot write file: ", path);
+    }
+    os_close(handle);
+}
+
+void mutyx_write_bytes(const char *path, const void *values) {
+    const mutyx_list *list = (const mutyx_list *)values;
+    for (i64 index = 0; index < list->length; index++) {
+        i64 value = list->items[index];
+        if (value < 0 || value > 255) {
+            rt_fail("MutyX runtime error MTX4011: filesystem.write_bytes needs byte values in 0..255");
+        }
+    }
+    u8 *payload = (u8 *)mutyx_alloc((u64)list->length + 1);
+    for (i64 index = 0; index < list->length; index++) {
+        payload[index] = (u8)list->items[index];
+    }
+    i64 handle = os_create(path);
+    if (handle < 0) {
+        rt_fail_path("MutyX runtime error MTX4006: Cannot write file: ", path);
+    }
+    if (os_write_handle(handle, (const char *)payload, (u64)list->length) < 0) {
+        os_close(handle);
+        rt_fail_path("MutyX runtime error MTX4006: Cannot write file: ", path);
+    }
+    os_close(handle);
 }
 
 
@@ -1815,6 +4101,8 @@ void mutyx_net_close(i64 handle) {
 #define MUTYX_GUI_EVENTS 64
 #define MUTYX_GUI_CLICK 0x2000u
 #define MUTYX_GUI_RELEASE 0x2001u
+#define MUTYX_GUI_WHEEL_UP 0x2002u
+#define MUTYX_GUI_WHEEL_DOWN 0x2003u
 
 static i32 gui_open = 0;
 static i32 gui_frameless = 0;
@@ -1864,6 +4152,8 @@ static u32 gui_pull_event(void) {
 static char *gui_event_text(u32 code) {
     if (code == MUTYX_GUI_CLICK) return text_copy("click", 5);
     if (code == MUTYX_GUI_RELEASE) return text_copy("release", 7);
+    if (code == MUTYX_GUI_WHEEL_UP) return text_copy("wheelup", 7);
+    if (code == MUTYX_GUI_WHEEL_DOWN) return text_copy("wheeldown", 9);
     if (code >= 0x41u && code <= 0x5Au) {
         char letter[1];
         letter[0] = (char)(code + 32u);
@@ -1985,6 +4275,21 @@ typedef struct {
     i32 height;
 } gui_size;
 
+typedef struct {
+    unsigned short size;
+    unsigned short version;
+    u32 flags;
+    unsigned char pixel_type;
+    unsigned char colour_bits;
+    unsigned char red_bits, red_shift;
+    unsigned char green_bits, green_shift;
+    unsigned char blue_bits, blue_shift;
+    unsigned char alpha_bits, alpha_shift;
+    unsigned char accum_bits, accum_red, accum_green, accum_blue, accum_alpha;
+    unsigned char depth_bits, stencil_bits, aux_buffers, layer_type, reserved;
+    u32 layer_mask, visible_mask, damage_mask;
+} gui_pixel_format;
+
 __declspec(dllimport) void *__stdcall GetModuleHandleA(const char *name);
 __declspec(dllimport) unsigned short __stdcall RegisterClassA(
     const gui_window_class *cls);
@@ -2005,6 +4310,11 @@ __declspec(dllimport) i64 __stdcall DispatchMessageA(const gui_message *message)
 __declspec(dllimport) void __stdcall PostQuitMessage(i32 code);
 __declspec(dllimport) void *__stdcall GetDC(void *window);
 __declspec(dllimport) i32 __stdcall ReleaseDC(void *window, void *dc);
+__declspec(dllimport) i32 __stdcall ChoosePixelFormat(
+    void *dc, const gui_pixel_format *format);
+__declspec(dllimport) i32 __stdcall SetPixelFormat(
+    void *dc, i32 format, const gui_pixel_format *descriptor);
+__declspec(dllimport) i32 __stdcall SwapBuffers(void *dc);
 __declspec(dllimport) void *__stdcall BeginPaint(void *window, void *paint);
 __declspec(dllimport) i32 __stdcall EndPaint(void *window, const void *paint);
 __declspec(dllimport) void *__stdcall LoadCursorA(void *instance,
@@ -2029,6 +4339,7 @@ __declspec(dllimport) i32 __stdcall SetWindowRgn(void *window, void *region,
 __declspec(dllimport) i32 __stdcall SetLayeredWindowAttributes(
     void *window, u32 key, unsigned char alpha, u32 flags);
 __declspec(dllimport) i32 __stdcall ReleaseCapture(void);
+__declspec(dllimport) void *__stdcall SetCapture(void *window);
 __declspec(dllimport) i64 __stdcall SendMessageA(void *window, u32 message,
                                                  u64 w_param, i64 l_param);
 
@@ -2068,6 +4379,62 @@ __declspec(dllimport) i32 __stdcall MoveToEx(void *dc, i32 x, i32 y, void *point
 __declspec(dllimport) i32 __stdcall LineTo(void *dc, i32 x, i32 y);
 __declspec(dllimport) void *__stdcall GetStockObject(i32 object);
 
+/* System OpenGL 1.1 / WGL imports. */
+__declspec(dllimport) void *__stdcall wglCreateContext(void *dc);
+__declspec(dllimport) i32 __stdcall wglMakeCurrent(void *dc, void *context);
+__declspec(dllimport) i32 __stdcall wglDeleteContext(void *context);
+__declspec(dllimport) i32 __stdcall wglUseFontBitmapsA(void *dc, u32 first,
+                                                       u32 count, u32 base);
+__declspec(dllimport) void __stdcall glEnable(u32 capability);
+__declspec(dllimport) void __stdcall glDisable(u32 capability);
+__declspec(dllimport) void __stdcall glDepthFunc(u32 function);
+__declspec(dllimport) void __stdcall glCullFace(u32 face);
+__declspec(dllimport) void __stdcall glClearColor(float red, float green,
+                                                  float blue, float alpha);
+__declspec(dllimport) void __stdcall glClear(u32 mask);
+__declspec(dllimport) void __stdcall glViewport(i32 x, i32 y, i32 width,
+                                                 i32 height);
+__declspec(dllimport) void __stdcall glMatrixMode(u32 mode);
+__declspec(dllimport) void __stdcall glLoadIdentity(void);
+__declspec(dllimport) void __stdcall glFrustum(double left, double right,
+    double bottom, double top, double near_value, double far_value);
+__declspec(dllimport) void __stdcall glTranslatef(float x, float y, float z);
+__declspec(dllimport) void __stdcall glRotatef(float angle, float x, float y,
+                                               float z);
+__declspec(dllimport) void __stdcall glBegin(u32 mode);
+__declspec(dllimport) void __stdcall glEnd(void);
+__declspec(dllimport) void __stdcall glColor3ub(unsigned char red,
+    unsigned char green, unsigned char blue);
+__declspec(dllimport) void __stdcall glNormal3f(float x, float y, float z);
+__declspec(dllimport) void __stdcall glVertex3f(float x, float y, float z);
+__declspec(dllimport) void __stdcall glColorMaterial(u32 face, u32 mode);
+__declspec(dllimport) void __stdcall glMaterialfv(u32 face, u32 parameter,
+                                                   const float *values);
+__declspec(dllimport) void __stdcall glShadeModel(u32 mode);
+__declspec(dllimport) void __stdcall glLightfv(u32 light, u32 parameter,
+                                               const float *values);
+__declspec(dllimport) void __stdcall glLightModelfv(u32 parameter,
+                                                    const float *values);
+__declspec(dllimport) u32 __stdcall glGenLists(i32 range);
+__declspec(dllimport) void __stdcall glNewList(u32 list, u32 mode);
+__declspec(dllimport) void __stdcall glEndList(void);
+__declspec(dllimport) void __stdcall glCallList(u32 list);
+__declspec(dllimport) void __stdcall glDeleteLists(u32 list, i32 range);
+__declspec(dllimport) void __stdcall glFlush(void);
+__declspec(dllimport) void __stdcall glPushMatrix(void);
+__declspec(dllimport) void __stdcall glPopMatrix(void);
+__declspec(dllimport) void __stdcall glOrtho(double left, double right,
+    double bottom, double top, double near_value, double far_value);
+__declspec(dllimport) void __stdcall glVertex2f(float x, float y);
+__declspec(dllimport) void __stdcall glRasterPos2f(float x, float y);
+__declspec(dllimport) void __stdcall glListBase(u32 base);
+__declspec(dllimport) void __stdcall glCallLists(i32 count, u32 type,
+                                                 const void *lists);
+__declspec(dllimport) void __stdcall glFogi(u32 parameter, i32 value);
+__declspec(dllimport) void __stdcall glFogf(u32 parameter, float value);
+__declspec(dllimport) void __stdcall glFogfv(u32 parameter,
+                                             const float *values);
+
 #define MUTYX_NULL_PEN 8
 #define MUTYX_HOLLOW_BRUSH 5
 #define MUTYX_SRCCOPY 0x00CC0020u
@@ -2092,6 +4459,13 @@ static void *gui_previous = MUTYX_NULL;
 static void *gui_measure = MUTYX_NULL;
 static u32 *gui_pixels = MUTYX_NULL;
 static i32 gui_class_ready = 0;
+static void *gui_gl_dc = MUTYX_NULL;
+static void *gui_gl_context = MUTYX_NULL;
+static u32 gui_gl_model = 0;
+static u32 gui_gl_font = 0;
+static i32 gui_gl_building = 0;
+static i32 gui_gl_mode = 0;
+static i32 gui_gl_active = 0;
 static char gui_class_name[] = "MutyXWindowClass";
 
 static u32 gui_brush_colours[24];
@@ -2223,7 +4597,7 @@ static i64 __stdcall gui_proc(void *window, u32 message, u64 w_param,
     case 0x000Fu: { /* WM_PAINT */
         unsigned char paint[96];
         void *dc = BeginPaint(window, paint);
-        if (dc != MUTYX_NULL && gui_memory != MUTYX_NULL) {
+        if (dc != MUTYX_NULL && !gui_gl_active && gui_memory != MUTYX_NULL) {
             BitBlt(dc, 0, 0, gui_pixel_width, gui_pixel_height, gui_memory, 0, 0,
                    MUTYX_SRCCOPY);
         }
@@ -2260,12 +4634,18 @@ static i64 __stdcall gui_proc(void *window, u32 message, u64 w_param,
     case 0x0201u: /* WM_LBUTTONDOWN */
         gui_mouse_x = (i32)(short)(l_param & 0xFFFF);
         gui_mouse_y = (i32)(short)((l_param >> 16) & 0xFFFF);
+        SetCapture(window);
         gui_push_event(MUTYX_GUI_CLICK);
         return 0;
     case 0x0202u: /* WM_LBUTTONUP */
         gui_mouse_x = (i32)(short)(l_param & 0xFFFF);
         gui_mouse_y = (i32)(short)((l_param >> 16) & 0xFFFF);
+        ReleaseCapture();
         gui_push_event(MUTYX_GUI_RELEASE);
+        return 0;
+    case 0x020Au: /* WM_MOUSEWHEEL */
+        gui_push_event((short)((w_param >> 16) & 0xFFFFu) > 0
+                       ? MUTYX_GUI_WHEEL_UP : MUTYX_GUI_WHEEL_DOWN);
         return 0;
     default:
         break;
@@ -2745,6 +5125,221 @@ static void gui_write_bitmap(const char *path) {
     os_close(handle);
 }
 
+/* --- MutyX's native OpenGL 1.1 scene surface ----------------------- */
+#define G3D_COLOR 0x4000u
+#define G3D_DEPTH 0x0100u
+#define G3D_DEPTH_TEST 0x0B71u
+#define G3D_LEQUAL 0x0203u
+#define G3D_CULL 0x0B44u
+#define G3D_BACK 0x0405u
+#define G3D_LIGHTING 0x0B50u
+#define G3D_LIGHT0 0x4000u
+#define G3D_COLOR_MATERIAL 0x0B57u
+#define G3D_FRONT_AND_BACK 0x0408u
+#define G3D_EMISSION 0x1600u
+#define G3D_AMBIENT_DIFFUSE 0x1602u
+#define G3D_NORMALIZE 0x0BA1u
+#define G3D_PROJECTION 0x1701u
+#define G3D_MODELVIEW 0x1700u
+#define G3D_QUADS 0x0007u
+#define G3D_COMPILE 0x1300u
+#define G3D_SMOOTH 0x1D01u
+#define G3D_LIGHT_MODEL_AMBIENT 0x0B53u
+#define G3D_POSITION 0x1203u
+#define G3D_DIFFUSE 0x1201u
+#define G3D_FOG 0x0B60u
+#define G3D_FOG_MODE 0x0B65u
+#define G3D_FOG_DENSITY 0x0B62u
+#define G3D_FOG_COLOR 0x0B66u
+#define G3D_EXP2 0x0801u
+#define G3D_UNSIGNED_BYTE 0x1401u
+
+static void gui_gl_close(void) {
+    if (gui_gl_context != MUTYX_NULL) {
+        wglMakeCurrent(MUTYX_NULL, MUTYX_NULL);
+        wglDeleteContext(gui_gl_context);
+        gui_gl_context = MUTYX_NULL;
+    }
+    if (gui_gl_dc != MUTYX_NULL && gui_window != MUTYX_NULL)
+        ReleaseDC(gui_window, gui_gl_dc);
+    gui_gl_dc = MUTYX_NULL;
+    gui_gl_model = gui_gl_font = 0;
+    gui_gl_building = gui_gl_active = 0;
+}
+
+void mutyx_graphics3d_open(void) {
+    gui_pixel_format format;
+    i32 selected;
+    float ambient[4] = {0.42f, 0.42f, 0.44f, 1.0f};
+    void *font, *previous;
+    if (gui_gl_active || gui_recording || gui_snapshot_wanted) return;
+    if (gui_window == MUTYX_NULL)
+        rt_fail("MutyX runtime error MTX4006: graphics3d.open needs an open window");
+    gui_gl_dc = GetDC(gui_window);
+    if (gui_gl_dc == MUTYX_NULL)
+        rt_fail("MutyX runtime error MTX4006: OpenGL could not acquire the window");
+    for (u32 index = 0; index < sizeof format; index++)
+        ((u8 *)&format)[index] = 0;
+    format.size = (unsigned short)sizeof format;
+    format.version = 1;
+    /* Single-buffered compatibility surface avoids a driver-side blocking
+       swap on the system's legacy OpenGL 1.1 implementation. */
+    format.flags = 0x00000004u | 0x00000020u;
+    format.pixel_type = 0;
+    format.colour_bits = 32;
+    format.alpha_bits = 8;
+    format.depth_bits = 24;
+    selected = ChoosePixelFormat(gui_gl_dc, &format);
+    if (selected == 0 || !SetPixelFormat(gui_gl_dc, selected, &format)) {
+        gui_gl_close();
+        rt_fail("MutyX runtime error MTX4006: OpenGL could not set the window pixel format");
+    }
+    gui_gl_context = wglCreateContext(gui_gl_dc);
+    if (gui_gl_context == MUTYX_NULL || !wglMakeCurrent(gui_gl_dc, gui_gl_context)) {
+        gui_gl_close();
+        rt_fail("MutyX runtime error MTX4006: OpenGL could not create a context");
+    }
+    gui_gl_active = 1;
+    glEnable(G3D_DEPTH_TEST); glDepthFunc(G3D_LEQUAL);
+    glEnable(G3D_CULL); glCullFace(G3D_BACK);
+    glEnable(G3D_LIGHTING); glEnable(G3D_LIGHT0);
+    glEnable(G3D_COLOR_MATERIAL);
+    glColorMaterial(G3D_FRONT_AND_BACK, G3D_AMBIENT_DIFFUSE);
+    glEnable(G3D_NORMALIZE); glShadeModel(G3D_SMOOTH);
+    glLightModelfv(G3D_LIGHT_MODEL_AMBIENT, ambient);
+    gui_gl_font = glGenLists(128);
+    font = CreateFontA(-14, 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0, "Segoe UI");
+    previous = font != MUTYX_NULL ? SelectObject(gui_gl_dc, font) : MUTYX_NULL;
+    if (gui_gl_font && font != MUTYX_NULL)
+        wglUseFontBitmapsA(gui_gl_dc, 0, 128, gui_gl_font);
+    if (previous != MUTYX_NULL) SelectObject(gui_gl_dc, previous);
+    if (font != MUTYX_NULL) DeleteObject(font);
+}
+
+void mutyx_graphics3d_begin_model(void) {
+    if (!gui_gl_active) return;
+    if (gui_gl_model) glDeleteLists(gui_gl_model, 1);
+    gui_gl_model = glGenLists(1);
+    if (!gui_gl_model)
+        rt_fail("MutyX runtime error MTX4006: OpenGL could not allocate model geometry");
+    glNewList(gui_gl_model, G3D_COMPILE);
+    gui_gl_building = 1;
+}
+
+static void gui_gl_face(float nx, float ny, float nz,
+                        float ax, float ay, float az, float bx, float by,
+                        float bz, float cx, float cy, float cz, float dx,
+                        float dy, float dz) {
+    glNormal3f(nx, ny, nz);
+    glVertex3f(ax, ay, az); glVertex3f(bx, by, bz);
+    glVertex3f(cx, cy, cz); glVertex3f(dx, dy, dz);
+}
+
+void mutyx_graphics3d_cube(i64 x, i64 y, i64 z, i64 size, i64 colour) {
+    float h, fx, fy, fz, emission[4] = {1.35f, 0.76f, 0.18f, 1.0f};
+    float dark[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    u32 c = (u32)colour;
+    if (!gui_gl_active || size <= 0) return;
+    h = (float)size * 0.5f; fx = (float)x; fy = (float)y; fz = (float)z;
+    if (!gui_gl_building && gui_gl_mode == 2 &&
+        ((c >> 16) & 255u) >= 180u && ((c >> 8) & 255u) >= 90u &&
+        (c & 255u) <= 155u)
+        glMaterialfv(G3D_FRONT_AND_BACK, G3D_EMISSION, emission);
+    glColor3ub((unsigned char)((c >> 16) & 255u),
+               (unsigned char)((c >> 8) & 255u), (unsigned char)(c & 255u));
+    glBegin(G3D_QUADS);
+    gui_gl_face(0,0,1,fx-h,fy-h,fz+h,fx+h,fy-h,fz+h,fx+h,fy+h,fz+h,fx-h,fy+h,fz+h);
+    gui_gl_face(0,0,-1,fx+h,fy-h,fz-h,fx-h,fy-h,fz-h,fx-h,fy+h,fz-h,fx+h,fy+h,fz-h);
+    gui_gl_face(1,0,0,fx+h,fy-h,fz+h,fx+h,fy-h,fz-h,fx+h,fy+h,fz-h,fx+h,fy+h,fz+h);
+    gui_gl_face(-1,0,0,fx-h,fy-h,fz-h,fx-h,fy-h,fz+h,fx-h,fy+h,fz+h,fx-h,fy+h,fz-h);
+    gui_gl_face(0,1,0,fx-h,fy+h,fz+h,fx+h,fy+h,fz+h,fx+h,fy+h,fz-h,fx-h,fy+h,fz-h);
+    gui_gl_face(0,-1,0,fx-h,fy-h,fz-h,fx+h,fy-h,fz-h,fx+h,fy-h,fz+h,fx-h,fy-h,fz+h);
+    glEnd();
+    glMaterialfv(G3D_FRONT_AND_BACK, G3D_EMISSION, dark);
+}
+
+void mutyx_graphics3d_end_model(void) {
+    if (gui_gl_active && gui_gl_building) glEndList();
+    gui_gl_building = 0;
+}
+
+void mutyx_graphics3d_begin_frame(i64 mode) {
+    float r, g, b, direction[4], diffuse[4], fog[4];
+    if (!gui_gl_active) return;
+    if (mode < 0) mode = 0; if (mode > 2) mode = 2;
+    if (mode == 0) { r=0.53f; g=0.73f; b=0.86f; }
+    else if (mode == 2) { r=0.035f; g=0.055f; b=0.12f; }
+    else { r=0.80f; g=0.48f; b=0.34f; }
+    gui_gl_mode = (i32)mode;
+    glClearColor(r,g,b,1.0f); glClear(G3D_COLOR | G3D_DEPTH);
+    glViewport(0,0,gui_pixel_width,gui_pixel_height);
+    glMatrixMode(G3D_PROJECTION); glLoadIdentity();
+    {
+        double top=0.41421356237;
+        double aspect=(double)gui_pixel_width/(double)(gui_pixel_height>0?gui_pixel_height:1);
+        glFrustum(-top*aspect,top*aspect,-top,top,1.0,250.0);
+    }
+    glMatrixMode(G3D_MODELVIEW); glLoadIdentity();
+    direction[0]=mode==2?0.25f:-0.45f; direction[1]=0.85f;
+    direction[2]=mode==2?-0.40f:0.35f; direction[3]=0.0f;
+    diffuse[0]=mode==2?0.50f:1.0f; diffuse[1]=mode==2?0.62f:0.91f;
+    diffuse[2]=1.0f; diffuse[3]=1.0f;
+    glLightfv(G3D_LIGHT0,G3D_POSITION,direction);
+    glLightfv(G3D_LIGHT0,G3D_DIFFUSE,diffuse);
+    fog[0]=r; fog[1]=g; fog[2]=b; fog[3]=1.0f;
+    glFogi(G3D_FOG_MODE,(i32)G3D_EXP2);
+    glFogf(G3D_FOG_DENSITY,mode==2?0.012f:0.009f);
+    glFogfv(G3D_FOG_COLOR,fog); glEnable(G3D_FOG);
+}
+
+void mutyx_graphics3d_camera(i64 tx,i64 ty,i64 tz,i64 yaw,i64 pitch,i64 distance) {
+    if (!gui_gl_active) return;
+    glMatrixMode(G3D_MODELVIEW); glLoadIdentity();
+    glTranslatef(0.0f,0.0f,(float)-distance);
+    glRotatef((float)pitch,1.0f,0.0f,0.0f);
+    glRotatef((float)yaw,0.0f,1.0f,0.0f);
+    glTranslatef((float)-tx,(float)-ty,(float)-tz);
+}
+void mutyx_graphics3d_draw_model(void) {
+    if (gui_gl_active && gui_gl_model) glCallList(gui_gl_model);
+}
+static void gui_gl_hud_begin(void) {
+    glDisable(G3D_LIGHTING); glDisable(G3D_DEPTH_TEST); glDisable(G3D_CULL);
+    glMatrixMode(G3D_PROJECTION); glPushMatrix(); glLoadIdentity();
+    glOrtho(0,gui_width,gui_height,0,-1,1);
+    glMatrixMode(G3D_MODELVIEW); glPushMatrix(); glLoadIdentity();
+}
+static void gui_gl_hud_end(void) {
+    glPopMatrix(); glMatrixMode(G3D_PROJECTION); glPopMatrix();
+    glMatrixMode(G3D_MODELVIEW);
+    glEnable(G3D_DEPTH_TEST); glEnable(G3D_LIGHTING); glEnable(G3D_CULL);
+}
+void mutyx_graphics3d_hud_box(i64 x,i64 y,i64 width,i64 height,i64 colour) {
+    u32 c=(u32)colour;
+    if (!gui_gl_active || width<=0 || height<=0) return;
+    gui_gl_hud_begin();
+    glColor3ub((unsigned char)((c>>16)&255u),(unsigned char)((c>>8)&255u),(unsigned char)(c&255u));
+    glBegin(G3D_QUADS); glVertex2f((float)x,(float)y);
+    glVertex2f((float)(x+width),(float)y); glVertex2f((float)(x+width),(float)(y+height));
+    glVertex2f((float)x,(float)(y+height)); glEnd(); gui_gl_hud_end();
+}
+void mutyx_graphics3d_hud_text(const char *text,i64 x,i64 y,i64 colour) {
+    u32 c=(u32)colour; i32 length=0;
+    if (!gui_gl_active || !gui_gl_font || text==MUTYX_NULL) return;
+    while (text[length] && length<240) length++;
+    gui_gl_hud_begin();
+    glColor3ub((unsigned char)((c>>16)&255u),(unsigned char)((c>>8)&255u),(unsigned char)(c&255u));
+    glRasterPos2f((float)x,(float)y); glListBase(gui_gl_font);
+    glCallLists(length,G3D_UNSIGNED_BYTE,text); gui_gl_hud_end();
+}
+void mutyx_graphics3d_present(void) {
+    if (!gui_gl_active) return;
+    /* OpenGL replaces window.present's GDI blit, but it must still service
+       the Win32 queue or the window appears hung and mouse input is lost. */
+    gui_pump();
+    glFlush();
+}
+
 #else /* the ELF targets have no window layer */
 
 static void gui_create_window(const char *title) {
@@ -2752,6 +5347,18 @@ static void gui_create_window(const char *title) {
     rt_fail("MutyX runtime error MTX4006: window.open is not available on "
             "this target (managed mode and Windows natives only)");
 }
+
+static void gui_gl_close(void) {}
+void mutyx_graphics3d_open(void) { rt_fail("MutyX runtime error MTX4006: graphics3d requires the Windows OpenGL runtime"); }
+void mutyx_graphics3d_begin_model(void) {}
+void mutyx_graphics3d_end_model(void) {}
+void mutyx_graphics3d_cube(i64 x,i64 y,i64 z,i64 size,i64 colour) { (void)x;(void)y;(void)z;(void)size;(void)colour; }
+void mutyx_graphics3d_begin_frame(i64 mode) { (void)mode; }
+void mutyx_graphics3d_camera(i64 a,i64 b,i64 c,i64 d,i64 e,i64 f) { (void)a;(void)b;(void)c;(void)d;(void)e;(void)f; }
+void mutyx_graphics3d_draw_model(void) {}
+void mutyx_graphics3d_hud_box(i64 a,i64 b,i64 c,i64 d,i64 e) { (void)a;(void)b;(void)c;(void)d;(void)e; }
+void mutyx_graphics3d_hud_text(const char *s,i64 x,i64 y,i64 c) { (void)s;(void)x;(void)y;(void)c; }
+void mutyx_graphics3d_present(void) {}
 
 #endif /* _WIN32 */
 
@@ -2872,6 +5479,7 @@ void mutyx_window_close(void) {
     gui_mouse_length = 0;
     gui_mouse_at = 0;
 #if defined(_WIN32)
+    gui_gl_close();
     if (gui_window != MUTYX_NULL) {
         DestroyWindow(gui_window);
         gui_window = MUTYX_NULL;
@@ -3048,10 +5656,18 @@ __attribute__((noreturn)) void mainCRTStartup(void) {
     os_exit(0);
 }
 #else
-__attribute__((noreturn)) void _start(void) {
+__attribute__((noreturn)) void mutyx_start(i64 *initial_stack) {
+    process_argc = initial_stack[0];
+    process_argv = (char **)&initial_stack[1];
+    process_envp = (char **)&initial_stack[2 + process_argc];
     mutyx_main();
     os_exit(0);
 }
+__asm__(".globl _start\n"
+        "_start:\n"
+        "mov %rsp, %rdi\n"
+        "call mutyx_start\n"
+        "ud2\n");
 #endif
 """
 

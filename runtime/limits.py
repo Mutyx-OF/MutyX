@@ -7,14 +7,16 @@ from one place and cannot drift apart again.
 
 from __future__ import annotations
 
-#: Native arena size in bytes (a static ``.bss`` array in the runtime).
-ARENA_BYTES = 64 * 1024 * 1024
+#: Native arena capacity in bytes. It is reserved from the OS at runtime,
+#: rather than embedded in the executable's ``.bss``. The compiler pipeline
+#: keeps intermediate values alive until process exit, so standalone builds
+#: need more headroom than application binaries.
+ARENA_BYTES = 2 * 1024 * 1024 * 1024
 
 #: Largest file ``filesystem.read_bytes`` accepts, in bytes.
 #:
 #: A native byte list costs eight bytes per element and the reader's doubling
 #: buffer holds up to twice the file, so a read needs roughly ``10 * limit``
-#: arena space: 5 MiB needs about 56 MiB of the 64 MiB arena.  The limit is
-#: what makes the documented ``MTX4006`` reachable instead of arena
-#: exhaustion.
+#: arena space, or about 56 MiB. The limit makes the documented ``MTX4006``
+#: reachable instead of arena exhaustion.
 READ_BYTES_LIMIT = 5 * 1024 * 1024

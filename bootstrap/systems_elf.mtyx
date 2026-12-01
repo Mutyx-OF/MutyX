@@ -1,0 +1,171 @@
+# Deterministic ELF32/Multiboot v1 writer for the Systems bootstrap demo.
+include collections
+include core
+include text
+include "systems_encoder.mtyx"
+
+structure SystemsElfInfo {
+    entry: Number,
+    load_address: Number,
+    file_offset: Number,
+    image_size: Number,
+    code_offset: Number,
+    code_size: Number,
+    multiboot_offset: Number
+}
+
+structure SystemsElfParseResult {
+    ok: Boolean,
+    message: Text,
+    info: SystemsElfInfo
+}
+
+task systems_elf_parse_error(message: Text) -> SystemsElfParseResult {
+    return SystemsElfParseResult(false, message, SystemsElfInfo(0, 0, 0, 0, 0, 0, 0))
+}
+
+task systems_elf_read_u16(data: Number[], offset: Number) -> Number {
+    return data[offset] | (data[offset + 1] << 8)
+}
+
+task systems_elf_read_u32(data: Number[], offset: Number) -> Number {
+    return data[offset] | (data[offset + 1] << 8)
+        | (data[offset + 2] << 16) | (data[offset + 3] << 24)
+}
+
+task systems_elf_hex32(value: Number) -> Text {
+    entity output = "0x"
+    entity shift = 28
+    loop 8 {
+        entity digit = (value >> shift) & 15
+        when digit < 10 { output += text.from_code(48 + digit) }
+        else { output += text.from_code(55 + digit) }
+        shift -= 4
+    }
+    return output
+}
+
+task systems_elf_parse_multiboot_image(data: Number[]) -> SystemsElfParseResult {
+    entity length = collections.length(data)
+    when length < 4112 {
+        return systems_elf_parse_error("Image is truncated: " + core.to_text(length) + " bytes, need at least 4112.")
+    }
+    when data[0] != 127 or data[1] != 69 or data[2] != 76 or data[3] != 70 { return systems_elf_parse_error("Missing ELF magic.") }
+    when data[4] != 1 { return systems_elf_parse_error("Image is not ELF32.") }
+    when data[5] != 1 { return systems_elf_parse_error("Image is not little-endian.") }
+
+    entity e_type = systems_elf_read_u16(data, 16)
+    entity e_machine = systems_elf_read_u16(data, 18)
+    entity e_version = systems_elf_read_u32(data, 20)
+    entity entry = systems_elf_read_u32(data, 24)
+    entity ph_offset = systems_elf_read_u32(data, 28)
+    entity eh_size = systems_elf_read_u16(data, 40)
+    entity ph_entry_size = systems_elf_read_u16(data, 42)
+    entity ph_count = systems_elf_read_u16(data, 44)
+    when e_type != 2 { return systems_elf_parse_error("ELF type " + core.to_text(e_type) + " is not ET_EXEC.") }
+    when e_machine != 3 { return systems_elf_parse_error("ELF machine " + core.to_text(e_machine) + " is not i386.") }
+    when e_version != 1 { return systems_elf_parse_error("ELF version " + core.to_text(e_version) + " is unsupported.") }
+    when eh_size != 52 or ph_entry_size != 32 { return systems_elf_parse_error("ELF header sizes are inconsistent.") }
+    when ph_count < 1 { return systems_elf_parse_error("Image has no program headers.") }
+    when ph_offset + ph_count * ph_entry_size > length { return systems_elf_parse_error("Program header table lies outside the image.") }
+
+    entity p_type = systems_elf_read_u32(data, ph_offset)
+    entity p_offset = systems_elf_read_u32(data, ph_offset + 4)
+    entity p_vaddr = systems_elf_read_u32(data, ph_offset + 8)
+    entity p_paddr = systems_elf_read_u32(data, ph_offset + 12)
+    entity p_filesz = systems_elf_read_u32(data, ph_offset + 16)
+    entity p_memsz = systems_elf_read_u32(data, ph_offset + 20)
+    entity p_flags = systems_elf_read_u32(data, ph_offset + 24)
+    entity p_align = systems_elf_read_u32(data, ph_offset + 28)
+    when p_type != 1 { return systems_elf_parse_error("First program header is not PT_LOAD.") }
+    when p_filesz == 0 or p_offset + p_filesz > length { return systems_elf_parse_error("Loadable segment lies outside the image.") }
+    when p_memsz != p_filesz { return systems_elf_parse_error("Bootstrap segments must not contain .bss yet.") }
+    when p_vaddr != 1048576 or p_paddr != 1048576 {
+        return systems_elf_parse_error("Segment is linked at " + systems_elf_hex32(p_vaddr) + ", expected 0x00100000.")
+    }
+    when p_flags != 5 { return systems_elf_parse_error("Segment must be read+execute.") }
+    when p_align != 4096 or p_offset % 4096 != p_vaddr % 4096 { return systems_elf_parse_error("Segment alignment is invalid.") }
+    when entry != p_vaddr + 16 { return systems_elf_parse_error("Entry point does not match the code offset.") }
+    when entry < p_vaddr or entry >= p_vaddr + p_filesz { return systems_elf_parse_error("Entry point lies outside the loadable segment.") }
+    when p_offset >= 8192 { return systems_elf_parse_error("Multiboot header is beyond the first 8192 bytes.") }
+    when p_offset + 12 > length { return systems_elf_parse_error("Multiboot header is truncated.") }
+    entity magic = systems_elf_read_u32(data, p_offset)
+    entity flags = systems_elf_read_u32(data, p_offset + 4)
+    entity checksum = systems_elf_read_u32(data, p_offset + 8)
+    when magic != 464367618 { return systems_elf_parse_error("Multiboot magic is " + systems_elf_hex32(magic) + ", expected 0x1BADB002.") }
+    when flags != 0 { return systems_elf_parse_error("Unexpected multiboot flags " + systems_elf_hex32(flags) + ".") }
+    when ((magic + flags + checksum) & 4294967295) != 0 { return systems_elf_parse_error("Multiboot header checksum does not sum to zero.") }
+    entity code_offset = p_offset + 16
+    entity code_size = p_filesz - 16
+    when code_size <= 0 { return systems_elf_parse_error("Image contains no machine code.") }
+    return SystemsElfParseResult(true, "", SystemsElfInfo(entry, p_vaddr, p_offset, length, code_offset, code_size, p_offset))
+}
+
+task systems_elf_u16(output: Number[], value: Number) -> Void {
+    collections.push(output, value & 255)
+    collections.push(output, (value >> 8) & 255)
+}
+
+task systems_elf_u32(output: Number[], value: Number) -> Void {
+    collections.push(output, value & 255)
+    collections.push(output, (value >> 8) & 255)
+    collections.push(output, (value >> 16) & 255)
+    collections.push(output, (value >> 24) & 255)
+}
+
+task systems_elf_build_multiboot_image(code: Number[]) -> Number[] {
+    core.assert(collections.length(code) > 0, "Kernel code is empty.")
+    loop each code as value {
+        core.assert(value >= 0 and value <= 255, "Kernel code must be bytes.")
+    }
+
+    entity payload_size = 16 + collections.length(code)
+    entity image: Number[] = []
+
+    # ELF identification: ELF32, little-endian, current version, System V.
+    collections.push(image, 127)
+    collections.push(image, 69)
+    collections.push(image, 76)
+    collections.push(image, 70)
+    collections.push(image, 1)
+    collections.push(image, 1)
+    collections.push(image, 1)
+    collections.push(image, 0)
+    loop 8 { collections.push(image, 0) }
+
+    systems_elf_u16(image, 2)             # ET_EXEC
+    systems_elf_u16(image, 3)             # EM_386
+    systems_elf_u32(image, 1)             # EV_CURRENT
+    systems_elf_u32(image, 1048592)       # entry = 0x100000 + 16
+    systems_elf_u32(image, 52)            # program header offset
+    systems_elf_u32(image, 0)             # section header offset
+    systems_elf_u32(image, 0)             # flags
+    systems_elf_u16(image, 52)            # ELF header size
+    systems_elf_u16(image, 32)            # program header size
+    systems_elf_u16(image, 1)             # program header count
+    systems_elf_u16(image, 0)
+    systems_elf_u16(image, 0)
+    systems_elf_u16(image, 0)
+
+    systems_elf_u32(image, 1)             # PT_LOAD
+    systems_elf_u32(image, 4096)          # file offset
+    systems_elf_u32(image, 1048576)       # virtual address 0x100000
+    systems_elf_u32(image, 1048576)       # physical address
+    systems_elf_u32(image, payload_size)
+    systems_elf_u32(image, payload_size)
+    systems_elf_u32(image, 5)             # PF_R | PF_X
+    systems_elf_u32(image, 4096)          # page alignment
+
+    loop 4096 - collections.length(image) { collections.push(image, 0) }
+
+    systems_elf_u32(image, 464367618)     # Multiboot v1 magic
+    systems_elf_u32(image, 0)             # flags
+    systems_elf_u32(image, 3830599678)    # two's-complement checksum
+    loop 4 { collections.push(image, 0) }
+    loop each code as value { collections.push(image, value) }
+    return image
+}
+
+task systems_elf_build_bootstrap_image() -> Number[] {
+    return systems_elf_build_multiboot_image(systems_bootstrap_code())
+}

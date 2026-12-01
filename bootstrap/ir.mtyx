@@ -1,0 +1,472 @@
+# ---------------------------------------------------------------------
+#  bootstrap/ir.mtyx - the intermediate representation
+# ---------------------------------------------------------------------
+#  Ported from compiler/ir.py.  An IRFunction is a linear list of
+#  instructions with symbolic labels; this file provides the two pieces of
+#  real logic in that module:
+#
+#    * compute_max_stack   exact operand-stack high-water mark by depth
+#                          propagation over the control-flow graph;
+#    * assemble            encode at a code base, resolving labels to offsets
+#                          and returning the bytes with their debug lines.
+#
+#  Bytes are returned as a lower-case hex Text because MutyX has no byte-string
+#  type in managed mode; tests/test_ir_port.py compares the hex with Python's
+#  bytes, so no information is lost.
+#
+#  A label operand is encoded as -(id + 1), so plain operands (all of which are
+#  unsigned) can never be confused with labels.
+# ---------------------------------------------------------------------
+
+include collections
+include core
+include math
+include text
+
+include "types.mtyx"
+
+structure IRInstr {
+    op: Text,
+    o1: Number,
+    o2: Number,
+    has1: Boolean,
+    has2: Boolean,
+    pops: Number,
+    pushes: Number,
+    line: Number
+}
+
+structure LabelMark {
+    id: Number,
+    index: Number
+}
+
+structure IRFunc {
+    name: Text,
+    kind: Text,
+    max_locals: Number,
+    instrs: IRInstr[],
+    labels: LabelMark[]
+}
+
+structure StackResult {
+    ok: Boolean,
+    error: Text,
+    max_stack: Number
+}
+
+structure Assembly {
+    ok: Boolean,
+    error: Text,
+    hex: Text,
+    debug: Text
+}
+
+task ir_new(name: Text, kind: Text, max_locals: Number) -> IRFunc {
+    entity instrs: IRInstr[] = []
+    entity labels: LabelMark[] = []
+    return IRFunc(name, kind, max_locals, instrs, labels)
+}
+
+task ir_emit(func: IRFunc, op: Text, o1: Number, o2: Number, has1: Boolean, has2: Boolean, pops: Number, pushes: Number, line: Number) {
+    collections.push(func.instrs, IRInstr(op, o1, o2, has1, has2, pops, pushes, line))
+}
+
+task operand_count(instr: IRInstr) -> Number {
+    entity count = 0
+    when instr.has1 {
+        count = count + 1
+    }
+    when instr.has2 {
+        count = count + 1
+    }
+    return count
+}
+
+#: ``OPERAND_FORMATS`` in runtime/instructions.py; "" for no operands.
+task operand_formats(op: Text) -> Text {
+    when op == "CONST" or op == "LOAD" or op == "STORE" {
+        return "H"
+    }
+    when op == "JUMP" or op == "JUMP_IF_FALSE" or op == "JUMP_IF_TRUE" {
+        return "I"
+    }
+    when op == "CALL" or op == "CALL_BUILTIN" {
+        return "HB"
+    }
+    when op == "DISPLAY" or op == "CONVERT" {
+        return "B"
+    }
+    when op == "NEW_LIST" or op == "NEW_STRUCT" {
+        return "H"
+    }
+    when op == "GETFIELD" or op == "SETFIELD" {
+        return "B"
+    }
+    return ""
+}
+
+task format_size(letter: Text) -> Number {
+    when letter == "B" {
+        return 1
+    }
+    when letter == "H" {
+        return 2
+    }
+    when letter == "I" {
+        return 4
+    }
+    when letter == "q" or letter == "d" {
+        return 8
+    }
+    return 0
+}
+
+task instruction_size(instr: IRInstr) -> Number {
+    entity formats = operand_formats(instr.op)
+    entity total = 1
+    entity index = 0
+    loop text.length(formats) {
+        total = total + format_size(text.slice(formats, index, index + 1))
+        index += 1
+    }
+    return total
+}
+
+#: Decode a label operand back to its label id.
+task label_operand(value: Number) -> Number {
+    return -value - 1
+}
+
+#: The instruction index a label is marked at, or -1 when unresolved.
+task label_index(func: IRFunc, id: Number) -> Number {
+    loop each func.labels as mark {
+        when mark.id == id {
+            return mark.index
+        }
+    }
+    return -1
+}
+
+#: The opcode byte.  Mirrors runtime/instructions.py Op values.
+task op_code(op: Text) -> Number {
+    when op == "NOP" {
+        return 0
+    }
+    when op == "CONST" {
+        return 1
+    }
+    when op == "LOAD" {
+        return 2
+    }
+    when op == "STORE" {
+        return 3
+    }
+    when op == "POP" {
+        return 4
+    }
+    when op == "DUP" {
+        return 5
+    }
+    when op == "ADD" {
+        return 16
+    }
+    when op == "SUB" {
+        return 17
+    }
+    when op == "MUL" {
+        return 18
+    }
+    when op == "DIV" {
+        return 19
+    }
+    when op == "MOD" {
+        return 20
+    }
+    when op == "NEG" {
+        return 21
+    }
+    when op == "BAND" {
+        return 22
+    }
+    when op == "BOR" {
+        return 23
+    }
+    when op == "BXOR" {
+        return 24
+    }
+    when op == "SHL" {
+        return 25
+    }
+    when op == "SHR" {
+        return 26
+    }
+    when op == "BNOT" {
+        return 27
+    }
+    when op == "NOT" {
+        return 32
+    }
+    when op == "EQ" {
+        return 48
+    }
+    when op == "NE" {
+        return 49
+    }
+    when op == "LT" {
+        return 50
+    }
+    when op == "LE" {
+        return 51
+    }
+    when op == "GT" {
+        return 52
+    }
+    when op == "GE" {
+        return 53
+    }
+    when op == "JUMP" {
+        return 64
+    }
+    when op == "JUMP_IF_FALSE" {
+        return 65
+    }
+    when op == "JUMP_IF_TRUE" {
+        return 66
+    }
+    when op == "CALL" {
+        return 80
+    }
+    when op == "CALL_BUILTIN" {
+        return 81
+    }
+    when op == "RET" {
+        return 82
+    }
+    when op == "HALT" {
+        return 83
+    }
+    when op == "DISPLAY" {
+        return 96
+    }
+    when op == "CONVERT" {
+        return 97
+    }
+    when op == "NEW_LIST" {
+        return 112
+    }
+    when op == "NEW_STRUCT" {
+        return 113
+    }
+    when op == "GETFIELD" {
+        return 114
+    }
+    when op == "SETFIELD" {
+        return 115
+    }
+    when op == "INDEX_GET" {
+        return 116
+    }
+    when op == "INDEX_SET" {
+        return 117
+    }
+    when op == "LEN" {
+        return 118
+    }
+    return 0
+}
+
+# -- analysis ----------------------------------------------------------
+
+task successors(func: IRFunc, index: Number, instr: IRInstr) -> Number[] {
+    entity result: Number[] = []
+    when instr.op == "JUMP" {
+        entity target = label_index(func, label_operand(instr.o1))
+        when target < 0 {
+            return result
+        }
+        collections.push(result, target)
+        return result
+    }
+    when instr.op == "JUMP_IF_FALSE" or instr.op == "JUMP_IF_TRUE" {
+        entity target = label_index(func, label_operand(instr.o1))
+        when target < 0 {
+            return result
+        }
+        collections.push(result, target)
+        collections.push(result, index + 1)
+        return result
+    }
+    when instr.op == "RET" or instr.op == "HALT" {
+        return result
+    }
+    collections.push(result, index + 1)
+    return result
+}
+
+#: ``IRFunction.compute_max_stack``, including its error cases.
+task compute_max_stack(func: IRFunc) -> StackResult {
+    entity total = collections.length(func.instrs)
+    when total == 0 {
+        return StackResult(true, "", 0)
+    }
+
+    entity depths: Number[] = []
+    entity index = 0
+    loop total {
+        collections.push(depths, -1)
+        index += 1
+    }
+    depths[0] = 0
+
+    entity queue: Number[] = []
+    collections.push(queue, 0)
+    entity head = 0
+    entity high = 0
+
+    loop {
+        when head >= collections.length(queue) {
+            break
+        }
+        entity current = queue[head]
+        head += 1
+        entity depth = depths[current]
+        entity instr = func.instrs[current]
+        when depth < instr.pops {
+            return StackResult(false, "stack underflow at instruction " + core.to_text(current) + " (" + instr.op + ")", 0)
+        }
+        entity new_depth = depth - instr.pops + instr.pushes
+        when new_depth > high {
+            high = new_depth
+        }
+
+        when instr.op == "JUMP" or instr.op == "JUMP_IF_FALSE" or instr.op == "JUMP_IF_TRUE" {
+            when label_index(func, label_operand(instr.o1)) < 0 {
+                return StackResult(false, "unresolved label L" + core.to_text(label_operand(instr.o1)), 0)
+            }
+        }
+
+        loop each successors(func, current, instr) as target {
+            when target > total {
+                return StackResult(false, "jump beyond the end of function '" + func.name + "'", 0)
+            }
+            when target < total {
+                when depths[target] >= 0 {
+                    when depths[target] != new_depth {
+                        return StackResult(false, "inconsistent stack depth at instruction " + core.to_text(target) + " in '" + func.name + "'", 0)
+                    }
+                } else {
+                    depths[target] = new_depth
+                    collections.push(queue, target)
+                }
+            }
+        }
+    }
+
+    return StackResult(true, "", high)
+}
+
+# -- assembly ----------------------------------------------------------
+
+task hex_digit(value: Number) -> Text {
+    entity digits = "0123456789abcdef"
+    return text.slice(digits, value, value + 1)
+}
+
+#: Whole-number division: MutyX '/' always produces a Decimal.
+task div(total: Number, by: Number) -> Number {
+    return math.floor(total / by)
+}
+
+task hex_byte(value: Number) -> Text {
+    when value < 0 {
+        return "00"
+    }
+    entity low = value % 16
+    entity high = div(value, 16) % 16
+    return hex_digit(high) + hex_digit(low)
+}
+
+task hex_u16(value: Number) -> Text {
+    entity low = value % 256
+    entity high = div(value, 256)
+    return hex_byte(low) + hex_byte(high)
+}
+
+task hex_u32(value: Number) -> Text {
+    entity b0 = value % 256
+    entity rest1 = div(value, 256)
+    entity b1 = rest1 % 256
+    entity rest2 = div(rest1, 256)
+    entity b2 = rest2 % 256
+    entity b3 = div(rest2, 256)
+    return hex_byte(b0) + hex_byte(b1) + hex_byte(b2) + hex_byte(b3)
+}
+
+#: ``IRFunction.assemble``; the code is returned as hex, debug as "o:l,o:l".
+task assemble(func: IRFunc, code_base: Number) -> Assembly {
+    when code_base < 0 or code_base > 4294967295 {
+        return Assembly(false, "code base out of range", "", "")
+    }
+
+    entity total = collections.length(func.instrs)
+    entity offsets: Number[] = []
+    entity position = code_base
+    entity index = 0
+    loop total {
+        collections.push(offsets, position)
+        position = position + instruction_size(func.instrs[index])
+        index += 1
+    }
+    when position > 4294967295 {
+        return Assembly(false, "function code exceeds the 4 GiB address space", "", "")
+    }
+
+    entity code = ""
+    entity debug = ""
+    index = 0
+    loop total {
+        entity instr = func.instrs[index]
+        entity formats = operand_formats(instr.op)
+        entity provided = operand_count(instr)
+        when text.length(formats) != provided {
+            return Assembly(false, "operand mismatch for " + instr.op + ": expected " + core.to_text(text.length(formats)) + ", got " + core.to_text(provided), "", "")
+        }
+        code = code + hex_byte(op_code(instr.op))
+
+        entity letter = 0
+        loop text.length(formats) {
+            entity fmt = text.slice(formats, letter, letter + 1)
+            entity operand = instr.o1
+            when letter > 0 {
+                operand = instr.o2
+            }
+            when operand < 0 {
+                entity target_id = label_operand(operand)
+                entity marked = label_index(func, target_id)
+                when marked < 0 {
+                    return Assembly(false, "unresolved label L" + core.to_text(target_id), "", "")
+                }
+                operand = offsets[marked]
+            }
+            when fmt == "B" {
+                code = code + hex_byte(operand)
+            } elsewhen fmt == "H" {
+                code = code + hex_u16(operand)
+            } elsewhen fmt == "I" {
+                code = code + hex_u32(operand)
+            } else {
+                return Assembly(false, "unsupported operand format " + fmt, "", "")
+            }
+            letter += 1
+        }
+
+        when index > 0 {
+            debug = debug + ","
+        }
+        debug = debug + core.to_text(offsets[index]) + ":" + core.to_text(instr.line)
+        index += 1
+    }
+
+    return Assembly(true, "", code, debug)
+}

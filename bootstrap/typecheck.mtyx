@@ -1,0 +1,134 @@
+# ---------------------------------------------------------------------
+#  bootstrap/typecheck.mtyx - the operator type rules
+# ---------------------------------------------------------------------
+#  Ported from SemanticAnalyzer._binary_type and the unary branch of
+#  _analyze_expr in compiler/semantic.py.  These are pure functions of the
+#  operator and the operand types, which is why they can be proven on their
+#  own: tests/test_typecheck_port.py compares the result for every operator
+#  against every pair of types.
+#
+#  An illegal combination returns the poison type <error>, exactly the value
+#  the Python analyser returns after reporting MTX2009.
+# ---------------------------------------------------------------------
+
+include collections
+include core
+include text
+
+include "types.mtyx"
+
+task is_numeric_type(value: Type) -> Boolean {
+    when value.kind == "number" {
+        return true
+    }
+    return value.kind == "decimal"
+}
+
+task is_boolean_type(value: Type) -> Boolean {
+    return value.kind == "boolean"
+}
+
+task is_text_type(value: Type) -> Boolean {
+    return value.kind == "text"
+}
+
+task is_number_type(value: Type) -> Boolean {
+    return value.kind == "number"
+}
+
+task numeric_result(left: Type, right: Type) -> Type {
+    when left.kind == "decimal" or right.kind == "decimal" {
+        return type_decimal()
+    }
+    return type_number()
+}
+
+#: The type of `op left right`, or <error> when the operator does not apply.
+task binary_type(op: Text, left: Type, right: Type) -> Type {
+    when is_error_type(left) or is_error_type(right) {
+        return type_error()
+    }
+
+    when op == "and" or op == "or" {
+        when is_boolean_type(left) and is_boolean_type(right) {
+            return type_boolean()
+        }
+        return type_error()
+    }
+
+    when op == "&" or op == "|" or op == "^" or op == "<<" or op == ">>" {
+        when is_number_type(left) and is_number_type(right) {
+            return type_number()
+        }
+        return type_error()
+    }
+
+    when op == "+" {
+        when is_text_type(left) and is_text_type(right) {
+            return type_text()
+        }
+        when is_numeric_type(left) and is_numeric_type(right) {
+            return numeric_result(left, right)
+        }
+        return type_error()
+    }
+
+    when op == "-" or op == "*" or op == "%" {
+        when is_numeric_type(left) and is_numeric_type(right) {
+            return numeric_result(left, right)
+        }
+        return type_error()
+    }
+
+    when op == "/" {
+        when is_numeric_type(left) and is_numeric_type(right) {
+            return type_decimal()
+        }
+        return type_error()
+    }
+
+    when op == "==" or op == "!=" {
+        when same_type(left, right) or (is_numeric_type(left) and is_numeric_type(right)) {
+            return type_boolean()
+        }
+        return type_error()
+    }
+
+    when op == "<" or op == "<=" or op == ">" or op == ">=" {
+        when is_numeric_type(left) and is_numeric_type(right) {
+            return type_boolean()
+        }
+        when is_text_type(left) and is_text_type(right) {
+            return type_boolean()
+        }
+        return type_error()
+    }
+
+    return type_error()
+}
+
+#: The type of a unary operator, or <error>.
+task unary_type(op: Text, operand: Type) -> Type {
+    when is_error_type(operand) {
+        return type_error()
+    }
+    when op == "-" {
+        when is_numeric_type(operand) {
+            return operand
+        }
+        return type_error()
+    }
+    when op == "not" {
+        when is_boolean_type(operand) {
+            return type_boolean()
+        }
+        return type_error()
+    }
+    when op == "~" {
+        when is_number_type(operand) {
+            return type_number()
+        }
+        return type_error()
+    }
+    return type_error()
+}

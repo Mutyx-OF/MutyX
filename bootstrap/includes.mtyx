@@ -1,0 +1,313 @@
+# ---------------------------------------------------------------------
+#  bootstrap/includes.mtyx - file includes, ported from compiler/includes.py
+# ---------------------------------------------------------------------
+#  An included file contributes its declarations (structures and tasks) plus
+#  the stdlib includes they need; its own script does not run.  Include-once,
+#  cycle detection, the 16-level depth cap and the duplicate-declaration check
+#  all follow the Python expander.
+#
+#  Differences forced by the target language, both documented:
+#    * paths: MutyX's stdlib exposes join/basename/exists but no dirname,
+#      abspath or cwd, so the port joins and normalises "." and ".." itself
+#      and keys on the joined path.  Python keys on os.path.abspath, so a
+#      given file reached through two different relative spellings is expanded
+#      once by Python and twice here; absolute paths behave identically.
+#    * a missing file is detected with filesystem.exists before reading,
+#      because a failed read aborts a MutyX program instead of raising an
+#      OSError that could be turned into MTX3001.
+# ---------------------------------------------------------------------
+
+include collections
+include core
+include filesystem
+include system
+include text
+
+include "ast.mtyx"
+include "parser.mtyx"
+include "paths.mtyx"
+
+structure Expander {
+    arena: Arena,
+    seen: Text[],
+    active: Text[],
+    origin_label: Text[],
+    origin_line: Number[],
+    origin_column: Number[],
+    errors: Text[],
+    #: The file each row belongs to, parallel to ``errors``.  Python's
+    #: diagnostic bag carries this: an included file's syntax error is labelled
+    #: with its own basename, everything else with the root file.
+    error_files: Text[],
+    root_file: Text
+}
+
+task expander_new(arena: Arena) -> Expander {
+    entity seen: Text[] = []
+    entity active: Text[] = []
+    entity labels: Text[] = []
+    entity lines: Number[] = []
+    entity columns: Number[] = []
+    entity errors: Text[] = []
+    entity error_files: Text[] = []
+    return Expander(arena, seen, active, labels, lines, columns, errors, error_files, "")
+}
+
+# -- paths -------------------------------------------------------------
+
+#: `include math` is a module; `include "wad.mtyx"` names a file.
+task is_file_include(module: Text) -> Boolean {
+    when text.ends_with(module, ".mtyx") {
+        return true
+    }
+    when text.contains(module, "/") {
+        return true
+    }
+    return text.contains(module, "\\")
+}
+
+#: The path helpers (`path_join`, `path_base`, `path_dir`) live in
+#: bootstrap/paths.mtyx, where tests/test_paths_port.py holds them to
+#: posixpath; they were duplicated here before the CLI needed them.
+
+#: Collapse "//", "." and ".." so one file has one key.
+task path_normalize(path: Text) -> Text {
+    entity absolute = text.starts_with(path, "/")
+    entity parts = text.split(path, "/")
+    entity stack: Text[] = []
+    entity size = 0
+    loop each parts as part {
+        when text.length(part) == 0 or part == "." {
+            entity skipped = part
+        } elsewhen part == ".." {
+            when size > 0 {
+                size -= 1
+            }
+        } else {
+            when size < collections.length(stack) {
+                stack[size] = part
+            } else {
+                collections.push(stack, part)
+            }
+            size += 1
+        }
+    }
+    entity out = ""
+    entity index = 0
+    loop size {
+        when index > 0 {
+            out = out + "/"
+        }
+        out = out + stack[index]
+        index += 1
+    }
+    when absolute {
+        return "/" + out
+    }
+    when text.length(out) == 0 {
+        return "."
+    }
+    return out
+}
+
+# -- small list helpers (there is no pop and no map) --------------------
+
+task list_contains(values: Text[], wanted: Text) -> Boolean {
+    loop each values as value {
+        when value == wanted {
+            return true
+        }
+    }
+    return false
+}
+
+task list_without(values: Text[], unwanted: Text) -> Text[] {
+    entity out: Text[] = []
+    loop each values as value {
+        when value != unwanted {
+            collections.push(out, value)
+        }
+    }
+    return out
+}
+
+# -- origins -----------------------------------------------------------
+
+task ensure_origin(ex: Expander, index: Number) {
+    loop {
+        when collections.length(ex.origin_label) > index {
+            break
+        }
+        collections.push(ex.origin_label, "")
+        collections.push(ex.origin_line, 0)
+        collections.push(ex.origin_column, 0)
+    }
+}
+
+task record_origin(ex: Expander, node_index: Number, label: Text) {
+    ensure_origin(ex, node_index)
+    # MutyX rejects `structure.field[i] = value` (MTX1012), so the lists are
+    # aliased into locals: they are references, and the write lands in the
+    # expander's own lists.
+    entity labels = ex.origin_label
+    entity lines = ex.origin_line
+    entity columns = ex.origin_column
+    when text.length(labels[node_index]) == 0 {
+        labels[node_index] = label
+        lines[node_index] = ex.arena.nodes[node_index].line
+        columns[node_index] = ex.arena.nodes[node_index].column
+    }
+}
+
+# -- diagnostics -------------------------------------------------------
+
+task include_error(ex: Expander, code: Text, line: Number, column: Number, message: Text, suggestion: Text) {
+    entity row = code + "|" + core.to_text(line) + "|" + core.to_text(column) + "|" + message + "|" + suggestion
+    collections.push(ex.errors, row)
+    #: Include errors are raised while walking the root file, so Python's bag
+    #: gives them the root file even when the `include` sits in a nested one.
+    collections.push(ex.error_files, ex.root_file)
+}
+
+# -- splicing ----------------------------------------------------------
+
+task is_declaration(kind: Text) -> Boolean {
+    when kind == "StructureDecl" {
+        return true
+    }
+    return kind == "TaskDecl"
+}
+
+task expander_splice(ex: Expander, statements: Number[], directory: Text, depth: Number, label: Text) -> Number[] {
+    entity result: Number[] = []
+    loop each statements as node_index {
+        entity node = ex.arena.nodes[node_index]
+        when node.kind == "IncludeStmt" and is_file_include(node.s1) {
+            entity expanded = expander_include(ex, node_index, directory, depth)
+            loop each expanded as child {
+                collections.push(result, child)
+            }
+        } else {
+            when is_declaration(node.kind) {
+                record_origin(ex, node_index, label)
+            }
+            collections.push(result, node_index)
+        }
+    }
+    return result
+}
+
+task expander_include(ex: Expander, statement: Number, directory: Text, depth: Number) -> Number[] {
+    entity node = ex.arena.nodes[statement]
+    entity module = node.s1
+    entity path = path_normalize(path_join(directory, module))
+
+    when list_contains(ex.active, path) {
+        include_error(ex, "MTX1013", node.line, node.column, "Include cycle: '" + module + "' is already being included.", "Break the cycle: move the shared declarations into a third file.")
+        entity none: Number[] = []
+        return none
+    }
+    when list_contains(ex.seen, path) {
+        entity none: Number[] = []
+        return none
+    }
+    when depth >= 16 {
+        include_error(ex, "MTX1014", node.line, node.column, "Includes nested deeper than 16 levels: '" + module + "'.", "Split the shared code into fewer layers.")
+        entity none: Number[] = []
+        return none
+    }
+    collections.push(ex.seen, path)
+
+    when not filesystem.exists(path) {
+        include_error(ex, "MTX3001", node.line, node.column, "Cannot include '" + module + "': the file does not exist.", "The path is resolved relative to the including file.")
+        entity none: Number[] = []
+        return none
+    }
+
+    entity source = filesystem.read_text(path)
+    entity lex = lexer_tokenize(source)
+    entity parser = parser_new_in(ex.arena, lex.tokens)
+    entity root = p_program(parser)
+    #: Python parses an included file in its own bag, named by basename.
+    loop each lex.errors as row {
+        collections.push(ex.errors, row)
+        collections.push(ex.error_files, path_base(path))
+    }
+    loop each parser.errors as row {
+        collections.push(ex.errors, row)
+        collections.push(ex.error_files, path_base(path))
+    }
+    when collections.length(lex.errors) > 0 or collections.length(parser.errors) > 0 {
+        entity none: Number[] = []
+        return none
+    }
+
+    entity statements = ex.arena.nodes[root].many
+    collections.push(ex.active, path)
+    entity expanded = expander_splice(ex, statements, path_dir(path), depth + 1, path_base(path))
+    ex.active = list_without(ex.active, path)
+
+    entity kept: Number[] = []
+    loop each expanded as node_index {
+        entity kind = ex.arena.nodes[node_index].kind
+        when kind == "IncludeStmt" or is_declaration(kind) {
+            collections.push(kept, node_index)
+        }
+    }
+    return kept
+}
+
+# -- duplicates --------------------------------------------------------
+
+task check_duplicates(ex: Expander, statements: Number[]) {
+    entity names: Text[] = []
+    entity first_ids: Number[] = []
+    entity first_labels: Text[] = []
+    loop each statements as node_index {
+        entity node = ex.arena.nodes[node_index]
+        when is_declaration(node.kind) {
+            ensure_origin(ex, node_index)
+            entity label = "this file"
+            entity line = node.line
+            entity column = node.column
+            when text.length(ex.origin_label[node_index]) > 0 {
+                label = ex.origin_label[node_index]
+                line = ex.origin_line[node_index]
+                column = ex.origin_column[node_index]
+            }
+            entity found = -1
+            entity position = 0
+            loop collections.length(names) {
+                when names[position] == node.s1 {
+                    found = position
+                    break
+                }
+                position += 1
+            }
+            when found < 0 {
+                collections.push(names, node.s1)
+                collections.push(first_ids, node_index)
+                collections.push(first_labels, label)
+            } elsewhen first_ids[found] != node_index {
+                entity first_label = first_labels[found]
+                include_error(ex, "MTX2007", line, column, "'" + node.s1 + "' is declared in both " + first_label + " and " + label + ".", "Rename one of them, or include only the file that exports it.")
+            }
+        }
+    }
+}
+
+# -- public API --------------------------------------------------------
+
+#: Expand the file includes of *root* (a Program node) and return the new
+#: Program node.  *file* and *base_dir* mirror the Python signature.
+task expand_file_includes(ex: Expander, root: Number, file: Text, base_dir: Text) -> Number {
+    ex.root_file = file
+    when text.ends_with(file, ".mtyx") {
+        entity own = path_normalize(path_join(base_dir, path_base(file)))
+        collections.push(ex.seen, own)
+        collections.push(ex.active, own)
+    }
+    entity statements = expander_splice(ex, ex.arena.nodes[root].many, base_dir, 0, file)
+    check_duplicates(ex, statements)
+    return node_list(ex.arena, "Program", ex.arena.nodes[root].line, ex.arena.nodes[root].column, statements)
+}

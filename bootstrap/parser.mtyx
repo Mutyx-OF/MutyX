@@ -1,0 +1,1142 @@
+# ---------------------------------------------------------------------
+#  bootstrap/parser.mtyx - recursive-descent parser, ported from parser.py
+# ---------------------------------------------------------------------
+#  Two adaptations to the target language:
+#    * ParseError becomes Parser.failed: a failing task returns -1 and every
+#      caller returns early once the flag is set.
+#    * Nodes live in the Arena from ast.mtyx, so a child is a Number index
+#      and "no child" is -1 (MutyX has no null and no recursive structures).
+#
+#  Diagnostics keep the same code, line and column as the Python parser.
+# ---------------------------------------------------------------------
+
+include collections
+include core
+include text
+
+include "ast.mtyx"
+include "lexer.mtyx"
+
+structure Parser {
+    tokens: Token[],
+    count: Number,
+    current: Number,
+    failed: Boolean,
+    errors: Text[],
+    syntax_errors: Number,
+    last_error_line: Number,
+    arena: Arena
+}
+
+task blank_token() -> Token {
+    return Token("", "", 0, 0, 0, "", 0, 0.0)
+}
+
+task parser_new(tokens: Token[]) -> Parser {
+    return parser_new_in(arena_new(), tokens)
+}
+
+#: Parse into an existing arena, so included files share one node space.
+task parser_new_in(arena: Arena, tokens: Token[]) -> Parser {
+    entity errors: Text[] = []
+    return Parser(tokens, collections.length(tokens), 0, false, errors, 0, 1, arena)
+}
+
+# -- token plumbing ----------------------------------------------------
+
+task p_peek(p: Parser) -> Token {
+    return p.tokens[p.current]
+}
+
+task p_peek_at(p: Parser, distance: Number) -> Token {
+    entity position = p.current + distance
+    when position > p.count - 1 {
+        position = p.count - 1
+    }
+    return p.tokens[position]
+}
+
+#: Absolute index into the token stream (``p_peek_at`` takes a distance).
+task p_token_at(p: Parser, index: Number) -> Token {
+    entity position = index
+    when position > p.count - 1 {
+        position = p.count - 1
+    }
+    return p.tokens[position]
+}
+
+task p_check(p: Parser, kind: Text) -> Boolean {
+    return p_peek(p).kind == kind
+}
+
+task p_advance(p: Parser) -> Token {
+    entity token = p_peek(p)
+    when token.kind != "EOF" {
+        p.current += 1
+    }
+    return token
+}
+
+task p_match(p: Parser, kind: Text) -> Token {
+    when p_check(p, kind) {
+        return p_advance(p)
+    }
+    return blank_token()
+}
+
+task p_error(p: Parser, token: Token, code: Text, message: Text, suggestion: Text) {
+    entity row = code + "|" + core.to_text(token.line) + "|" + core.to_text(token.column) + "|" + message + "|" + suggestion
+    collections.push(p.errors, row)
+    p.syntax_errors += 1
+    p.last_error_line = token.line
+    p.failed = true
+}
+
+task p_expect(p: Parser, kind: Text, message: Text, suggestion: Text) -> Token {
+    when p_check(p, kind) {
+        return p_advance(p)
+    }
+    entity token = p_peek(p)
+    when token.kind == "EOF" {
+        p_error(p, token, "MTX1011", message, suggestion)
+    } else {
+        p_error(p, token, "MTX1010", message, suggestion)
+    }
+    return token
+}
+
+task p_optional_semicolon(p: Parser) {
+    entity ignored = p_match(p, "SEMICOLON")
+}
+
+task p_type_name(p: Parser, message: Text) -> Text {
+    entity token = p_expect(p, "IDENTIFIER", message, "")
+    when p.failed {
+        return ""
+    }
+    entity name = token.lexeme
+    entity bracket = p_match(p, "LBRACKET")
+    when bracket.kind != "" {
+        entity ignored = p_expect(p, "RBRACKET", "Expected ']' in the list type.", "Write '" + name + "[]' for a list of " + name + ".")
+        name = name + "[]"
+    }
+    return name
+}
+
+# -- recovery ----------------------------------------------------------
+
+task is_statement_start(kind: Text) -> Boolean {
+    when kind == "KW_ENTITY" {
+        return true
+    } elsewhen kind == "KW_DISPLAY" {
+        return true
+    } elsewhen kind == "KW_WHEN" {
+        return true
+    } elsewhen kind == "KW_LOOP" {
+        return true
+    } elsewhen kind == "KW_TASK" {
+        return true
+    } elsewhen kind == "KW_RETURN" {
+        return true
+    } elsewhen kind == "KW_INCLUDE" {
+        return true
+    } elsewhen kind == "KW_STRUCTURE" {
+        return true
+    } elsewhen kind == "KW_UNSAFE" {
+        return true
+    } elsewhen kind == "KW_BREAK" {
+        return true
+    }
+    return kind == "KW_CONTINUE"
+}
+
+task p_synchronize(p: Parser) {
+    entity moved = false
+    loop {
+        entity token = p_peek(p)
+        when token.kind == "EOF" {
+            return
+        }
+        when token.kind == "RBRACE" {
+            return
+        }
+        when token.kind == "SEMICOLON" {
+            p_advance(p)
+            return
+        }
+        when moved and is_statement_start(token.kind) and token.line > p.last_error_line {
+            return
+        }
+        p_advance(p)
+        moved = true
+    }
+}
+
+# -- program -----------------------------------------------------------
+
+task p_program(p: Parser) -> Number {
+    entity statements: Number[] = []
+    loop {
+        when p_check(p, "EOF") {
+            break
+        }
+        entity start = p.current
+        entity statement = p_statement(p)
+        when p.failed {
+            p_synchronize(p)
+            when p.current == start {
+                p_advance(p)
+            }
+            p.failed = false
+        } elsewhen statement >= 0 {
+            collections.push(statements, statement)
+        }
+        when p.syntax_errors >= 25 {
+            break
+        }
+    }
+    return node_list(p.arena, "Program", 1, 1, statements)
+}
+
+# -- statements --------------------------------------------------------
+
+task p_statement(p: Parser) -> Number {
+    when p.failed {
+        return -1
+    }
+    entity skipped = p_match(p, "SEMICOLON")
+    when skipped.kind != "" {
+        return -1
+    }
+    when p_check(p, "KW_ENTITY") {
+        return p_entity_decl(p)
+    }
+    when p_check(p, "KW_DISPLAY") {
+        return p_display_stmt(p)
+    }
+    when p_check(p, "KW_WHEN") {
+        return p_when_stmt(p)
+    }
+    when p_check(p, "KW_LOOP") {
+        return p_loop_stmt(p)
+    }
+    when p_check(p, "KW_UNSAFE") {
+        return p_unsafe_stmt(p)
+    }
+    when p_check(p, "KW_TASK") {
+        return p_task_decl(p)
+    }
+    when p_check(p, "KW_RETURN") {
+        return p_return_stmt(p)
+    }
+    when p_check(p, "KW_INCLUDE") {
+        return p_include_stmt(p)
+    }
+    when p_check(p, "KW_STRUCTURE") {
+        return p_structure_decl(p)
+    }
+    when p_check(p, "KW_BREAK") {
+        entity token = p_advance(p)
+        p_optional_semicolon(p)
+        return new_node(p.arena, "BreakStmt", token.line, token.column)
+    }
+    when p_check(p, "KW_CONTINUE") {
+        entity token = p_advance(p)
+        p_optional_semicolon(p)
+        return new_node(p.arena, "ContinueStmt", token.line, token.column)
+    }
+    when p_check(p, "KW_ELSE") or p_check(p, "KW_ELSEWHEN") {
+        entity token = p_peek(p)
+        p_error(p, token, "MTX1010", "'else' / 'elsewhen' without a matching 'when'.", "Attach the branch to a preceding 'when' block.")
+        return -1
+    }
+    when p_check(p, "IDENTIFIER") and p_is_assignment_start(p) {
+        return p_assignment(p)
+    }
+
+    entity expression = p_expression(p)
+    when p.failed {
+        return -1
+    }
+    p_optional_semicolon(p)
+    entity line = p.arena.nodes[expression].line
+    entity column = p.arena.nodes[expression].column
+    return node_one(p.arena, "ExpressionStmt", line, column, expression)
+}
+
+task p_entity_decl(p: Parser) -> Number {
+    entity token = p_advance(p)
+    entity name = p_expect(p, "IDENTIFIER", "Expected a name after 'entity'.", "Write 'entity name = value'.")
+    when p.failed {
+        return -1
+    }
+    entity has_type = false
+    entity type_name = ""
+    entity colon = p_match(p, "COLON")
+    when colon.kind != "" {
+        has_type = true
+        type_name = p_type_name(p, "Expected a type name after ':' (Number, Decimal, Text, Boolean, a structure, or Name[]).")
+        when p.failed {
+            return -1
+        }
+    }
+    entity ignored = p_expect(p, "EQUAL", "Expected '=' and an initial value in an entity declaration.", "MutyX 0.1 requires every entity to be initialised: 'entity x = 0'.")
+    when p.failed {
+        return -1
+    }
+    entity value = p_expression(p)
+    when p.failed {
+        return -1
+    }
+    p_optional_semicolon(p)
+    entity node = node_s2(p.arena, "EntityDecl", token.line, token.column, name.lexeme, type_name)
+    p.arena.nodes[node].f1 = has_type
+    p.arena.nodes[node].a = value
+    return node
+}
+
+task p_display_stmt(p: Parser) -> Number {
+    entity token = p_advance(p)
+    entity value = p_expression(p)
+    when p.failed {
+        return -1
+    }
+    p_optional_semicolon(p)
+    return node_one(p.arena, "DisplayStmt", token.line, token.column, value)
+}
+
+task p_unsafe_stmt(p: Parser) -> Number {
+    entity token = p_advance(p)
+    entity body = p_block(p)
+    when p.failed {
+        return -1
+    }
+    return node_one(p.arena, "UnsafeStmt", token.line, token.column, body)
+}
+
+task p_when_stmt(p: Parser) -> Number {
+    entity token = p_advance(p)
+    entity condition = p_expression(p)
+    when p.failed {
+        return -1
+    }
+    entity body = p_block(p)
+    when p.failed {
+        return -1
+    }
+    entity branches: Number[] = []
+    entity first = new_node(p.arena, "WhenBranch", token.line, token.column)
+    p.arena.nodes[first].a = condition
+    p.arena.nodes[first].b = body
+    collections.push(branches, first)
+
+    entity seen_catch_all = false
+    loop {
+        entity branch_token = p_match(p, "KW_ELSEWHEN")
+        when branch_token.kind == "" {
+            break
+        }
+        when seen_catch_all {
+            p_error(p, branch_token, "MTX1010", "A catch-all branch must be the final branch of a 'when' statement.", "")
+            return -1
+        }
+        entity branch = new_node(p.arena, "WhenBranch", branch_token.line, branch_token.column)
+        entity has_condition = true
+        when p_check(p, "LBRACE") {
+            has_condition = false
+        }
+        when has_condition {
+            entity cond = p_expression(p)
+            when p.failed {
+                return -1
+            }
+            p.arena.nodes[branch].a = cond
+        } else {
+            seen_catch_all = true
+        }
+        entity branch_body = p_block(p)
+        when p.failed {
+            return -1
+        }
+        p.arena.nodes[branch].b = branch_body
+        collections.push(branches, branch)
+    }
+
+    entity else_token = p_match(p, "KW_ELSE")
+    when else_token.kind != "" {
+        when seen_catch_all {
+            p_error(p, else_token, "MTX1010", "'else' can only appear once, as the final branch.", "")
+            return -1
+        }
+        entity else_body = p_block(p)
+        when p.failed {
+            return -1
+        }
+        entity branch = new_node(p.arena, "WhenBranch", else_token.line, else_token.column)
+        p.arena.nodes[branch].b = else_body
+        collections.push(branches, branch)
+        when p_check(p, "KW_ELSEWHEN") or p_check(p, "KW_ELSE") {
+            p_error(p, p_peek(p), "MTX1010", "A catch-all branch must be the final branch of a 'when' statement.", "")
+            return -1
+        }
+    }
+    return node_list(p.arena, "WhenStmt", token.line, token.column, branches)
+}
+
+task p_loop_stmt(p: Parser) -> Number {
+    entity token = p_advance(p)
+    entity each_token = p_match(p, "KW_EACH")
+    when each_token.kind != "" {
+        entity iterable = p_expression(p)
+        when p.failed {
+            return -1
+        }
+        entity ignored = p_expect(p, "KW_AS", "Expected 'as' after the collection in 'loop each'.", "Write 'loop each values as item { ... }'.")
+        when p.failed {
+            return -1
+        }
+        entity target = p_expect(p, "IDENTIFIER", "Expected a name after 'as'.", "Write 'loop each values as item { ... }'.")
+        when p.failed {
+            return -1
+        }
+        entity body = p_block(p)
+        when p.failed {
+            return -1
+        }
+        entity node = node_s1(p.arena, "EachLoopStmt", token.line, token.column, target.lexeme)
+        p.arena.nodes[node].a = iterable
+        p.arena.nodes[node].b = body
+        return node
+    }
+
+    entity count = -1
+    entity has_count = true
+    when p_check(p, "LBRACE") {
+        has_count = false
+    }
+    when has_count {
+        count = p_expression(p)
+        when p.failed {
+            return -1
+        }
+    }
+    entity body = p_block(p)
+    when p.failed {
+        return -1
+    }
+    entity node = new_node(p.arena, "LoopStmt", token.line, token.column)
+    p.arena.nodes[node].a = count
+    p.arena.nodes[node].b = body
+    return node
+}
+
+task p_task_decl(p: Parser) -> Number {
+    entity token = p_advance(p)
+    entity name = p_expect(p, "IDENTIFIER", "Expected a task name after 'task'.", "Write 'task name(param: Type) -> Type { ... }'.")
+    when p.failed {
+        return -1
+    }
+    entity ignored = p_expect(p, "LPAREN", "Expected '(' after the task name.", "")
+    when p.failed {
+        return -1
+    }
+    entity params: Number[] = []
+    when not p_check(p, "RPAREN") {
+        loop {
+            entity param_name = p_expect(p, "IDENTIFIER", "Expected a parameter name.", "Write 'name: Type' for each parameter.")
+            when p.failed {
+                return -1
+            }
+            entity ignored_colon = p_expect(p, "COLON", "Expected ':' after the parameter name.", "MutyX parameters always declare a type: 'a: Number'.")
+            when p.failed {
+                return -1
+            }
+            entity param_type = p_type_name(p, "Expected a type name after ':'.")
+            when p.failed {
+                return -1
+            }
+            entity parameter = node_s2(p.arena, "Parameter", param_name.line, param_name.column, param_name.lexeme, param_type)
+            collections.push(params, parameter)
+            entity comma = p_match(p, "COMMA")
+            when comma.kind == "" {
+                break
+            }
+        }
+    }
+    entity ignored_close = p_expect(p, "RPAREN", "Expected ')' after the parameter list.", "")
+    when p.failed {
+        return -1
+    }
+    entity has_return = false
+    entity return_type = ""
+    entity arrow = p_match(p, "ARROW")
+    when arrow.kind != "" {
+        has_return = true
+        return_type = p_type_name(p, "Expected a return type after '->'.")
+        when p.failed {
+            return -1
+        }
+    }
+    entity body = p_block(p)
+    when p.failed {
+        return -1
+    }
+    entity node = node_s2(p.arena, "TaskDecl", token.line, token.column, name.lexeme, return_type)
+    p.arena.nodes[node].f1 = has_return
+    p.arena.nodes[node].many = params
+    p.arena.nodes[node].a = body
+    return node
+}
+
+task p_return_stmt(p: Parser) -> Number {
+    entity token = p_advance(p)
+    entity has_value = true
+    when p_check(p, "RBRACE") or p_check(p, "SEMICOLON") or p_check(p, "EOF") {
+        has_value = false
+    }
+    entity node = new_node(p.arena, "ReturnStmt", token.line, token.column)
+    when has_value {
+        entity value = p_expression(p)
+        when p.failed {
+            return -1
+        }
+        p.arena.nodes[node].a = value
+    }
+    p_optional_semicolon(p)
+    return node
+}
+
+task p_include_stmt(p: Parser) -> Number {
+    entity token = p_advance(p)
+    entity module_token = p_match(p, "IDENTIFIER")
+    when module_token.kind == "" {
+        module_token = p_match(p, "TEXT")
+    }
+    when module_token.kind == "" {
+        p_error(p, p_peek(p), "MTX1010", "Expected a module name after 'include'.", "For example: 'include math'.")
+        return -1
+    }
+    entity module = module_token.lexeme
+    when module_token.kind == "TEXT" {
+        module = module_token.text_value
+    }
+    p_optional_semicolon(p)
+    return node_s1(p.arena, "IncludeStmt", token.line, token.column, module)
+}
+
+task p_structure_decl(p: Parser) -> Number {
+    entity token = p_advance(p)
+    entity name = p_expect(p, "IDENTIFIER", "Expected a structure name after 'structure'.", "")
+    when p.failed {
+        return -1
+    }
+    entity ignored = p_expect(p, "LBRACE", "Expected '{' to open the structure body.", "")
+    when p.failed {
+        return -1
+    }
+    entity fields: Number[] = []
+    loop {
+        when p_check(p, "RBRACE") {
+            break
+        }
+        when p_check(p, "EOF") {
+            p_error(p, p_peek(p), "MTX1011", "Unterminated structure declaration.", "Close the structure with '}'.")
+            return -1
+        }
+        entity field_name = p_expect(p, "IDENTIFIER", "Expected a field name.", "")
+        when p.failed {
+            return -1
+        }
+        entity ignored_colon = p_expect(p, "COLON", "Expected ':' after the field name.", "Write 'name: Type' for each field.")
+        when p.failed {
+            return -1
+        }
+        entity field_type = p_type_name(p, "Expected a field type after ':'.")
+        when p.failed {
+            return -1
+        }
+        collections.push(fields, node_s2(p.arena, "FieldDecl", field_name.line, field_name.column, field_name.lexeme, field_type))
+        entity ignored_comma = p_match(p, "COMMA")
+        entity ignored_semicolon = p_match(p, "SEMICOLON")
+    }
+    entity ignored_close = p_expect(p, "RBRACE", "Expected '}' to close the structure body.", "")
+    when p.failed {
+        return -1
+    }
+    entity node = node_s1(p.arena, "StructureDecl", token.line, token.column, name.lexeme)
+    p.arena.nodes[node].many = fields
+    return node
+}
+
+task is_assignment_op(kind: Text) -> Boolean {
+    when kind == "EQUAL" {
+        return true
+    } elsewhen kind == "PLUS_EQUAL" {
+        return true
+    } elsewhen kind == "MINUS_EQUAL" {
+        return true
+    } elsewhen kind == "STAR_EQUAL" {
+        return true
+    } elsewhen kind == "SLASH_EQUAL" {
+        return true
+    }
+    return kind == "PERCENT_EQUAL"
+}
+
+task p_is_assignment_start(p: Parser) -> Boolean {
+    when not p_check(p, "IDENTIFIER") {
+        return false
+    }
+    entity position = p.current + 1
+    loop {
+        entity token = p_token_at(p, position)
+        when token.kind == "DOT" {
+            when p_token_at(p, position + 1).kind != "IDENTIFIER" {
+                return false
+            }
+            position += 2
+        } elsewhen token.kind == "LBRACKET" {
+            entity depth = 0
+            loop {
+                entity current = p_token_at(p, position)
+                when current.kind == "EOF" {
+                    return false
+                }
+                when current.kind == "LBRACKET" {
+                    depth += 1
+                } elsewhen current.kind == "RBRACKET" {
+                    depth -= 1
+                    when depth == 0 {
+                        position += 1
+                        break
+                    }
+                }
+                position += 1
+            }
+        } else {
+            break
+        }
+    }
+    return is_assignment_op(p_token_at(p, position).kind)
+}
+
+task p_assignment_op(p: Parser) -> Text {
+    entity token = p_peek(p)
+    entity op = ""
+    when token.kind == "EQUAL" {
+        op = "="
+    } elsewhen token.kind == "PLUS_EQUAL" {
+        op = "+"
+    } elsewhen token.kind == "MINUS_EQUAL" {
+        op = "-"
+    } elsewhen token.kind == "STAR_EQUAL" {
+        op = "*"
+    } elsewhen token.kind == "SLASH_EQUAL" {
+        op = "/"
+    } elsewhen token.kind == "PERCENT_EQUAL" {
+        op = "%"
+    }
+    when op == "" {
+        p_error(p, token, "MTX1010", "Expected an assignment operator ('=', '+=', '-=', '*=', '/=', '%=').", "")
+        return ""
+    }
+    p_advance(p)
+    return op
+}
+
+task p_assignment(p: Parser) -> Number {
+    entity start_token = p_peek(p)
+    entity target = p_postfix(p)
+    when p.failed {
+        return -1
+    }
+    entity op = p_assignment_op(p)
+    when p.failed {
+        return -1
+    }
+    entity value = p_expression(p)
+    when p.failed {
+        return -1
+    }
+    p_optional_semicolon(p)
+
+    entity target_node = p.arena.nodes[target]
+    when target_node.kind == "Identifier" {
+        entity node = node_s2(p.arena, "Assignment", start_token.line, start_token.column, target_node.s1, op)
+        p.arena.nodes[node].a = value
+        return node
+    }
+    when target_node.kind == "IndexAccess" {
+        entity inner = target_node.a
+        when inner >= 0 and p.arena.nodes[inner].kind == "Identifier" {
+            entity node = node_s2(p.arena, "IndexAssignment", start_token.line, start_token.column, p.arena.nodes[inner].s1, op)
+            p.arena.nodes[node].a = target_node.b
+            p.arena.nodes[node].b = value
+            return node
+        }
+    }
+    when target_node.kind == "MemberAccess" {
+        entity node = node_s2(p.arena, "FieldAssignment", start_token.line, start_token.column, target_node.s1, op)
+        p.arena.nodes[node].a = target_node.a
+        p.arena.nodes[node].b = value
+        return node
+    }
+    p_error(p, start_token, "MTX1012", "This expression cannot be assigned to.", "Assign to a name, a list element such as 'items[0]', or a structure field such as 'point.x'.")
+    return -1
+}
+
+task p_block(p: Parser) -> Number {
+    entity token = p_expect(p, "LBRACE", "Expected '{' to start a block.", "Blocks are always braced: '{ ... }'.")
+    when p.failed {
+        return -1
+    }
+    entity statements: Number[] = []
+    loop {
+        when p_check(p, "RBRACE") {
+            break
+        }
+        when p_check(p, "EOF") {
+            p_error(p, p_peek(p), "MTX1011", "Unterminated block: reached end of file inside '{ }'.", "Close the block with '}'.")
+            return -1
+        }
+        entity start = p.current
+        entity statement = p_statement(p)
+        when p.failed {
+            p_synchronize(p)
+            when p.current == start {
+                p_advance(p)
+            }
+            p.failed = false
+        } elsewhen statement >= 0 {
+            collections.push(statements, statement)
+        }
+        when p.syntax_errors >= 25 {
+            break
+        }
+    }
+    entity ignored = p_expect(p, "RBRACE", "Expected '}' to close the block.", "")
+    when p.failed {
+        return -1
+    }
+    return node_list(p.arena, "Block", token.line, token.column, statements)
+}
+
+# -- expressions -------------------------------------------------------
+
+task p_expression(p: Parser) -> Number {
+    return p_or(p)
+}
+
+task p_or(p: Parser) -> Number {
+    entity expression = p_and(p)
+    loop {
+        entity op_token = p_match(p, "KW_OR")
+        when op_token.kind == "" {
+            break
+        }
+        entity right = p_and(p)
+        entity node = node_s1(p.arena, "Binary", op_token.line, op_token.column, "or")
+        p.arena.nodes[node].a = expression
+        p.arena.nodes[node].b = right
+        expression = node
+    }
+    return expression
+}
+
+task p_and(p: Parser) -> Number {
+    entity expression = p_bitwise_or(p)
+    loop {
+        entity op_token = p_match(p, "KW_AND")
+        when op_token.kind == "" {
+            break
+        }
+        entity right = p_bitwise_or(p)
+        entity node = node_s1(p.arena, "Binary", op_token.line, op_token.column, "and")
+        p.arena.nodes[node].a = expression
+        p.arena.nodes[node].b = right
+        expression = node
+    }
+    return expression
+}
+
+task p_bitwise_or(p: Parser) -> Number {
+    entity expression = p_bitwise_xor(p)
+    loop {
+        entity op_token = p_match(p, "PIPE")
+        when op_token.kind == "" {
+            break
+        }
+        entity right = p_bitwise_xor(p)
+        entity node = node_s1(p.arena, "Binary", op_token.line, op_token.column, "|")
+        p.arena.nodes[node].a = expression
+        p.arena.nodes[node].b = right
+        expression = node
+    }
+    return expression
+}
+
+task p_bitwise_xor(p: Parser) -> Number {
+    entity expression = p_bitwise_and(p)
+    loop {
+        entity op_token = p_match(p, "CARET")
+        when op_token.kind == "" {
+            break
+        }
+        entity right = p_bitwise_and(p)
+        entity node = node_s1(p.arena, "Binary", op_token.line, op_token.column, "^")
+        p.arena.nodes[node].a = expression
+        p.arena.nodes[node].b = right
+        expression = node
+    }
+    return expression
+}
+
+task p_bitwise_and(p: Parser) -> Number {
+    entity expression = p_equality(p)
+    loop {
+        entity op_token = p_match(p, "AMP")
+        when op_token.kind == "" {
+            break
+        }
+        entity right = p_equality(p)
+        entity node = node_s1(p.arena, "Binary", op_token.line, op_token.column, "&")
+        p.arena.nodes[node].a = expression
+        p.arena.nodes[node].b = right
+        expression = node
+    }
+    return expression
+}
+
+task p_equality(p: Parser) -> Number {
+    entity expression = p_comparison(p)
+    loop {
+        entity op = ""
+        entity op_token = p_match(p, "EQUAL_EQUAL")
+        when op_token.kind != "" {
+            op = "=="
+        } else {
+            op_token = p_match(p, "BANG_EQUAL")
+            when op_token.kind != "" {
+                op = "!="
+            }
+        }
+        when op == "" {
+            break
+        }
+        entity right = p_comparison(p)
+        entity node = node_s1(p.arena, "Binary", op_token.line, op_token.column, op)
+        p.arena.nodes[node].a = expression
+        p.arena.nodes[node].b = right
+        expression = node
+    }
+    return expression
+}
+
+task p_comparison(p: Parser) -> Number {
+    entity expression = p_shift(p)
+    loop {
+        entity op = ""
+        entity op_token = p_match(p, "LESS")
+        when op_token.kind != "" {
+            op = "<"
+        } else {
+            op_token = p_match(p, "LESS_EQUAL")
+            when op_token.kind != "" {
+                op = "<="
+            } else {
+                op_token = p_match(p, "GREATER")
+                when op_token.kind != "" {
+                    op = ">"
+                } else {
+                    op_token = p_match(p, "GREATER_EQUAL")
+                    when op_token.kind != "" {
+                        op = ">="
+                    }
+                }
+            }
+        }
+        when op == "" {
+            break
+        }
+        entity right = p_shift(p)
+        entity node = node_s1(p.arena, "Binary", op_token.line, op_token.column, op)
+        p.arena.nodes[node].a = expression
+        p.arena.nodes[node].b = right
+        expression = node
+    }
+    return expression
+}
+
+task p_shift(p: Parser) -> Number {
+    entity expression = p_additive(p)
+    loop {
+        entity op = ""
+        entity op_token = p_match(p, "SHIFT_LEFT")
+        when op_token.kind != "" {
+            op = "<<"
+        } else {
+            op_token = p_match(p, "SHIFT_RIGHT")
+            when op_token.kind != "" {
+                op = ">>"
+            }
+        }
+        when op == "" {
+            break
+        }
+        entity right = p_additive(p)
+        entity node = node_s1(p.arena, "Binary", op_token.line, op_token.column, op)
+        p.arena.nodes[node].a = expression
+        p.arena.nodes[node].b = right
+        expression = node
+    }
+    return expression
+}
+
+task p_additive(p: Parser) -> Number {
+    entity expression = p_multiplicative(p)
+    loop {
+        entity op = ""
+        entity op_token = p_match(p, "PLUS")
+        when op_token.kind != "" {
+            op = "+"
+        } else {
+            op_token = p_match(p, "MINUS")
+            when op_token.kind != "" {
+                op = "-"
+            }
+        }
+        when op == "" {
+            break
+        }
+        entity right = p_multiplicative(p)
+        entity node = node_s1(p.arena, "Binary", op_token.line, op_token.column, op)
+        p.arena.nodes[node].a = expression
+        p.arena.nodes[node].b = right
+        expression = node
+    }
+    return expression
+}
+
+task p_multiplicative(p: Parser) -> Number {
+    entity expression = p_unary(p)
+    loop {
+        entity op = ""
+        entity op_token = p_match(p, "STAR")
+        when op_token.kind != "" {
+            op = "*"
+        } else {
+            op_token = p_match(p, "SLASH")
+            when op_token.kind != "" {
+                op = "/"
+            } else {
+                op_token = p_match(p, "PERCENT")
+                when op_token.kind != "" {
+                    op = "%"
+                }
+            }
+        }
+        when op == "" {
+            break
+        }
+        entity right = p_unary(p)
+        entity node = node_s1(p.arena, "Binary", op_token.line, op_token.column, op)
+        p.arena.nodes[node].a = expression
+        p.arena.nodes[node].b = right
+        expression = node
+    }
+    return expression
+}
+
+task p_unary(p: Parser) -> Number {
+    when p_check(p, "MINUS") or p_check(p, "KW_NOT") or p_check(p, "TILDE") {
+        entity op_token = p_advance(p)
+        entity op = "-"
+        when op_token.kind == "KW_NOT" {
+            op = "not"
+        } elsewhen op_token.kind == "TILDE" {
+            op = "~"
+        }
+        entity operand = p_unary(p)
+        when p.failed {
+            return -1
+        }
+        entity node = node_one(p.arena, "Unary", op_token.line, op_token.column, operand)
+        p.arena.nodes[node].s1 = op
+        return node
+    }
+    return p_postfix(p)
+}
+
+task p_postfix(p: Parser) -> Number {
+    entity expression = p_primary(p)
+    when p.failed {
+        return -1
+    }
+    loop {
+        entity bracket = p_match(p, "LBRACKET")
+        when bracket.kind != "" {
+            entity index = p_expression(p)
+            when p.failed {
+                return -1
+            }
+            entity ignored = p_expect(p, "RBRACKET", "Expected ']' after the index expression.", "")
+            when p.failed {
+                return -1
+            }
+            entity node = new_node(p.arena, "IndexAccess", bracket.line, bracket.column)
+            p.arena.nodes[node].a = expression
+            p.arena.nodes[node].b = index
+            expression = node
+        } else {
+            entity dot = p_match(p, "DOT")
+            when dot.kind != "" {
+                entity field_token = p_expect(p, "IDENTIFIER", "Expected a field name after '.'.", "")
+                when p.failed {
+                    return -1
+                }
+                entity node = node_s1(p.arena, "MemberAccess", dot.line, dot.column, field_token.lexeme)
+                p.arena.nodes[node].a = expression
+                expression = node
+            } else {
+                return expression
+            }
+        }
+    }
+    return expression
+}
+
+task p_arguments(p: Parser) -> Number[] {
+    entity args: Number[] = []
+    when p_check(p, "RPAREN") {
+        return args
+    }
+    loop {
+        entity expression = p_expression(p)
+        when p.failed {
+            return args
+        }
+        collections.push(args, expression)
+        entity comma = p_match(p, "COMMA")
+        when comma.kind == "" {
+            break
+        }
+    }
+    return args
+}
+
+task p_primary(p: Parser) -> Number {
+    entity token = p_peek(p)
+    when token.kind == "NUMBER" {
+        p_advance(p)
+        entity node = new_node(p.arena, "NumberLiteral", token.line, token.column)
+        p.arena.nodes[node].n1 = token.number_value
+        p.arena.nodes[node].s1 = token.lexeme
+        return node
+    }
+    when token.kind == "DECIMAL" {
+        p_advance(p)
+        entity node = new_node(p.arena, "NumberLiteral", token.line, token.column)
+        p.arena.nodes[node].f1 = true
+        p.arena.nodes[node].s1 = token.lexeme
+        return node
+    }
+    when token.kind == "TEXT" {
+        p_advance(p)
+        return node_s1(p.arena, "TextLiteral", token.line, token.column, token.text_value)
+    }
+    when token.kind == "KW_TRUE" or token.kind == "KW_FALSE" {
+        p_advance(p)
+        entity node = new_node(p.arena, "BooleanLiteral", token.line, token.column)
+        p.arena.nodes[node].f1 = token.kind == "KW_TRUE"
+        return node
+    }
+    when token.kind == "IDENTIFIER" {
+        p_advance(p)
+        entity name = token.lexeme
+        entity dot = p_match(p, "DOT")
+        when dot.kind != "" {
+            entity field_token = p_expect(p, "IDENTIFIER", "Expected a name after '.'.", "")
+            when p.failed {
+                return -1
+            }
+            entity open = p_match(p, "LPAREN")
+            when open.kind != "" {
+                entity args = p_arguments(p)
+                when p.failed {
+                    return -1
+                }
+                entity ignored = p_expect(p, "RPAREN", "Expected ')' after the argument list.", "Separate arguments with ','.")
+                when p.failed {
+                    return -1
+                }
+                entity node = new_node(p.arena, "Call", token.line, token.column)
+                p.arena.nodes[node].s1 = name
+                p.arena.nodes[node].s2 = field_token.lexeme
+                p.arena.nodes[node].f1 = true
+                p.arena.nodes[node].many = args
+                return node
+            }
+            entity target = node_s1(p.arena, "Identifier", token.line, token.column, name)
+            entity member = node_s1(p.arena, "MemberAccess", token.line, token.column, field_token.lexeme)
+            p.arena.nodes[member].a = target
+            return member
+        }
+        entity open = p_match(p, "LPAREN")
+        when open.kind != "" {
+            entity args = p_arguments(p)
+            when p.failed {
+                return -1
+            }
+            entity ignored = p_expect(p, "RPAREN", "Expected ')' after the argument list.", "Separate arguments with ','.")
+            when p.failed {
+                return -1
+            }
+            entity node = new_node(p.arena, "Call", token.line, token.column)
+            p.arena.nodes[node].s2 = name
+            p.arena.nodes[node].many = args
+            return node
+        }
+        return node_s1(p.arena, "Identifier", token.line, token.column, name)
+    }
+    when token.kind == "LBRACKET" {
+        p_advance(p)
+        entity items: Number[] = []
+        when not p_check(p, "RBRACKET") {
+            loop {
+                entity item = p_expression(p)
+                when p.failed {
+                    return -1
+                }
+                collections.push(items, item)
+                entity comma = p_match(p, "COMMA")
+                when comma.kind == "" {
+                    break
+                }
+            }
+        }
+        entity ignored = p_expect(p, "RBRACKET", "Expected ']' to close the list literal.", "")
+        when p.failed {
+            return -1
+        }
+        return node_list(p.arena, "ListLiteral", token.line, token.column, items)
+    }
+    when token.kind == "LPAREN" {
+        p_advance(p)
+        entity expression = p_expression(p)
+        when p.failed {
+            return -1
+        }
+        entity ignored = p_expect(p, "RPAREN", "Expected ')' after the parenthesised expression.", "")
+        when p.failed {
+            return -1
+        }
+        return expression
+    }
+
+    when token.kind == "EOF" {
+        p_error(p, token, "MTX1011", "Unexpected end of file: an expression was expected.", "")
+        return -1
+    }
+    p_error(p, token, "MTX1010", "Unexpected token: expected an expression.", "Expressions are values, calls, or parenthesised expressions.")
+    return -1
+}

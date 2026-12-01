@@ -1,0 +1,10 @@
+# Task call and recursion baseline: fib(22) makes ~57 000 calls.
+task fib(n: Number) -> Number {
+    when n < 2 {
+        return n
+    }
+    return fib(n - 1) + fib(n - 2)
+}
+
+display fib(22)
+display fib(20)

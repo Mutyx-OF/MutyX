@@ -1,0 +1,142 @@
+﻿# ---------------------------------------------------------------------
+#  bootstrap/codedump.mtyx - the generated program for each source
+# ---------------------------------------------------------------------
+#  Reads the file list from MUTYX_CODEGEN_FILES and, for each source, runs
+#  lexer -> parser -> includes -> semantic passes -> code generator, printing:
+#
+#    "=== <path>"
+#    "F|index|name|kind|params|return|offset|length|max_locals|max_stack"
+#    "C|index|hex"                     the function's code, hex encoded
+#    "D|index|offset:line,..."         debug lines
+#    "P|index|tag|key"                 constant pool, in order
+#    "M|language=..|compiler=..|format=..|modules=..|builtins=..|structs=.."
+#    "E|index|message"                 when analysis or assembly fails
+# ---------------------------------------------------------------------
+
+include collections
+include core
+include filesystem
+include math
+include system
+include text
+
+include "includes.mtyx"
+include "codegen.mtyx"
+include "source.mtyx"
+
+task join_texts(values: Text[], separator: Text) -> Text {
+    entity out = ""
+    entity index = 0
+    loop collections.length(values) {
+        when index > 0 {
+            out = out + separator
+        }
+        out = out + values[index]
+        index += 1
+    }
+    return out
+}
+
+task join_types(types: Type[], separator: Text) -> Text {
+    entity out = ""
+    entity index = 0
+    loop collections.length(types) {
+        when index > 0 {
+            out = out + separator
+        }
+        out = out + types[index].name
+        index += 1
+    }
+    return out
+}
+
+task dump_function(coder: Coder, index: Number, name: Text, kind: Text, params: Text, returns: Text, base: Number) -> Number {
+    entity func = ir_of(coder)
+    entity stack = compute_max_stack(func)
+    when not stack.ok {
+        display "E|" + core.to_text(index) + "|" + stack.error
+        return base
+    }
+    entity assembled = assemble(func, base)
+    when not assembled.ok {
+        display "E|" + core.to_text(index) + "|" + assembled.error
+        return base
+    }
+    entity length = math.floor(text.length(assembled.hex) / 2)
+    display "F|" + core.to_text(index) + "|" + name + "|" + kind + "|" + params + "|" + returns + "|" + core.to_text(base) + "|" + core.to_text(length) + "|" + core.to_text(coder.max_locals) + "|" + core.to_text(stack.max_stack)
+    display "C|" + core.to_text(index) + "|" + assembled.hex
+    display "D|" + core.to_text(index) + "|" + assembled.debug
+    return base + length
+}
+
+task dump_file(path: Text) {
+    display "=== " + path
+    entity arena = arena_new()
+    entity lex = lexer_tokenize(read_source_file(path))
+    entity parser = parser_new_in(arena, lex.tokens)
+    entity root = p_program(parser)
+    entity expander = expander_new(arena)
+    entity expanded = expand_file_includes(expander, root, path, path_dir(text.replace(path, "\\", "/")))
+
+    entity analyzer = analyzer_new(arena)
+    analyze_pass1(analyzer, expanded)
+    entity work = work_new(analyzer, expanded)
+    analyze_all(work)
+
+    entity coder = coder_new(work)
+    build_script(coder)
+    entity base = 0
+    base = dump_function(coder, 0, "__script__", "0", "", "Void", base)
+
+    entity index = 0
+    loop collections.length(analyzer.tasks) {
+        entity info = analyzer.tasks[index]
+        build_task(coder, index)
+        base = dump_function(coder, info.function_index, info.name, "1", join_types(info.param_types, ","), info.return_type.name, base)
+        index += 1
+    }
+
+    entity pool_index = 0
+    loop collections.length(coder.pool_tags) {
+        display "P|" + core.to_text(pool_index) + "|" + coder.pool_tags[pool_index] + "|" + coder.pool_keys[pool_index]
+        pool_index += 1
+    }
+
+    entity structures = ""
+    entity structure_index = 0
+    loop collections.length(analyzer.structures) {
+        when structure_index > 0 {
+            structures = structures + ";"
+        }
+        entity info = analyzer.structures[structure_index]
+        entity fields = ""
+        entity field_index = 0
+        loop collections.length(info.fields) {
+            when field_index > 0 {
+                fields = fields + ","
+            }
+            fields = fields + info.fields[field_index].name + ":" + info.fields[field_index].ty.name
+            field_index += 1
+        }
+        structures = structures + info.name + "=" + fields
+        structure_index += 1
+    }
+
+    entity functions = "__script__()->Void"
+    entity function_index = 0
+    loop collections.length(analyzer.tasks) {
+        entity info = analyzer.tasks[function_index]
+        functions = functions + ";" + info.name + "(" + join_types(info.param_types, ",") + ")->" + info.return_type.name
+        function_index += 1
+    }
+
+    display "M|language=MutyX|compiler=MutyX Compiler 0.3.0|format=1.1|modules=" + join_texts(analyzer.included, ",") + "|builtins=" + join_texts(work.builtins, ",") + "|structs=" + structures + "|functions=" + functions
+}
+
+entity files = text.split(system.env("MUTYX_CODEGEN_FILES"), "\n")
+loop each files as path {
+    when text.length(path) > 0 {
+        dump_file(path)
+    }
+}
+

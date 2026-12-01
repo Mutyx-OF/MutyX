@@ -174,6 +174,8 @@ def build_command(
             "-Wl,/entry:mainCRTStartup",
             "-Wl,/nodefaultlib",
             "-lkernel32",
+            # CommandLineToArgvW provides the native system.args() contract.
+            "-lshell32",
             # Winsock for the `networking` module (WSAStartup, socket, send...).
             "-lws2_32",
             # The `window` module: window management plus GDI drawing. Always
@@ -181,6 +183,7 @@ def build_command(
             # a console program that opens a window must still link.
             "-luser32",
             "-lgdi32",
+            "-lopengl32",
         ]
     else:
         # FreeBSD's driver omits '-m elf_x86_64'; lld only understands GNU

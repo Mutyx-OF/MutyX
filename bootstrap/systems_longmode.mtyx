@@ -1,0 +1,103 @@
+# Shared 32-bit protected-mode to x86_64 transition sequence.
+include collections
+include "systems_assembler.mtyx"
+include "systems_linker.mtyx"
+
+structure SystemsLongmodeObject {
+    code: Number[],
+    data: Number[],
+    code_symbols: SystemsAsmSymbol[],
+    data_symbols: SystemsAsmSymbol[],
+    relocations: SystemsAsmRelocation[]
+}
+
+task systems_longmode_emit_gdt(state: SystemsAsmState) -> Void {
+    systems_asm_data_label(state, "__gdt")
+    systems_asm_data_qword(state, 0)
+    systems_asm_data_qword(state, 49427445715107839)
+    systems_asm_data_qword(state, 58425848876826623)
+    systems_asm_data_label(state, "__gdtr")
+    collections.push(state.data, 23)
+    collections.push(state.data, 0)
+    systems_asm_data_dword_label(state, "__gdt", 0)
+}
+
+task systems_longmode_emit_entry(state: SystemsAsmState, entry_label: Text) -> Void {
+    systems_asm_cli(state.code)
+    systems_asm_lgdt_label(state, "__gdtr", 0)
+    systems_asm_mov_from_cr(state.code, 0, 4)
+    systems_asm_or_reg_imm(state.code, 0, 32, false)
+    systems_asm_mov_to_cr(state.code, 4, 0)
+    systems_asm_mov_reg_imm(state.code, 1, 3221225600, false)
+    systems_asm_rdmsr(state.code)
+    systems_asm_or_reg_imm(state.code, 0, 256, false)
+    systems_asm_wrmsr(state.code)
+
+    systems_asm_mov_reg_imm(state.code, 0, 3149827, false)
+    systems_asm_store_abs(state.code, 0, 3145728)
+    systems_asm_mov_reg_imm(state.code, 0, 3153923, false)
+    systems_asm_store_abs(state.code, 0, 3149824)
+    systems_asm_mov_reg_imm(state.code, 0, 131, false)
+    systems_asm_store_abs(state.code, 0, 3153920)
+    systems_asm_mov_reg_imm(state.code, 0, 2097283, false)
+    systems_asm_store_abs(state.code, 0, 3153928)
+
+    systems_asm_mov_reg_imm(state.code, 0, 3158019, false)
+    systems_asm_store_abs(state.code, 0, 3149856)
+    entity index = 0
+    loop 8 {
+        entity address = 4194304 + index * 2097152
+        systems_asm_mov_reg_imm(state.code, 0, address | 131, false)
+        systems_asm_store_abs(state.code, 0, 3158016 + index * 8)
+        index += 1
+    }
+
+    systems_asm_mov_reg_imm(state.code, 0, 3145728, false)
+    systems_asm_mov_to_cr(state.code, 3, 0)
+    systems_asm_mov_from_cr(state.code, 0, 0)
+    systems_asm_or_reg_imm(state.code, 0, 2147483649, false)
+    systems_asm_mov_to_cr(state.code, 0, 0)
+    systems_asm_far_jmp(state, 8, entry_label, 0)
+}
+
+task systems_longmode_emit_prologue(state: SystemsAsmState, stack_top: Number) -> Void {
+    systems_asm_mov_ax_imm(state.code, 16)
+    systems_asm_mov_seg_ax(state.code, 3)
+    systems_asm_mov_seg_ax(state.code, 0)
+    systems_asm_mov_seg_ax(state.code, 2)
+    systems_asm_mov_reg_imm(state.code, 4, stack_top, true)
+}
+
+task systems_longmode_build_demo_object() -> SystemsLongmodeObject {
+    entity state = systems_asm_new()
+    systems_asm_label(state, "_start")
+    systems_longmode_emit_entry(state, "__entry64")
+    systems_asm_label(state, "__entry64")
+    systems_longmode_emit_prologue(state, 2097152)
+    entity banner: Number[] = [77, 85, 84, 89, 88, 32, 54, 52, 45, 66, 73, 84, 32, 76, 79, 78, 71, 32, 77, 79, 68, 69, 10]
+    loop each banner as character {
+        systems_asm_mov_reg_imm(state.code, 0, character, false)
+        systems_asm_out_imm8_al(state.code, 233)
+    }
+    systems_asm_cli(state.code)
+    systems_asm_label(state, "__longmode_halt")
+    systems_asm_hlt(state.code)
+    systems_asm_jmp_label(state, "__longmode_halt", 0)
+    systems_longmode_emit_gdt(state)
+    entity assembled = systems_asm_assemble_object(state)
+    entity code_symbols: SystemsAsmSymbol[] = []
+    entity data_symbols: SystemsAsmSymbol[] = []
+    loop each state.symbols as symbol {
+        when symbol.section == "code" { collections.push(code_symbols, symbol) }
+        else { collections.push(data_symbols, symbol) }
+    }
+    return SystemsLongmodeObject(assembled.code, assembled.data, code_symbols, data_symbols, assembled.relocations)
+}
+
+task systems_longmode_build_demo_image() -> Number[] {
+    entity object = systems_longmode_build_demo_object()
+    entity link_object = SystemsLinkObject("longmode", object.code, object.data, object.code_symbols, object.data_symbols, object.relocations)
+    entity linked = systems_link_objects([link_object], "_start")
+    core.assert(linked.ok, linked.message)
+    return systems_elf_build_multiboot_image(linked.payload)
+}

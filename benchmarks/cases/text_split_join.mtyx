@@ -1,0 +1,16 @@
+include text
+include collections
+
+# 2 000 split/join round trips over 500 comma-separated fields.
+entity fields = ""
+loop 500 {
+    fields = fields + "abc,"
+}
+entity total = 0
+loop 2000 {
+    entity parts = text.split(fields, ",")
+    entity joined = collections.join(parts, ",")
+    total += text.length(joined)
+}
+display total
+display text.length(fields)

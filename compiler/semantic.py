@@ -721,6 +721,47 @@ class SemanticAnalyzer:
         return False
 
     # -- expressions ---------------------------------------------------
+    def _unary_type(self, op: str, operand_type: Type, node) -> Type:
+        """The type of a unary operation, or ``ERROR`` after reporting it.
+
+        Split out from ``_analyze_expr`` so it is a pure function of the
+        operator and the operand type: the MutyX port is held to it over every
+        operator/type pair in ``tests/test_typecheck_port.py``.
+        """
+        if operand_type.is_error:
+            return ERROR
+        if op == "-":
+            if not is_numeric(operand_type):
+                self._error(
+                    node,
+                    MTX_INVALID_OPERATION,
+                    f"Operator '-' cannot be applied to {operand_type}.",
+                    suggestion="Use a Number or Decimal expression.",
+                )
+                return ERROR
+            return operand_type
+        if op == "not":
+            if operand_type is not BOOLEAN:
+                self._error(
+                    node,
+                    MTX_INVALID_OPERATION,
+                    f"Operator 'not' requires Boolean, but got {operand_type}.",
+                    suggestion="Use a Boolean expression such as 'flag == false'.",
+                )
+                return ERROR
+            return BOOLEAN
+        if op == "~":
+            if operand_type is not NUMBER:
+                self._error(
+                    node,
+                    MTX_INVALID_OPERATION,
+                    f"Operator '~' requires a Number, but got {operand_type}.",
+                    suggestion="Bitwise not works on whole Numbers.",
+                )
+                return ERROR
+            return NUMBER
+        return ERROR
+
     def _analyze_expr(
         self,
         expr: ast.Expression | None,
@@ -769,48 +810,10 @@ class SemanticAnalyzer:
             return expr.ty
 
         if isinstance(expr, ast.Unary):
-            operand_type = self._analyze_expr(expr.operand, scope, ctx)
-            if operand_type.is_error:
-                expr.ty = ERROR
-                return ERROR
-            if expr.op == "-":
-                if not is_numeric(operand_type):
-                    self._error(
-                        expr,
-                        MTX_INVALID_OPERATION,
-                        f"Operator '-' cannot be applied to {operand_type}.",
-                        suggestion="Use a Number or Decimal expression.",
-                    )
-                    expr.ty = ERROR
-                    return ERROR
-                expr.ty = operand_type
-                return expr.ty
-            if expr.op == "not":
-                if operand_type is not BOOLEAN:
-                    self._error(
-                        expr,
-                        MTX_INVALID_OPERATION,
-                        f"Operator 'not' requires Boolean, but got {operand_type}.",
-                        suggestion="Use a Boolean expression such as 'flag == false'.",
-                    )
-                    expr.ty = ERROR
-                    return ERROR
-                expr.ty = BOOLEAN
-                return expr.ty
-            if expr.op == "~":
-                if operand_type is not NUMBER:
-                    self._error(
-                        expr,
-                        MTX_INVALID_OPERATION,
-                        f"Operator '~' requires a Number, but got {operand_type}.",
-                        suggestion="Bitwise not works on whole Numbers.",
-                    )
-                    expr.ty = ERROR
-                    return ERROR
-                expr.ty = NUMBER
-                return expr.ty
-            expr.ty = ERROR
-            return ERROR
+            expr.ty = self._unary_type(
+                expr.op, self._analyze_expr(expr.operand, scope, ctx), expr
+            )
+            return expr.ty
 
         if isinstance(expr, ast.Binary):
             left_type = self._analyze_expr(expr.left, scope, ctx)
@@ -899,7 +902,12 @@ class SemanticAnalyzer:
             return ERROR
 
         if op in ("==", "!="):
-            if left is right or (is_numeric(left) and is_numeric(right)):
+            # Type equality, not object identity: ``left is right`` is true for
+            # the primitive singletons but false for two freshly built
+            # ``P``/``Number[]`` types, so `a == b` for two values of the same
+            # structure was rejected with "Cannot compare P with P" even
+            # though the reference allows comparing equal types.
+            if left == right or (is_numeric(left) and is_numeric(right)):
                 return BOOLEAN
             self._error(
                 node,

@@ -1,0 +1,411 @@
+# ---------------------------------------------------------------------
+#  bootstrap/pipeline.mtyx - a source compiled end to end to an image
+# ---------------------------------------------------------------------
+#  Ports the successful path of compiler/pipeline.py:
+#
+#    source -> lexer -> parser -> includes -> semantic pass 1 -> pass 2
+#           -> IR and code generator -> BytecodeProgram.to_bytes
+#
+#  The image is built in memory; the standard library has no
+#  filesystem.write_bytes yet, so bootstrap/compiledump.mtyx prints the bytes
+#  for the differential harness instead of writing a .mtyxc.
+#
+#  Two inputs Python reads from the host are explicit here:
+#    * `file` is the name stored in the metadata and used for include paths;
+#    * `compiled_at` is the timestamp string.  MutyX has no ISO formatter, so
+#      compile_file takes it from MUTYX_COMPILED_AT and otherwise uses a fixed
+#      epoch, which keeps builds reproducible.
+#
+#  Diagnostics render exactly as compiler/diagnostics.py renders them - the
+#  block format, the source-line quote and the included-file attribution
+#  (``expander.error_files``) - from the rows the stage ports collect, in the
+#  order Python's diagnostic bag holds them (lexer, parser, includes,
+#  semantic analysis).
+#
+#  Suggestion text is ported as well: ``mismatch_suggestion``, the
+#  did-you-mean fallbacks (difflib's nearest-match ranking is not ported, so a
+#  close miss gets Python's fallback text), the module lists and the fix-it
+#  hints.  The remaining difference is the *problem* line for operator errors
+#  in the boolean/comparison branches, where compiler/semantic.py words each
+#  operator separately and the port still emits one generic message.
+#
+#  Paths are expected with '/' separators, which is what the includes port
+#  handles (MutyX has no dirname/abspath); Python accepts the same strings.
+# ---------------------------------------------------------------------
+
+include collections
+include core
+include filesystem
+include system
+include text
+
+include "includes.mtyx"
+include "codegen.mtyx"
+include "bytecode.mtyx"
+include "diagnostics.mtyx"
+include "source.mtyx"
+
+structure Build {
+    ok: Boolean,
+    code: Text,
+    report: Text,
+    bytes: Number[]
+}
+
+#: The front end's result: every stage row with the file it belongs to, plus
+#: the analyser state code generation needs.  `compile_text` and `check_text`
+#: share it, so `mutyx check` cannot accidentally emit an image.
+structure Front {
+    rows: Text[],
+    files: Text[],
+    work: Work
+}
+
+structure Emitter {
+    code: Number[],
+    functions: FunctionInfo[],
+    debug: Number[],
+    ok: Boolean,
+    error: Text
+}
+
+#: The rendered report for the stage rows, in the order Python's bag holds
+#: them (lexer, parser, includes, semantic).
+task stage_failure(rows: Text[], files: Text[], file: Text, source: Text, color: Boolean) -> Build {
+    entity bag = bag_new(file, source)
+    entity index = 0
+    loop each rows as row {
+        collections.push(bag.diagnostics, diag_from_row(row, files[index]))
+        index += 1
+    }
+    entity first = bag_first_error(bag)
+    entity code = ""
+    when first >= 0 {
+        code = bag.diagnostics[first].code
+    }
+    return Build(false, code, bag_render(bag, color), [])
+}
+
+#: A code generator, stack or assembly failure.  The port keeps the failing
+#: stage's own message; Python's ``CodegenError`` also carries a code, a line
+#: and a suggestion, which the stage ports do not record, so the report is a
+#: single MTX3014 block at line 1.
+task codegen_failure(message: Text, file: Text, source: Text, color: Boolean) -> Build {
+    entity bag = bag_new(file, source)
+    entity problem = message
+    when text.length(problem) == 0 {
+        problem = "The code generator could not lower this program."
+    }
+    bag_error(bag, "MTX3014", problem, 1, 1, "", "COMPILER", "")
+    return Build(false, "MTX3014", bag_render(bag, color), [])
+}
+
+task em_fail(emitter: Emitter, error: Text) {
+    when emitter.ok {
+        emitter.ok = false
+        emitter.error = error
+    }
+}
+
+task empty_texts() -> Text[] {
+    entity values: Text[] = []
+    return values
+}
+
+task type_names(types: Type[]) -> Text[] {
+    entity names: Text[] = []
+    loop each types as ty {
+        collections.push(names, ty.name)
+    }
+    return names
+}
+
+# -- assembly ----------------------------------------------------------
+
+task bytes_of_hex(value: Text) -> Number[] {
+    entity out: Number[] = []
+    entity at = 0
+    entity total = text.length(value)
+    loop {
+        when at + 2 > total {
+            break
+        }
+        entity high = hex_value(text.code_at(value, at))
+        entity low = hex_value(text.code_at(value, at + 1))
+        collections.push(out, high * 16 + low)
+        at = at + 2
+    }
+    return out
+}
+
+#: ``assemble`` returns "offset:line,offset:line"; flatten it into pairs.
+task append_debug(target: Number[], value: Text) {
+    when text.length(value) == 0 {
+        return
+    }
+    loop each text.split(value, ",") as pair {
+        entity parts = text.split(pair, ":")
+        when collections.length(parts) == 2 {
+            collections.push(target, core.to_number(parts[0]))
+            collections.push(target, core.to_number(parts[1]))
+        }
+    }
+}
+
+task emit_function(emitter: Emitter, coder: Coder, name: Text, kind: Number, params: Text[], returns: Text) {
+    entity func = ir_of(coder)
+    entity stack = compute_max_stack(func)
+    when not stack.ok {
+        em_fail(emitter, "MTX3014")
+        return
+    }
+    entity base = collections.length(emitter.code)
+    entity assembled = assemble(func, base)
+    when not assembled.ok {
+        em_fail(emitter, "MTX3014")
+        return
+    }
+    entity bytes = bytes_of_hex(assembled.hex)
+    collections.push(
+        emitter.functions,
+        FunctionInfo(
+            name,
+            kind,
+            params,
+            returns,
+            base,
+            collections.length(bytes),
+            coder.max_locals,
+            stack.max_stack
+        )
+    )
+    loop each bytes as byte {
+        collections.push(emitter.code, byte)
+    }
+    append_debug(emitter.debug, assembled.debug)
+}
+
+# -- constants ---------------------------------------------------------
+
+task build_constants(coder: Coder) -> Constant[] {
+    entity constants: Constant[] = []
+    entity index = 0
+    loop collections.length(coder.pool_tags) {
+        entity tag = coder.pool_tags[index]
+        entity key = coder.pool_keys[index]
+        when tag == "text" {
+            collections.push(constants, Constant("text", 0, text_codes(key), false))
+        } elsewhen tag == "bool" {
+            collections.push(constants, Constant("bool", 0, [], key == "true"))
+        } else {
+            # "number" is the integer literal; "decimal" is its IEEE-754 bit
+            # pattern, which is how the code generator keys the pool.
+            collections.push(constants, Constant(tag, core.to_number(key), [], false))
+        }
+        index += 1
+    }
+    return constants
+}
+
+# -- metadata ----------------------------------------------------------
+
+task meta_node(nodes: JNode[], kind: Text, value: Text) -> Number {
+    entity children: Number[] = []
+    collections.push(nodes, JNode(kind, value, "", children))
+    return collections.length(nodes) - 1
+}
+
+task meta_text(nodes: JNode[], value: Text) -> Number {
+    return meta_node(nodes, "string", value)
+}
+
+task meta_array(nodes: JNode[]) -> Number {
+    return meta_node(nodes, "array", "")
+}
+
+task meta_object(nodes: JNode[]) -> Number {
+    return meta_node(nodes, "object", "")
+}
+
+task meta_item(nodes: JNode[], target: Number, value: Number) {
+    collections.push(nodes[target].children, value)
+}
+
+task meta_member(nodes: JNode[], target: Number, key: Text, value: Number) {
+    collections.push(nodes[target].children, meta_node(nodes, "key", key))
+    collections.push(nodes[target].children, value)
+}
+
+#: The object ``compiler/codegen.py`` builds, node for node.
+task metadata_json(work: Work, file: Text, compiled_at: Text, functions: FunctionInfo[]) -> Json {
+    entity nodes: JNode[] = []
+    entity root = meta_object(nodes)
+    meta_member(nodes, root, "language", meta_text(nodes, "MutyX"))
+    meta_member(nodes, root, "compiler", meta_text(nodes, "MutyX Compiler 0.3.0"))
+    meta_member(nodes, root, "compiled_at", meta_text(nodes, compiled_at))
+    meta_member(nodes, root, "format", meta_text(nodes, "1.1"))
+    meta_member(nodes, root, "source", meta_text(nodes, file))
+
+    entity modules = meta_array(nodes)
+    loop each work.analyzer.included as module {
+        meta_item(nodes, modules, meta_text(nodes, module))
+    }
+    meta_member(nodes, root, "modules", modules)
+
+    entity builtins = meta_array(nodes)
+    loop each work.builtins as name {
+        meta_item(nodes, builtins, meta_text(nodes, name))
+    }
+    meta_member(nodes, root, "builtins", builtins)
+
+    entity structs = meta_array(nodes)
+    loop each work.analyzer.structures as info {
+        entity entry = meta_object(nodes)
+        meta_member(nodes, entry, "name", meta_text(nodes, info.name))
+        entity fields = meta_array(nodes)
+        loop each info.fields as field {
+            entity pair = meta_array(nodes)
+            meta_item(nodes, pair, meta_text(nodes, field.name))
+            meta_item(nodes, pair, meta_text(nodes, field.ty.name))
+            meta_item(nodes, fields, pair)
+        }
+        meta_member(nodes, entry, "fields", fields)
+        meta_item(nodes, structs, entry)
+    }
+    meta_member(nodes, root, "structs", structs)
+
+    entity signatures = meta_array(nodes)
+    loop each functions as function {
+        entity entry = meta_object(nodes)
+        meta_member(nodes, entry, "name", meta_text(nodes, function.name))
+        entity params = meta_array(nodes)
+        loop each function.params as param {
+            meta_item(nodes, params, meta_text(nodes, param))
+        }
+        meta_member(nodes, entry, "params", params)
+        meta_member(nodes, entry, "returns", meta_text(nodes, function.returns))
+        meta_item(nodes, signatures, entry)
+    }
+    meta_member(nodes, root, "functions", signatures)
+
+    return Json(nodes, root, true, "", 0)
+}
+
+# -- the pipeline ------------------------------------------------------
+
+task emit_image(work: Work, file: Text, compiled_at: Text, source: Text, color: Boolean) -> Build {
+    entity coder = coder_new(work)
+    entity emitter = Emitter([], [], [], true, "")
+    build_script(coder)
+    when coder.failed {
+        return codegen_failure(coder.error, file, source, color)
+    }
+    emit_function(emitter, coder, "__script__", 0, empty_texts(), "Void")
+
+    entity index = 0
+    loop collections.length(work.analyzer.tasks) {
+        entity info = work.analyzer.tasks[index]
+        build_task(coder, index)
+        when coder.failed {
+            return codegen_failure(coder.error, file, source, color)
+        }
+        emit_function(emitter, coder, info.name, 1, type_names(info.param_types), info.return_type.name)
+        index += 1
+    }
+    when not emitter.ok {
+        return codegen_failure(emitter.error, file, source, color)
+    }
+
+    entity metadata = metadata_json(work, file, compiled_at, emitter.functions)
+    entity image = Image(
+        true,
+        "",
+        build_constants(coder),
+        emitter.functions,
+        emitter.code,
+        0,
+        metadata.root,
+        emitter.debug,
+        1, 1, 1, 1, 0,
+        0, 0
+    )
+    entity encoded = to_bytes(image, metadata)
+    when not encoded.ok {
+        return codegen_failure("The bytecode writer rejected the image.", file, source, color)
+    }
+    return Build(true, "", "", encoded.bytes)
+}
+
+#: Every stage runs even after errors, as ``compile_source`` does, so the
+#: report holds every diagnostic Python's bag would hold, in bag order.
+task front_end(source: Text, file: Text, base_dir: Text) -> Front {
+    entity rows: Text[] = []
+    entity files: Text[] = []
+    entity arena = arena_new()
+    entity lex = lexer_tokenize(source)
+    loop each lex.errors as row {
+        collections.push(rows, row)
+        collections.push(files, file)
+    }
+
+    entity parser = parser_new_in(arena, lex.tokens)
+    entity root = p_program(parser)
+    loop each parser.errors as row {
+        collections.push(rows, row)
+        collections.push(files, file)
+    }
+
+    entity expander = expander_new(arena)
+    entity expanded = expand_file_includes(expander, root, file, base_dir)
+    entity expand_index = 0
+    loop collections.length(expander.errors) {
+        collections.push(rows, expander.errors[expand_index])
+        collections.push(files, expander.error_files[expand_index])
+        expand_index += 1
+    }
+
+    entity analyzer = analyzer_new(arena)
+    analyze_pass1(analyzer, expanded)
+    entity work = work_new(analyzer, expanded)
+    analyze_all(work)
+    loop each analyzer.errors as row {
+        collections.push(rows, row)
+        collections.push(files, file)
+    }
+    return Front(rows, files, work)
+}
+
+task compile_text(source: Text, file: Text, base_dir: Text, compiled_at: Text) -> Build {
+    return compile_text_color(source, file, base_dir, compiled_at, false)
+}
+
+task compile_text_color(source: Text, file: Text, base_dir: Text, compiled_at: Text, color: Boolean) -> Build {
+    entity front = front_end(source, file, base_dir)
+    when collections.length(front.rows) > 0 {
+        return stage_failure(front.rows, front.files, file, source, color)
+    }
+    return emit_image(front.work, file, compiled_at, source, color)
+}
+
+#: ``compile_source(..., emit_bytecode=False)``: the same diagnostics with no
+#: image.  Python's `check` never reaches code generation, so a source that
+#: only fails there is reported as OK by both.
+task check_text(source: Text, file: Text, base_dir: Text) -> Build {
+    return check_text_color(source, file, base_dir, false)
+}
+
+task check_text_color(source: Text, file: Text, base_dir: Text, color: Boolean) -> Build {
+    entity front = front_end(source, file, base_dir)
+    when collections.length(front.rows) > 0 {
+        return stage_failure(front.rows, front.files, file, source, color)
+    }
+    return Build(true, "", "", [])
+}
+
+task compile_file(path: Text) -> Build {
+    entity compiled_at = system.env("MUTYX_COMPILED_AT")
+    when text.length(compiled_at) == 0 {
+        compiled_at = "1970-01-01T00:00:00+00:00"
+    }
+    return compile_text(read_source_file(path), path, path_dir(path), compiled_at)
+}

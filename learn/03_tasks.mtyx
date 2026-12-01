@@ -1,0 +1,41 @@
+# Lesson 3 - Tasks (functions)
+# Run: python mutyx.py run learn/03_tasks.mtyx
+
+# Tasks are declared at the top level and typed on both sides.
+task add(a: Number, b: Number) -> Number {
+    return a + b
+}
+
+task square(x: Decimal) -> Decimal {
+    return x * x
+}
+
+# A task with no return type is Void: it does something, returns nothing.
+task banner(title: Text) {
+    display "== " + title + " =="
+}
+
+# Recursion works. A non-Void task must return on every path.
+task factorial(n: Number) -> Number {
+    when n <= 1 {
+        return 1
+    }
+    return n * factorial(n - 1)
+}
+
+task fib(n: Number) -> Number {
+    when n < 2 {
+        return n
+    }
+    return fib(n - 1) + fib(n - 2)
+}
+
+banner("tasks")
+display add(2, 3)          # 5
+display square(1.5)        # 2.25
+display factorial(5)       # 120
+display fib(10)            # 55
+
+# Arguments are checked: add(1, "2") is MTX2013 at compile time.
+# square(2) is fine, because Number widens to Decimal.
+display square(2)          # 4.0
